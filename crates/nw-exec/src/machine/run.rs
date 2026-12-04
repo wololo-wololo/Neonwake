@@ -205,17 +205,16 @@ impl Machine {
                 }
                 if let Some(&import) = self.imports.get(&GuestVa(r.rip)) {
                     trace.phase = Phase::Import;
+                    let request = Request {
+                        import,
+                        args: r.args(),
+                        rsp: GuestVa(r.gpr[4]),
+                    };
+                    trace.import_call = Some(request);
                     if self.traps_from.is_some_and(|first| import.0 >= first.0) {
                         return Err(Error::MissingImport);
                     }
-                    reply = Some((
-                        p.call(Request {
-                            import,
-                            args: r.args(),
-                            rsp: GuestVa(r.gpr[4]),
-                        })?,
-                        Origin::Import,
-                    ));
+                    reply = Some((p.call(request)?, Origin::Import));
                     continue;
                 }
                 self.step_reported(p, &mut r).map_err(|(phase, error)| {

@@ -3,6 +3,8 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 #[path = "startup_run/host_services.rs"]
 mod host_services;
+#[path = "startup_run/import_evidence.rs"]
+mod import_evidence;
 #[path = "startup_run/memory.rs"]
 mod memory;
 #[path = "startup_run/pthread.rs"]

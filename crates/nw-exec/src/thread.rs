@@ -38,7 +38,7 @@ pub struct Exit {
 }
 
 /// A canonical thread exit retaining bounded execution evidence.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReportedExit {
     pub tag: u64,
     pub result: Result<crate::machine::Summary, crate::machine::Failure>,

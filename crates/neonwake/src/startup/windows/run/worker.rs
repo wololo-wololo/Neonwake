@@ -516,7 +516,7 @@ fn classify(
                 }
                 cause => cause.to_string(),
             };
-            let execution = failure.execution.map(|g| g.failure);
+            let execution = failure.execution.as_ref().map(|g| &g.failure);
             // Setup, the first safepoint and a zero-budget entry can fail
             // before a fetch. A retired instruction or the immediate
             // fetch/decode/instruction phase supplies guest evidence.
@@ -532,6 +532,7 @@ fn classify(
                     .map(|f| f.steps),
             );
             if let Some(f) = execution {
+                record.import_call = f.import_call.as_deref().copied();
                 record.phase = phase_label(f.phase).into();
                 record.counts[8] = f.steps;
                 record.counts[9] = f.budget_used;

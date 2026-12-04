@@ -141,7 +141,7 @@ impl fmt::Display for StartupError {
 impl std::error::Error for StartupError {}
 
 /// The guest worker whose canonical execution failed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestFailure {
     pub thread: u64,
     pub failure: crate::machine::Failure,

@@ -80,6 +80,7 @@ impl<P: MemoryPort> GuestThread<P> {
                 result: Err(crate::machine::Failure {
                     error,
                     phase: crate::machine::Phase::Admission,
+                    import_call: None,
                     pc: self.entry.pc,
                     steps: 0,
                     budget_used: 0,
@@ -137,8 +138,9 @@ impl<P: MemoryPort> GuestThread<P> {
                 let outcome = machine
                     .run_call_reported(&mut self.participant, entry, budget)
                     .map_err(|failure| {
+                        let error = failure.error;
                         execution = Some(failure);
-                        failure.error
+                        error
                     })?;
                 budget = budget
                     .checked_sub(outcome.budget_used)
@@ -166,6 +168,7 @@ impl<P: MemoryPort> GuestThread<P> {
                     execution = returned.map(|outcome| crate::machine::Failure {
                         error: Error::PreinitUnconsumed,
                         phase: crate::machine::Phase::EntryReturn,
+                        import_call: None,
                         pc: RETURN_SENTINEL,
                         steps: outcome.steps,
                         budget_used: outcome.budget_used,

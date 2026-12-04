@@ -344,8 +344,17 @@ fn encode_evidence(record: &Record) -> String {
             v.to_string()
         }
     };
+    let import_call = record.import_call.map_or_else(
+        || "null".to_owned(),
+        |call| {
+            format!(
+                "{{\"import_id\":{},\"rsp\":{},\"args\":{:?}}}",
+                call.import.0, call.rsp.0, call.args
+            )
+        },
+    );
     format!(
-        "{{\"stage\":\"{}\",\"class\":\"{}\",\"reason\":\"{}\",\"phase\":\"{}\",\"flags\":{},\"options\":{},\"delegated\":{},\"counts\":{:?},\"elapsed_ms\":{},\"first_module\":{},\"first_offset\":{},\"stop_module\":{},\"stop_offset\":{},\"deferred_row_module\":{},\"deferred_row_symbol\":{},\"deferred_identity\":\"{}\"}}\n",
+        "{{\"stage\":\"{}\",\"class\":\"{}\",\"reason\":\"{}\",\"phase\":\"{}\",\"flags\":{},\"options\":{},\"delegated\":{},\"counts\":{:?},\"elapsed_ms\":{},\"first_module\":{},\"first_offset\":{},\"stop_module\":{},\"stop_offset\":{},\"deferred_row_module\":{},\"deferred_row_symbol\":{},\"deferred_identity\":\"{}\",\"import_call\":{import_call}}}\n",
         record.stage.label(),
         record.class.label(),
         record.code,

@@ -157,20 +157,22 @@ before the worker launches says `"not-attempted"`.
 
 ## Record
 
-`NWRUN001`, 320 bytes: stage (input, providers, plan, link, admission,
+`NWRUN002`, 392 bytes: stage (input, providers, plan, link, admission,
 lifecycle, dispatcher, run), class (refused-before-execution, entry-returned,
 deferred-import, unsupported-instruction, guest-memory-fault,
 budget-exhausted, run-limit, initializer-refused, execution-stop), flags
 (provider manifest, entry-owned main, first instruction reached, first
 instruction retired, initialization complete, entry started, pool and storage
 cleanup failures), options and delegated module count, a lowercase code, a
-phase, sixteen counts and private fields. The parent rejects unknown values,
+phase, sixteen counts, private identity fields and an optional failed-import call. The parent rejects unknown values,
 nonzero reserved bytes and inconsistent combinations: execution flags,
 steps or a phase before the run stage; an entry without initialization; a
 deferred-import class without a trap import, a row and the import phase;
 delegation without the option or before the lifecycle; more completed than
 planned initializer calls; deferred entries above the loader cap; steps above
-budget used; a budget out of range.
+budget used; a budget out of range; an import-call payload outside an import-phase
+failure; an invalid presence marker, overflowing import index or nonzero absent
+payload.
 
 Initializer stops carry `init:` before the execution code. An owning
 `DT_INIT` refused as `init:preinit-unconsumed` (#195) has class
@@ -199,7 +201,14 @@ Private fields (module ordinal and module-relative offset of the first
 initializer target and of the stop PC, the stopping deferred row's module and
 symbol index, and its `nid:library:module` identity) are written only to the
 `--evidence` file. The parent creates that file new and refuses an existing
-one before running anything (`evidence-exists`).
+one before running anything (`evidence-exists`). The private `import_call` object
+contains the failed call's import index, guest stack pointer and six integer
+arguments captured before dispatch (including deferred traps). It is `null` for
+other failures and successful returns, even after earlier successful imports.
+It contains no pointed-to memory, stack contents or full register dump. Capture
+uses constant time and fixed space per import, with one bounded allocation only
+when constructing an import failure; successful imports allocate nothing for it.
+The worker and parent must use the same record version.
 
 ## Evidence
 

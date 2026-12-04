@@ -76,12 +76,14 @@ fn reported_session_preserves_constructor_identity_and_completed_prefix() {
                 let execution = failure.execution.unwrap().failure;
                 if fail == 1 {
                     assert_eq!(execution.phase, Phase::Decode);
+                    assert_eq!(execution.import_call, None);
                     assert_eq!(execution.pc, GuestVa(s.base + 91));
                     assert_eq!((execution.steps, execution.budget_used), (4, 5));
                 } else {
                     assert_eq!(execution.phase, Phase::Import);
                     assert_eq!(execution.pc, GuestVa(u64::from(IMPORT)));
                     assert_eq!((execution.steps, execution.budget_used), (6, 7));
+                    assert_eq!(execution.import_call.as_ref().unwrap().import, ImportId(0));
                 }
                 assert_eq!(execution.error, error);
                 assert_eq!(s.word(8), u64::from_le_bytes([0xa5; 8]));
@@ -105,6 +107,18 @@ fn reported_session_preserves_failed_import_call_evidence() {
         let s = Setup::new(native, 1, 0, &[], |_, _, _| {
             let mut asm = Code::default();
             asm.begin();
+            for (reg, value) in [7, 6, 2, 1, 8, 9]
+                .into_iter()
+                .zip([11u32, 22, 33, 44, 55, 66])
+            {
+                // Code::imm supports low registers; explicit REX.B for r8/r9.
+                if reg >= 8 {
+                    asm.emit(&[0x49, 0xb8 + reg - 8]);
+                    asm.emit(&u64::from(value).to_le_bytes());
+                } else {
+                    asm.imm(reg, u64::from(value));
+                }
+            }
             asm.call(0);
             asm.end();
             asm
@@ -124,7 +138,11 @@ fn reported_session_preserves_failed_import_call_evidence() {
         assert_eq!(guest.failure.error, Error::MissingImport);
         assert_eq!(guest.failure.phase, Phase::Import);
         assert_eq!(guest.failure.pc, GuestVa(u64::from(IMPORT)));
-        assert_eq!(guest.failure.steps, 3);
+        assert_eq!(guest.failure.steps, 9);
+        let call = guest.failure.import_call.unwrap();
+        assert_eq!(call.import, ImportId(0));
+        assert_eq!(call.args, [11, 22, 33, 44, 55, 66]);
+        assert_eq!(call.rsp.0 % 16, 8);
         s.done(Some(Error::MissingImport));
     }
 }
@@ -221,10 +239,14 @@ fn independent_report_keeps_child_identity_and_guest_failure_over_root_cancellat
                 assert_eq!(guest.failure.pc, GuestVa(u64::from(IMPORT + 5 * 16)));
                 assert_eq!(guest.failure.phase, Phase::Import);
                 assert_eq!((guest.failure.steps, guest.failure.budget_used), (6, 8));
+                let call = guest.failure.import_call.as_ref().unwrap();
+                assert_eq!(call.import, ImportId(5));
+                assert_eq!(call.args[1], u64::MAX);
             } else {
                 assert_eq!(guest.failure.pc, GuestVa(s.base + 279));
                 assert_eq!(guest.failure.phase, Phase::Decode);
                 assert_eq!((guest.failure.steps, guest.failure.budget_used), (4, 6));
+                assert_eq!(guest.failure.import_call, None);
             }
             assert_eq!(s.word(0), 0);
             s.done(Some(error));
@@ -265,5 +287,32 @@ fn independent_report_host_timeout_has_no_cleanup_pc() {
         assert_eq!(failure.cause, StartupError::Execution(Error::Limit));
         assert_eq!(failure.execution, None);
         s.done(None);
+    }
+}
+
+#[test]
+fn a_later_instruction_failure_does_not_retain_an_earlier_import_call() {
+    for native in [false, true] {
+        let s = Setup::new(native, 1, 1, &[], |_, _, _| {
+            let mut asm = Code::default();
+            asm.begin();
+            asm.call(0);
+            asm.emit(&[0x0f, 0x0b]);
+            asm
+        });
+        let failure = run_machine_session_reported(
+            &s.machine,
+            &s.coordinator,
+            s.dispatcher(&[Service::ThreadSelf], false),
+            &s.pool,
+            &s.entry(),
+            RUN,
+        )
+        .unwrap_err();
+        let guest = failure.execution.unwrap();
+        assert_eq!(guest.failure.error, Error::UnsupportedInstruction);
+        assert_eq!(guest.failure.phase, Phase::Decode);
+        assert_eq!(guest.failure.import_call, None);
+        s.done(Some(Error::UnsupportedInstruction));
     }
 }

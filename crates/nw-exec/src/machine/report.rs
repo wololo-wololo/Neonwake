@@ -1,5 +1,6 @@
-//! Bounded execution evidence. No instruction bytes or register dumps are retained.
+//! Bounded execution evidence. No instruction bytes or full register dumps are retained.
 use super::{Error, Outcome, StopReason};
+use crate::coordinator::Request;
 use nw_memory::GuestVa;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,7 +20,7 @@ pub enum Phase {
 }
 
 /// A stopped canonical run, not a resumable register checkpoint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Failure {
     pub error: Error,
     pub phase: Phase,
@@ -33,6 +34,11 @@ pub struct Failure {
     /// Iterations charged from this call's instruction/transition budget,
     /// including the failing iteration, or zero when admission failed.
     pub budget_used: u64,
+    /// The failed import's six integer arguments and stack pointer, captured
+    /// before dispatch. Present only in the import phase; never dereferenced.
+    /// These guest values are private diagnostic data, not public log fields.
+    /// Boxed only when an import fails, keeping the outer error type small.
+    pub import_call: Option<Box<Request>>,
 }
 
 /// Successful run evidence without retaining the register image.
@@ -55,6 +61,7 @@ impl From<Outcome> for Summary {
 }
 
 pub(super) struct Trace {
+    pub import_call: Option<Request>,
     pub phase: Phase,
     pub pc: GuestVa,
     pub steps: u64,
@@ -64,6 +71,7 @@ impl Trace {
     pub fn start(pc: GuestVa) -> Self {
         Self {
             phase: Phase::Admission,
+            import_call: None,
             pc,
             steps: 0,
             budget_used: 0,
@@ -76,6 +84,11 @@ impl Trace {
             pc: self.pc,
             steps: self.steps,
             budget_used: self.budget_used,
+            import_call: if self.phase == Phase::Import {
+                self.import_call.map(Box::new)
+            } else {
+                None
+            },
         }
     }
 }
