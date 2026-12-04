@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! The mesh lowering of NGG primitive shaders (#88, slice 1: `Native`).
+//! The mesh lowering of NGG primitive shaders (#88): `Native`, and
+//! `Paired` for wave64 programs on 32-lane devices.
 //!
 //! Authored fixtures (`testing::ngg`) run in the interpreter against
-//! expectations worked out from the subgroup alone; the emitted modules are
-//! validated with `spirv-val` (ignored without the Vulkan SDK) and executed
-//! by a small SPIR-V evaluator here, since no device available runs a
-//! wave64 `Native` mesh module (the NVIDIA devices available have 32-lane subgroups only).
+//! expectations worked out from the subgroup alone; the emitted modules of
+//! both lowerings are validated with `spirv-val` (ignored without the
+//! Vulkan SDK) and executed by a small SPIR-V evaluator here, with the
+//! host subgroup size each lowering requires (64 for `Native`, which no
+//! device available runs: the NVIDIA devices have 32-lane subgroups only;
+//! 32 for `Paired`).
 
 #[path = "mesh/eval.rs"]
 mod eval;
@@ -21,18 +24,41 @@ use nw_shader::{
     wave::{WaveLowering, operations},
 };
 
+const NATIVE: WaveLowering = WaveLowering::Native { subgroup: 64 };
+
+/// The lowerings of a wave64 program: the device picks one
+/// (`mesh::select_mesh`).
+const LOWERINGS: [WaveLowering; 2] = [NATIVE, WaveLowering::Paired];
+
 fn native(waves: u32) -> MeshLowering {
     MeshLowering {
-        wave: WaveLowering::Native { subgroup: 64 },
+        wave: NATIVE,
         waves,
     }
 }
 
-fn lower(fixture: &ngg::Fixture, waves: u32) -> Result<Module, spirv::Error> {
+fn lower_as(
+    fixture: &ngg::Fixture,
+    wave: WaveLowering,
+    waves: u32,
+) -> Result<Module, spirv::Error> {
     let (function, plan) =
         compile_planned(&fixture.code(), ngg::CODE_ADDRESS, &fixture.options()).unwrap();
-    let shape = MeshShape::new(&fixture.module, native(waves)).unwrap();
+    let shape = MeshShape::new(&fixture.module, MeshLowering { wave, waves }).unwrap();
     spirv::emit_mesh(&function, &plan, shape)
+}
+
+fn lower(fixture: &ngg::Fixture, waves: u32) -> Result<Module, spirv::Error> {
+    lower_as(fixture, NATIVE, waves)
+}
+
+/// The host subgroup size a module's lowering requires.
+fn subgroup(module: &Module) -> u32 {
+    module
+        .interface()
+        .wave_lowering
+        .and_then(WaveLowering::required_subgroup)
+        .expect("a mesh module requires its subgroup size")
 }
 
 #[test]
@@ -81,9 +107,10 @@ fn evaluate(
     for (i, &word) in user_data.iter().enumerate().take(read) {
         control[interface.user_data_word(i as u32) as usize] = word;
     }
+    let host = subgroup(module);
     let run = eval::run(
         &parsed,
-        ngg::WAVE,
+        host,
         waves,
         order,
         &[
@@ -97,7 +124,7 @@ fn evaluate(
         return Err(format!("{} workgroup barriers", run.barriers));
     }
     let (count, primitives) = run.mesh_outputs[0];
-    let invocations = (waves * ngg::WAVE) as usize;
+    let invocations = (waves * host) as usize;
     if run.mesh_outputs.len() != invocations
         || run.mesh_outputs.iter().any(|&o| o != (count, count))
         || primitives != count
@@ -195,24 +222,48 @@ fn orders(waves: u32) -> [Vec<u32>; 2] {
     [(0..waves).collect(), (0..waves).rev().collect()]
 }
 
-/// Every fixture's emitted module, executed, produces the interpreter's
-/// mesh outputs under the contract, whatever order its subgroups run in.
+/// Every fixture's emitted module, under each lowering, executed, produces
+/// the interpreter's mesh outputs under the contract, whatever order its
+/// subgroups run in.
 #[test]
 fn emitted_modules_produce_the_contracts_outputs() {
     for (fixture, waves) in ngg::all() {
-        let module = lower(&fixture, waves).unwrap_or_else(|e| panic!("{}: {e:?}", fixture.name));
         let function = fixture.compile().unwrap();
         let expected = ngg::finish(
             &fixture,
             &ngg::run(&function, &fixture, waves).unwrap(),
             waves,
         );
-        for order in orders(waves) {
-            let output = evaluate(&module, &fixture, waves, &order)
-                .unwrap_or_else(|e| panic!("{} {order:?}: {e}", fixture.name));
-            assert_same(&format!("{} {order:?}", fixture.name), &output, &expected);
+        for wave in LOWERINGS {
+            let module = lower_as(&fixture, wave, waves)
+                .unwrap_or_else(|e| panic!("{} {wave:?}: {e:?}", fixture.name));
+            for order in orders(waves) {
+                let name = format!("{} {wave:?} {order:?}", fixture.name);
+                let output = evaluate(&module, &fixture, waves, &order)
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_same(&name, &output, &expected);
+            }
         }
     }
+}
+
+/// `Paired` runs each guest wave's lanes 32-63 in slot 1: a module that
+/// dropped slot 1's exports, or wrote them to slot 0's thread, would leave
+/// the upper half of every wave unexported. The fixtures with more than 32
+/// threads in a wave check that half; this checks they exist.
+#[test]
+fn paired_fixtures_reach_the_upper_half_of_a_wave() {
+    let upper = ngg::all()
+        .into_iter()
+        .filter(|(f, _)| {
+            let o = f.expected(f.subgroup.waves());
+            o.positions
+                .iter()
+                .enumerate()
+                .any(|(t, p)| t % 64 >= 32 && p.is_some())
+        })
+        .count();
+    assert!(upper >= 10, "{upper} fixtures export from lanes 32-63");
 }
 
 /// No workgroup variable of a mesh module has an initializer: the guest
@@ -221,33 +272,44 @@ fn emitted_modules_produce_the_contracts_outputs() {
 #[test]
 fn mesh_workgroup_memory_has_no_initializer() {
     for (fixture, waves) in ngg::all() {
-        let module = lower(&fixture, waves).unwrap();
-        let words = module.words();
-        let mut at = 5;
-        let mut workgroup = 0;
-        while at < words.len() {
-            let count = (words[at] >> 16) as usize;
-            // OpVariable with storage class Workgroup.
-            if words[at] & 0xFFFF == 59 && words[at + 3] == 4 {
-                workgroup += 1;
-                assert_eq!(
-                    count, 4,
-                    "{}: an initialised workgroup variable",
-                    fixture.name
-                );
-            }
-            at += count;
+        for wave in LOWERINGS {
+            workgroup_memory_has_no_initializer(
+                &fixture,
+                &lower_as(&fixture, wave, waves).unwrap(),
+            );
         }
-        // LDS, the allocation words and the usability words.
-        assert_eq!(workgroup, 3, "{}", fixture.name);
     }
+}
+
+fn workgroup_memory_has_no_initializer(fixture: &ngg::Fixture, module: &Module) {
+    let words = module.words();
+    let mut at = 5;
+    let mut workgroup = 0;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        // OpVariable with storage class Workgroup.
+        if words[at] & 0xFFFF == 59 && words[at + 3] == 4 {
+            workgroup += 1;
+            assert_eq!(
+                count, 4,
+                "{}: an initialised workgroup variable",
+                fixture.name
+            );
+        }
+        at += count;
+    }
+    // LDS, the allocation words and the usability words.
+    assert_eq!(workgroup, 3, "{}", fixture.name);
 }
 
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn fixtures_validate_for_vulkan_1_3() {
     for (fixture, waves) in ngg::all() {
-        support::validate(&fixture.name, &lower(&fixture, waves).unwrap());
+        for wave in LOWERINGS {
+            let name = format!("{} {wave:?}", fixture.name);
+            support::validate(&name, &lower_as(&fixture, wave, waves).unwrap());
+        }
     }
 }
 
@@ -341,6 +403,48 @@ fn fixtures_cover_the_contract() {
     }
 }
 
+/// The `OpAccessChain`s into the `BuiltIn Position` output of `module`: one
+/// per component of each position store.
+fn position_accesses(module: &Module) -> usize {
+    let words = module.words();
+    let instructions = || {
+        let mut at = 5;
+        std::iter::from_fn(move || {
+            let count = (*words.get(at)? >> 16) as usize;
+            let instruction = &words[at..at + count];
+            at += count;
+            Some(instruction)
+        })
+    };
+    // OpDecorate %id BuiltIn Position.
+    let position = instructions()
+        .find(|i| i[0] & 0xFFFF == 71 && i[2..] == [11, 0])
+        .expect("a Position output")[1];
+    // OpAccessChain %type %id %base ...
+    instructions()
+        .filter(|i| i[0] & 0xFFFF == 65 && i[3] == position)
+        .count()
+}
+
+/// An export whose operands are all wave-uniform (constants, with the
+/// launch EXEC) is still a per-lane write: `Paired` performs it for both of
+/// an invocation's guest threads.
+#[test]
+fn paired_performs_uniform_exports_in_both_slots() {
+    let module = ngg::module(
+        OutputPrimitive::TriStrip,
+        ProvokingVertex::First,
+        Passthrough::NoMessage,
+    );
+    let mut code = vec![vop1(OP_V_MOV_B32, 20, F_ONE)];
+    code.extend(exp(12, 0xF, [20, 20, 20, 20], true, false));
+    code.push(S_ENDPGM);
+    for (wave, stores) in [(NATIVE, 4), (WaveLowering::Paired, 8)] {
+        let lowered = lower_code_as(&code, &module, MeshLowering { wave, waves: 1 }).unwrap();
+        assert_eq!(position_accesses(&lowered), stores, "{wave:?}");
+    }
+}
+
 /// The words of every `OpExecutionMode` of `module`: mode, then literals.
 fn execution_modes(module: &Module) -> Vec<Vec<u32>> {
     let words = module.words();
@@ -356,27 +460,31 @@ fn execution_modes(module: &Module) -> Vec<Vec<u32>> {
     modes
 }
 
-/// A module declares the local size `[W, waves, 1]`, `T_max = waves * W`
-/// vertices and primitives of the stage's type, and requires what the
-/// Vulkan mesh gate checks.
+/// A module declares the local size `[S, waves, 1]` for the lowering's host
+/// subgroup S, `T_max = waves * W` vertices and primitives of the stage's
+/// type, and requires what the Vulkan mesh gate checks.
 #[test]
 fn modules_declare_their_limits_and_requirements() {
     for (output, mode) in [
         (OutputPrimitive::LineStrip, 5269),
         (OutputPrimitive::TriStrip, 5298),
     ] {
-        for waves in 1..=4 {
+        for (wave, waves) in LOWERINGS
+            .into_iter()
+            .flat_map(|w| (1..=4).map(move |n| (w, n)))
+        {
+            let host = wave.required_subgroup().unwrap();
             let fixture = ngg::Fixture {
                 name: format!("{output:?}"),
                 module: ngg::module(output, ProvokingVertex::First, Passthrough::Off),
                 subgroup: ngg::list(10, 10, 3, false),
                 knobs: ngg::Knobs::default(),
             };
-            let module = lower(&fixture, waves).unwrap();
+            let module = lower_as(&fixture, wave, waves).unwrap();
             let t_max = 64 * waves;
             let modes = execution_modes(&module);
             for expected in [
-                vec![17, 64, waves, 1],
+                vec![17, host, waves, 1],
                 vec![26, t_max],
                 vec![5270, t_max],
                 vec![mode],
@@ -384,7 +492,7 @@ fn modules_declare_their_limits_and_requirements() {
                 assert!(modes.contains(&expected), "{expected:?} in {modes:?}");
             }
             let r = module.interface().mesh_requirements().unwrap();
-            assert_eq!(r.local_size, [64, waves, 1]);
+            assert_eq!(r.local_size, [host, waves, 1]);
             assert_eq!((r.output_vertices, r.output_primitives), (t_max, t_max));
             // pos0 and one u32x4 parameter per vertex; 4 bytes of indices.
             assert_eq!(r.output_components, 4);
@@ -392,7 +500,7 @@ fn modules_declare_their_limits_and_requirements() {
             assert_eq!(r.primitive_output_bytes, 4);
             // LDS, the allocation words and one usability word per thread.
             assert_eq!(r.shared_memory_bytes, ngg::LDS_BYTES + 4 * (4 + t_max));
-            assert_eq!(r.subgroup_size, Some(64));
+            assert_eq!(r.subgroup_size, Some(host));
             assert!(r.full_subgroups && r.maximal_reconvergence);
             assert!(!r.zero_initialize_workgroup_memory);
             let basic = operations::BASIC | operations::BALLOT;
@@ -404,14 +512,25 @@ fn modules_declare_their_limits_and_requirements() {
 /// `code` lowered as the fixtures' stage, `module`, with `waves` waves:
 /// `Err` names the translation's or the emitter's refusal.
 fn lower_code(code: &[u32], module: &NggModule, waves: u32) -> Result<Module, String> {
+    lower_code_as(
+        code,
+        module,
+        MeshLowering {
+            wave: NATIVE,
+            waves,
+        },
+    )
+}
+
+fn lower_code_as(
+    code: &[u32],
+    module: &NggModule,
+    lowering: MeshLowering,
+) -> Result<Module, String> {
     let options = nw_shader::translate::TranslateOptions::ngg(module);
     let (function, plan) = compile_planned(code, ngg::CODE_ADDRESS, &options)?;
-    spirv::emit_mesh(
-        &function,
-        &plan,
-        MeshShape::new(module, native(waves)).unwrap(),
-    )
-    .map_err(|e| format!("{e:?}"))
+    spirv::emit_mesh(&function, &plan, MeshShape::new(module, lowering).unwrap())
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// What slice 1 cannot lower is refused by name, never emitted.
@@ -460,16 +579,31 @@ fn unsupported_programs_and_shapes_are_rejected() {
         lower_code(&[S_ENDPGM], &big, 1).err(),
         Some(format!("{:?}", Error::LdsSize(MAX_LDS_BYTES + 512)))
     );
-    for waves in [0, 5, 1 << 26, (1 << 26) + 1, u32::MAX] {
+    for wave in LOWERINGS {
+        for waves in [0, 5, 1 << 26, (1 << 26) + 1, u32::MAX] {
+            assert_eq!(
+                lower_code_as(&[S_ENDPGM], &module, MeshLowering { wave, waves }).err(),
+                Some(format!("{:?}", Error::WaveLowering(wave)))
+            );
+        }
+        assert!(lower_code_as(&[S_ENDPGM], &module, MeshLowering { wave, waves: 4 }).is_ok());
+    }
+    // Paired pairs the lanes of wave64 programs only, and the quad and
+    // one-lane lowerings are not mesh lowerings.
+    let mut wave32 = module;
+    wave32.wave = nw_gpu::ngg::WaveSize::Wave32;
+    for wave in [WaveLowering::Paired, WaveLowering::Native { subgroup: 64 }] {
         assert_eq!(
-            lower_code(&[S_ENDPGM], &module, waves).err(),
-            Some(format!(
-                "{:?}",
-                Error::WaveLowering(WaveLowering::Native { subgroup: 64 })
-            ))
+            lower_code_as(&[S_ENDPGM], &wave32, MeshLowering { wave, waves: 1 }).err(),
+            Some(format!("{:?}", Error::WaveLowering(wave)))
         );
     }
-    assert!(lower_code(&[S_ENDPGM], &module, 4).is_ok());
+    for wave in [WaveLowering::QuadWave, WaveLowering::LaneWave] {
+        assert_eq!(
+            lower_code_as(&[S_ENDPGM], &module, MeshLowering { wave, waves: 1 }).err(),
+            Some(format!("{:?}", Error::WaveLowering(wave)))
+        );
+    }
     // A compute function is not a mesh stage.
     let options = nw_shader::translate::TranslateOptions::compute(64, 0);
     let (function, plan) = compile_planned(&[S_ENDPGM], ngg::CODE_ADDRESS, &options).unwrap();
