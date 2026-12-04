@@ -141,7 +141,7 @@ exists for this result.
 | Constructors and services | Qualify process exit callbacks, thread-destructor registration and process-parameter access by exact provider and verified semantics. Authored C++ callback support alone does not admit the target provider. Run only after prior gates and retain the first real unsupported instruction/import. |
 | Guest graphics submission | Connect decoded PM4 state to retained shader, binding and attachment identities under a sealed canonical epoch. Existing authored scheduling and fixed offscreen draws are not this connection. |
 | Mesh and wave support | Reconcile launch records, subgroup formation, bound storage and pipelines; supply the required Paired wave64 mesh path on subgroup-32 hardware. Native-only mesh and separate #8 fixtures do not establish the combined path. |
-| Presentation | Consume the completed guest color buffer and version with correct swapchain ownership and retirement. A host-authored presentation check does not prove a guest frame. |
+| Presentation | Consume the completed guest color buffer and version with correct swapchain ownership and retirement. The [presentation side](GUEST_PRESENTATION.md) captures the exact published version and retires flips through present fences, but only authored buffers have been presented. A title frame still needs the decoded display calls (#141), guest submissions (#142) and startup. A host-authored presentation check does not prove a guest frame. |
 
 The graphics survey covers the #8/#88 stack and #15 optimizations. At the reviewed
 heads, #96 `661b0e7a` fixes wave-count bounds and allocation symmetry but remains

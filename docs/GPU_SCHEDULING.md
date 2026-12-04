@@ -504,3 +504,14 @@ occurs after a real enqueue and preserves unknown-completion quarantine; it is
 separate from the pre-submit failure. No environment variable enables injection.
 A raw completion sample below the last observation or above the last accepted
 submission quarantines the device before it can clear its in-flight state.
+
+Rendering completion is not presentation completion. `Scheduler::set_observer`
+reports each publication with the canonical version it created for every output
+backing, so a consumer such as a guest flip (#144,
+[GUEST_PRESENTATION.md](GUEST_PRESENTATION.md)) can read exactly that version
+before any later publication. The CLI keeps #40's `matrix` and #41's
+`vulkan-present` beside `replay-gpu`. #42's identical nonblocking read-lease API
+is already included here as the small prerequisite; its loader/executor changes
+remain on that PR. Independent review of costs, unsafe ownership and
+integration is required before merge. Required missing evidence must remain
+visible rather than closing #22 by claiming title playability.

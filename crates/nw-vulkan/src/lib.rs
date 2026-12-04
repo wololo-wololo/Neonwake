@@ -4,6 +4,7 @@
 
 pub mod binding;
 mod check;
+pub mod display;
 mod gpu;
 pub mod guest;
 mod host_import;
@@ -16,6 +17,8 @@ pub mod provider;
 pub mod residency;
 pub mod schedule;
 mod schedule_driver;
+#[cfg(windows)]
+pub mod screen;
 pub mod submission;
 
 use std::ffi::CStr;
@@ -86,6 +89,9 @@ pub enum Error {
     /// The device lacks what [`binding`]'s descriptor ring needs; the
     /// rejection names the first missing feature or limit.
     UnsupportedBinding(binding::Rejection),
+    /// A caller broke a documented precondition that is checked at run time,
+    /// such as an empty submission or a frame of the wrong size. Nothing ran.
+    InvalidRequest,
     Vulkan(vk::Result),
 }
 

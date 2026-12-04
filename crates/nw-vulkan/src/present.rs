@@ -57,13 +57,14 @@ unsafe extern "system" fn window_proc(
 }
 
 /// A top-level window of this thread and its module, destroyed when dropped.
-struct Window {
-    hwnd: HWND,
-    module: HINSTANCE,
+pub(crate) struct Window {
+    pub(crate) hwnd: HWND,
+    pub(crate) module: HINSTANCE,
 }
 
 impl Window {
-    fn new() -> Result<Self, Error> {
+    /// Creates and shows a window of outer size `(width, height)`.
+    pub(crate) fn new((width, height): (i32, i32)) -> Result<Self, Error> {
         let class = wide("NeonwakePresentationCheck");
         let title = wide("Neonwake presentation check");
         // SAFETY: `GetModuleHandleW` with a null name returns this program's
@@ -90,7 +91,6 @@ impl Window {
         if !registered {
             return Err(Error::Window);
         }
-        let (width, height) = SIZES[0];
         // SAFETY: `CreateWindowExW` needs a registered class and valid strings,
         // both live for the call. No parent, menu or creation data is used.
         let hwnd = unsafe {
@@ -124,7 +124,7 @@ impl Window {
     }
 
     /// Handles messages for this check's window; preserves thread quit messages.
-    fn pump(&self) {
+    pub(crate) fn pump(&self) {
         // SAFETY: `MSG` is plain data, for which all-zero bytes are valid.
         let mut message: MSG = unsafe { std::mem::zeroed() };
         // SAFETY: MSG is writable and hwnd is this thread's live window.
@@ -141,7 +141,7 @@ impl Window {
         }
     }
 
-    fn resize(&self, (width, height): (i32, i32)) -> Result<(), Error> {
+    pub(crate) fn resize(&self, (width, height): (i32, i32)) -> Result<(), Error> {
         let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
         // SAFETY: `SetWindowPos` needs a window handle; it fails safely if the
         // window was closed. The flags keep its position and order.
@@ -155,7 +155,7 @@ impl Window {
         }
     }
 
-    fn show(&self, command: SHOW_WINDOW_CMD) {
+    pub(crate) fn show(&self, command: SHOW_WINDOW_CMD) {
         // SAFETY: as for `resize`. The result is the previous visibility, not
         // an error.
         unsafe { ShowWindow(self.hwnd, command) };
@@ -800,7 +800,7 @@ fn present_device(expected: &[Profile], index: usize) -> Result<CheckResult, Err
     // SAFETY: as above.
     let family = unsafe { context.graphics_compute_family(physical) };
     let result = match family {
-        Some(family) if profile.is_supported() => Window::new().and_then(|window| {
+        Some(family) if profile.is_supported() => Window::new(SIZES[0]).and_then(|window| {
             // SAFETY: `context` enabled the surface extensions. A supported
             // profile means Vulkan 1.3 with `synchronization2` and
             // `dynamicRendering`, and `family` is a graphics and compute family
@@ -850,7 +850,7 @@ mod tests {
         let family = unsafe { context.graphics_compute_family(physical) }.unwrap();
         // SAFETY: context enabled all surface/maintenance dependencies; supported
         // profile and queried family meet Gpu::new, window is live and uniquely owned.
-        unsafe { Presenter::new(context, physical, family, Window::new().unwrap()) }.unwrap()
+        unsafe { Presenter::new(context, physical, family, Window::new(SIZES[0]).unwrap()) }.unwrap()
     }
     #[test]
     #[ignore = "needs Vulkan validation and a desktop; process exit releases quarantine"]
