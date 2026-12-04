@@ -68,12 +68,15 @@ const fn le<const W: usize, const B: usize>(w: [u32; W]) -> [u8; B] {
 }
 
 /// How far the admitted sequence has come. Each call is admitted only at
-/// its stage, so the order is exactly initialize, (reset, query), create,
-/// attributes, user, port, then the tick calls.
+/// its stage, once, so the order is exactly initialize, reset, query,
+/// create, attributes, user, port, then the tick calls (whose order is not
+/// enforced: see docs/AUDIO_OUTPUT.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
     Fresh,
     Initialized,
+    Reset,
+    Queried,
     Created,
     Attributed,
     User,
@@ -95,7 +98,7 @@ impl Default for Context {
 impl Context {
     /// Stops the session unless the sequence is at `stage`. O(1).
     pub(super) fn at(&self, stage: Stage) -> Result<(), Error> {
-        refuse(self.stage == stage)
+        require(self.stage == stage)
     }
     /// Moves from `from` to `to`, or stops the session. O(1).
     pub(super) fn step(&mut self, from: Stage, to: Stage) -> Result<(), Error> {
@@ -111,19 +114,19 @@ impl Context {
             _ => Err(Error::UnsupportedProfile),
         }
     }
-    /// `handle` for a port-style call, or 0 (no port) if it names the
-    /// context port, which only the context calls reach. O(1).
-    pub(super) fn classic(&self, handle: u64) -> u64 {
-        if self.stage == Stage::Port(handle) {
-            0
-        } else {
-            handle
-        }
+    /// Stops the session unless the port exists. O(1).
+    pub(super) fn at_port(&self) -> Result<(), Error> {
+        require(matches!(self.stage, Stage::Port(_)))
+    }
+    /// `handle` for a port-style call, or `None` if it names the context
+    /// port, which only the context calls reach. O(1).
+    pub(super) fn classic(&self, handle: u64) -> Option<u64> {
+        (self.stage != Stage::Port(handle)).then_some(handle)
     }
 }
 
 /// `Ok` if `admitted`, else the session stop every unadmitted value gets.
-pub(super) fn refuse(admitted: bool) -> Result<(), Error> {
+pub(super) fn require(admitted: bool) -> Result<(), Error> {
     admitted.then_some(()).ok_or(Error::UnsupportedProfile)
 }
 /// Whether a context parameter record is exactly the admitted one. O(1).
@@ -140,7 +143,11 @@ pub(super) fn attributes(records: &[u8]) -> Option<[u64; 2]> {
     let value = |r: &[u8; ATTR_LEN as usize], id: u32| {
         let word = |at: usize| r[at..].first_chunk().map(|w| u64::from_le_bytes(*w));
         let rid = r.first_chunk().map(|w| u32::from_le_bytes(*w));
-        (rid == Some(id) && word(16) == Some(1)).then(|| word(8))?
+        if rid == Some(id) && word(16) == Some(1) {
+            word(8)
+        } else {
+            None
+        }
     };
     Some([value(a, ATTR_IDS[0])?, value(b, ATTR_IDS[1])?])
 }
@@ -229,11 +236,13 @@ mod tests {
         c.step(Stage::Fresh, Stage::Initialized).unwrap();
         assert!(c.step(Stage::Fresh, Stage::Initialized).is_err());
         assert!(c.port(i64::from(CONTEXT)).is_err());
-        assert_eq!(c.classic(7), 7);
+        assert!(c.at_port().is_err());
+        assert_eq!(c.classic(7), Some(7));
         c.stage = Stage::Port(7);
         assert_eq!(c.port(i64::from(CONTEXT)), Ok(7));
+        assert!(c.at_port().is_ok());
         assert!(c.port(i64::from(USER)).is_err());
-        assert_eq!(c.classic(7), 0, "the context port is not a classic port");
-        assert_eq!(c.classic(8), 8);
+        assert_eq!(c.classic(7), None, "the context port is not a classic port");
+        assert_eq!(c.classic(8), Some(8));
     }
 }

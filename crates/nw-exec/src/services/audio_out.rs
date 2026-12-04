@@ -442,9 +442,9 @@ impl Audio {
     pub(super) fn split(&mut self) -> (&mut Ports<Waiter>, &[u8]) {
         (&mut self.ports, &self.scratch)
     }
-    /// A port-style call's `handle`, or 0 (names no port, so EBADF) if it
+    /// A port-style call's `handle`, or `None` (EBADF to the caller) if it
     /// is the context port's, which only context calls reach. O(1).
-    pub(super) fn classic(&self, handle: u64) -> u64 {
+    pub(super) fn classic(&self, handle: u64) -> Option<u64> {
         self.context.classic(handle)
     }
     /// Closes a port; its blocked caller is answered ECANCELED later.

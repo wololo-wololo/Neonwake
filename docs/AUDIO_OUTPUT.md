@@ -106,7 +106,8 @@ is O(1). Retained memory is at most one granule per port
 (2 MiB at the caps) plus what the device buffers (`depth` granules).
 Every context-library call is O(1) (fixed-size records and one sequence
 stage), except port create (`open`, O(log P)) and push (`output` of a
-static 1 KiB silent granule, O(log P + B), with no fill or allocation).
+static 1 KiB silent granule, O(log P + B): no fill, one 1 KiB copy per
+block, and only the port's first block allocates).
 
 ## Decisions
 
@@ -194,21 +195,24 @@ evidence records the argument values one caller passes; module
 | Service | Arguments | Admitted | Answer |
 | --- | --- | --- | --- |
 | `AudioCtxInitialize` | none | first context call, once | 0 |
-| `AudioCtxResetParam` | record (24 bytes, writable) | after initialize | 0; writes nothing |
-| `AudioCtxQueryMemory` | record, size out (u64) | after initialize; the recorded record | 0; size `MEMORY` |
-| `AudioCtxCreate` | record, memory, size, context out (u32) | after initialize; the recorded record; size `MEMORY`; memory writable | 0; context handle |
+| `AudioCtxResetParam` | record (24 bytes, writable) | after initialize, once | 0; writes nothing |
+| `AudioCtxQueryMemory` | record, size out (u64) | after the reset, once; the recorded record | 0; size `MEMORY` |
+| `AudioCtxCreate` | record, memory, size, context out (u32) | after the query, once; the recorded record; size `MEMORY`; memory writable | 0; context handle |
 | `AudioCtxSetAttributes` | context, records (2 x 24 bytes), count | after create; count 2; the recorded ids, value sizes and value bytes | 0; nothing applied |
 | `AudioCtxUserCreate` | kind, user out (u32) | after the attributes; the recorded kind | 0; user handle |
 | `AudioCtxPortCreate` | context, record (64 bytes), port out (u32) | after the user; the recorded record naming the user handle | 0; port handle, port opened |
 | `AudioCtxPortGetState` | port, record address | after the port | EOPNOTSUPP |
 | `AudioCtxAdvance` | context | after the port | 0 |
-| `AudioCtxPush` | context, 1 | after the port | 0, once a granule is queued |
+| `AudioCtxPush` | context, 1 | after the port; one pusher at a time | 0, once a granule is queued |
 
 Anything else stops the session (`UnsupportedProfile`): another value,
 another order, a call repeated where the sequence admits it once, a
-handle of the wrong kind, and a guest fault on any record or output. A
-host device that cannot open or keep the port stops it as
-`UnsupportedHost`. So every guest-visible answer of the family is 0,
+handle of the wrong kind, a guest fault on any record or output, and a
+push while another caller's push is blocked. A host device that cannot
+open or keep the port stops it as `UnsupportedHost` (enforced by
+`a_push_on_a_failed_device_stops_the_session` and
+`a_lost_device_under_a_push_stops_the_session`; the second pusher by
+`a_second_pusher_while_one_is_blocked_stops_the_session`). So every guest-visible answer of the family is 0,
 except the port-state answer below.
 
 - Decision: admit the sequence with exactly the recorded values and
@@ -261,6 +265,11 @@ except the port-state answer below.
   all-zero in both admitted encodings, and S16 is the one every host
   device plays. Silence keeps the device pacing real while no guest
   audio is heard.
+- Decision: the tick calls (port state, advance, push) are each admitted
+  any number of times, in any order, once the port exists. The recorded
+  advance and push run on different guest threads, so their interleaving
+  is not fixed, and none of the three changes the sequence's state, so no
+  order of them can reach a state the evidence does not show.
 - Decision: advance is a no-op answering 0, because each push already
   submits its own granule, so there is nothing left for advance to move
   (enforced by the happy-path test; a wrong context stops,
@@ -273,7 +282,9 @@ except the port-state answer below.
 - Decision: the port attribute call stays refused (its import stays a
   diagnostic trap), because its entries carry the mix buffers and their
   layout is not decoded: a success would drop the title's audio without
-  saying so (enforced by `the_port_attribute_call_stays_refused`). The
+  saying so. It has no `Service`, so a catalog cannot bind it; the
+  session stops at it (shown by `the_port_attribute_call_stays_refused`,
+  which binds it to a trap as a target's unbound import is). The
   recorded tick calls it before advance and push, so the target's tick
   stops the session there. Admitting it needs:
   1. the argument list and the entry count;

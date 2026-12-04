@@ -363,6 +363,10 @@ enum Bad {
     None,
     SkipInit,
     InitTwice,
+    SkipReset,
+    ResetTwice,
+    SkipQuery,
+    QueryTwice,
     /// Flips one byte of the context parameter record.
     Param(usize),
     /// A parameter record in unmapped memory.
@@ -374,7 +378,8 @@ enum Bad {
     AttrCount,
     /// Flips one byte of the attribute records.
     Attr(usize),
-    AttrValue,
+    /// A wrong value byte for the attribute record of this index.
+    AttrValue(usize),
     UserKind,
     PortContext,
     /// Flips one byte of the port parameter record.
@@ -405,7 +410,12 @@ fn sequence(g: &mut Guest, bad: Bad, ticks: usize) -> Result<Answers, Error> {
     }
     // The reset writes nothing; the caller then sets the record itself.
     put(g, PARAM, &[0xa5; 0x18]);
-    ok(g.raw(RESET, &[PARAM])?)?;
+    if bad != Bad::SkipReset {
+        ok(g.raw(RESET, &[PARAM])?)?;
+    }
+    if bad == Bad::ResetTwice {
+        g.raw(RESET, &[PARAM])?;
+    }
     assert_eq!(g.read(PARAM, 0x18), [0xa5; 0x18]);
     let mut param = le(&[3, 36, 0, 2, 256, 1]);
     if let Bad::Param(i) = bad {
@@ -414,8 +424,19 @@ fn sequence(g: &mut Guest, bad: Bad, ticks: usize) -> Result<Answers, Error> {
     put(g, PARAM, &param);
     let at = if bad == Bad::ParamFault { HOLE } else { PARAM };
     let size_out = if bad == Bad::NullSizeOut { 0 } else { SIZE };
-    ok(g.raw(QUERY, &[at, size_out])?)?;
-    let size = g.word(SIZE);
+    if bad != Bad::SkipQuery {
+        ok(g.raw(QUERY, &[at, size_out])?)?;
+    }
+    if bad == Bad::QueryTwice {
+        g.raw(QUERY, &[at, size_out])?;
+    }
+    // Without a query the caller would have no size; use the answer of
+    // an admitted sequence's query (4 KiB is within the mapping).
+    let size = if bad == Bad::SkipQuery {
+        0x1000
+    } else {
+        g.word(SIZE)
+    };
     assert!(size > 0 && size <= 0x10_0000, "a size the guest can map");
     let size_arg = if bad == Bad::Size { size + 1 } else { size };
     ok(g.raw(CREATE, &[PARAM, MEMORY, size_arg, CTX])?)?;
@@ -424,17 +445,20 @@ fn sequence(g: &mut Guest, bad: Bad, ticks: usize) -> Result<Answers, Error> {
     }
     let ctx = u64::from(half(g, CTX));
     let mut records = Vec::new();
-    for id in [2u32, 1] {
+    // Distinct value bytes, 16 apart in otherwise zero memory.
+    for (k, id) in [2u32, 1].into_iter().enumerate() {
+        let value = ATTR_VALUE + 0x10 * k as u64;
         records.extend(id.to_le_bytes());
         records.extend([0xcc; 4]);
-        records.extend(ATTR_VALUE.to_le_bytes());
+        records.extend(value.to_le_bytes());
         records.extend(1u64.to_le_bytes());
+        let byte = if bad == Bad::AttrValue(k) { 2 } else { 1 };
+        put(g, value, &[byte]);
     }
     if let Bad::Attr(i) = bad {
         records[i] ^= 1;
     }
     put(g, ATTR_RECORDS, &records);
-    put(g, ATTR_VALUE, &[if bad == Bad::AttrValue { 2 } else { 1 }]);
     let attr_ctx = if bad == Bad::AttrContext {
         ctx + 1
     } else {
@@ -537,13 +561,18 @@ fn any_other_value_or_order_stops_the_session() {
     let mut cases = vec![
         Bad::SkipInit,
         Bad::InitTwice,
+        Bad::SkipReset,
+        Bad::ResetTwice,
+        Bad::SkipQuery,
+        Bad::QueryTwice,
         Bad::ParamFault,
         Bad::NullSizeOut,
         Bad::Size,
         Bad::CreateTwice,
         Bad::AttrContext,
         Bad::AttrCount,
-        Bad::AttrValue,
+        Bad::AttrValue(0),
+        Bad::AttrValue(1),
         Bad::UserKind,
         Bad::PortContext,
         Bad::StatePort,
@@ -868,5 +897,49 @@ fn the_first_call_of_a_session_opens_a_port_without_an_init() {
         let dev = device.lock().unwrap();
         assert!(dev.wake.is_some(), "the open opened a device stream");
         assert_eq!(dev.granules.len(), 1);
+    }
+}
+
+/// Two pushers at once (one blocked, one arriving) is not established, so
+/// the second stops the session instead of answering a status.
+#[test]
+fn a_second_pusher_while_one_is_blocked_stops_the_session() {
+    for backend in BACKENDS {
+        let device = Shared::default();
+        let mut d = audio_driver(Some(&device), 1, backend);
+        let [first, second]: [Guest; 2] = d.guests(2).try_into().ok().unwrap();
+        let _a = d.spawn(first, |g| sequence(g, Bad::None, 2));
+        let step = Arc::new(AtomicUsize::new(0));
+        let go = Arc::clone(&step);
+        let b = d.spawn(second, move |g| {
+            await_step(g, &go, 1)?;
+            let ctx = u64::from(half(g, CTX));
+            g.raw(PUSH, &[ctx, 1])
+        });
+        d.run_while(|d| !blocked(d)).unwrap();
+        step.store(1, Ordering::SeqCst);
+        assert_eq!(d.run(2), Err(Error::UnsupportedProfile));
+        assert_eq!(b.join().unwrap(), Err(Error::Closed));
+    }
+}
+
+/// A push on a port whose device already failed stops the session at the
+/// call (no block), as a host failure.
+#[test]
+fn a_push_on_a_failed_device_stops_the_session() {
+    for backend in BACKENDS {
+        let device = Shared::default();
+        let lose = Arc::clone(&device);
+        let error = stopped(
+            &device,
+            move |g| {
+                let ctx = sequence(g, Bad::None, 0)?[1] as u64;
+                lose.lock().unwrap().lost = true;
+                g.raw(PUSH, &[ctx, 1])
+            },
+            backend,
+        );
+        assert_eq!(error, Error::UnsupportedHost);
+        assert!(device.lock().unwrap().granules.is_empty());
     }
 }

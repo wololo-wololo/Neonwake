@@ -39,7 +39,7 @@ type Mask = u64;
 /// members, by convention the first declared. A new family is one new arm
 /// naming its own leader, so there is no family number to pick and two
 /// branches adding families cannot collide (`fits` checks the leader).
-const fn family(service: Service) -> Service {
+pub(super) const fn family(service: Service) -> Service {
     use Service::*;
     match service {
         FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => FileOpen,
