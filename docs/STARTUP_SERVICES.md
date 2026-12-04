@@ -1940,17 +1940,34 @@ store to it since. Without an entry block, a call stops the session with
 Its own family. The startup owner names the envelope admission already
 checked and relocated (`StartupOwner::process_parameters`) when it builds the
 dispatcher, so the answer is the same canonical bytes the loader admitted,
-never a copy. A process whose main module declares no envelope stops the
-session (`UnsupportedProfile`) instead of answering null.
+never a copy. The dispatcher keeps the envelope's range, the final view that
+held it at admission and that view's canonical Memory, never a bare address.
+Each call answers only if three things still hold: the session's coordinator
+serves that Memory (another address space is `StaleCapability`); the admitted
+view is still mapped (a replaced or unmapped view is `StaleCapability`); and
+the whole range is readable through the session's checked access (otherwise
+the access error, such as `Permission`). Any failure stops the session; no
+address is answered. A process whose main module declares no envelope stops
+the session (`UnsupportedProfile`) instead of answering null.
 
 - Decision: answer the envelope's start, because a companion C library reads
   the process parameters through this getter during its own initializer and
   takes its error path on a null answer. Private real-input evidence of that
   call order stays local.
-- Cost: O(1) per call; one `Option<GuestVa>` in the dispatcher.
+- Decision: re-check the envelope on every call instead of trusting the
+  address captured when the dispatcher was built, because an envelope view
+  can be replaced or have its protection changed after admission, and an
+  address alone cannot tell the admitted envelope from what replaced it.
+- Cost: O(log M) per call for M mappings (one memory-identity check, one
+  mapping lookup, one checked access); one optional `Memory` handle, mapping
+  and range in the dispatcher.
 - Tests: `the_process_parameter_getter_answers_the_bound_envelope_address`,
-  `the_process_parameter_getter_stops_without_an_envelope` and
-  `the_owner_names_the_main_process_envelope_to_its_dispatcher`.
+  `the_process_parameter_getter_stops_on_another_memorys_envelope`,
+  `the_process_parameter_getter_stops_without_an_envelope` (dispatcher);
+  `the_owner_names_the_main_process_envelope_to_its_dispatcher`,
+  `guest_code_reads_the_admitted_envelope_address_from_the_getter` and
+  `a_replaced_or_unreadable_envelope_stops_the_getter_instead_of_answering`
+  (owner, with guest code and a real session).
 
 ## Registry and clock evidence
 

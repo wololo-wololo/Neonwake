@@ -24,9 +24,10 @@ use crate::{
     linking::StaticTls,
     machine::{MAX_CODE_RANGES, Machine, Summary},
     services::{
-        DispatchError, Dispatcher, InitializedEntry, ReadLimits, ReadPath, RunLimits, Service,
-        StartupFailure, catalog::Catalog, run_initialized_machine_session_reported,
-        run_machine_session_reported, validate_run_request, waits,
+        DispatchError, Dispatcher, InitializedEntry, ProcessEnvelope, ReadLimits, ReadPath,
+        RunLimits, Service, StartupFailure, catalog::Catalog,
+        run_initialized_machine_session_reported, run_machine_session_reported,
+        validate_run_request, waits,
     },
     tls::{self, EntryRequest, PoolConfig, ThreadPool, TlsModuleId},
 };
@@ -388,10 +389,6 @@ impl<'a> StartupOwner<'a> {
             return Err(crate::Error::Range);
         }
         let address = GuestVa(parameter.range().start().0 + offset);
-        let mapping_error = |error| match error {
-            nw_memory::Error::StaleMapping => crate::Error::StaleCapability,
-            error => error.into(),
-        };
         let Some(coordinator) = &self.coordinator else {
             // The mapping read lease excludes replacements through all aliases.
             let lease = self
@@ -461,8 +458,13 @@ impl<'a> StartupOwner<'a> {
             },
         )
         .map(|mut dispatcher| {
-            dispatcher
-                .bind_process_parameters(self.process_parameters().map(|p| p.range().start()));
+            dispatcher.bind_process_parameters(self.process_parameters().map(|p| {
+                ProcessEnvelope {
+                    memory: self.memory().clone(),
+                    mapping: p.mapping(),
+                    range: p.range(),
+                }
+            }));
             dispatcher
         })
         .map_err(SessionError::Dispatch)
@@ -575,4 +577,13 @@ fn release(pool: Option<Arc<Mutex<ThreadPool>>>, image: LinkedImage<'_>) -> Clea
     }
     cleanup.storage = image.close().err();
     cleanup
+}
+
+/// A capability's mapping lookup: a replaced or unmapped view is a stale
+/// capability; every other memory error keeps its own meaning.
+pub(crate) fn mapping_error(error: nw_memory::Error) -> crate::Error {
+    match error {
+        nw_memory::Error::StaleMapping => crate::Error::StaleCapability,
+        error => error.into(),
+    }
 }

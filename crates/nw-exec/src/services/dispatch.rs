@@ -42,7 +42,7 @@ use crate::coordinator::{
 };
 use crate::{Error, machine::Machine};
 use nw_kernel::{GuestClock, Services};
-use nw_memory::GuestVa;
+use nw_memory::{ByteRange, GuestVa, Mapping, Memory};
 use std::fmt;
 
 /// An abstract startup service. Names are the repository's own; binding a
@@ -1440,6 +1440,36 @@ impl fmt::Display for DispatchError {
 }
 impl std::error::Error for DispatchError {}
 
+/// The admitted process parameter envelope the getter answers: its relocated
+/// guest range, the final view admission found it in, and that view's
+/// canonical Memory. Each call checks all three against the session
+/// ([`Self::answer`]); nothing here is a bare address.
+pub(crate) struct ProcessEnvelope {
+    pub(crate) memory: Memory,
+    pub(crate) mapping: Mapping,
+    pub(crate) range: ByteRange,
+}
+impl ProcessEnvelope {
+    /// The envelope's start, only while the session's coordinator serves this
+    /// envelope's Memory (`StaleCapability` otherwise), the admitted view is
+    /// still mapped (a replaced or unmapped view is `StaleCapability`) and
+    /// the whole range is readable through the session's checked access.
+    /// O(log M) for M mappings.
+    fn answer<P: MemoryPort>(
+        &self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+    ) -> Result<u64, Error> {
+        coordinator.check_memory(&self.memory)?;
+        self.memory
+            .protection(self.mapping)
+            .map_err(crate::startup::mapping_error)?;
+        let (start, len) = (self.range.start(), self.range.len() as usize);
+        coordinator.service(sealed, |access| access.check(start, len, false))?;
+        Ok(start.0)
+    }
+}
+
 /// The driver's provider state: the import table, the descriptor table and
 /// the sync objects. Every call runs on the driver thread in a sealed epoch.
 pub struct Dispatcher {
@@ -1474,8 +1504,8 @@ pub struct Dispatcher {
     /// the argument getters answer from. `None` without one: a getter call
     /// then stops the session rather than invent arguments.
     arguments: Option<GuestVa>,
-    /// The main module's process parameter envelope, from the owner.
-    parameters: Option<GuestVa>,
+    /// The main module's admitted process parameter envelope, from the owner.
+    parameters: Option<ProcessEnvelope>,
     /// The GPU submission and display provider, once installed.
     #[cfg(feature = "gpu")]
     gpu: Option<Box<super::gpu::Gpu>>,
@@ -2267,12 +2297,13 @@ impl Dispatcher {
 
     /// The startup owner names the main module's admitted process parameter
     /// envelope when it builds the dispatcher. O(1).
-    pub(crate) fn bind_process_parameters(&mut self, envelope: Option<GuestVa>) {
+    pub(crate) fn bind_process_parameters(&mut self, envelope: Option<ProcessEnvelope>) {
         self.parameters = envelope;
     }
-    /// The process parameter envelope the getter answers, for inspection.
+    /// The start of the process parameter envelope the getter answers, for
+    /// inspection.
     pub fn process_parameters(&self) -> Option<GuestVa> {
-        self.parameters
+        self.parameters.as_ref().map(|e| e.range.start())
     }
 
     /// The session binds resolver authority from the exact GuestThread it just
@@ -2354,6 +2385,13 @@ impl Dispatcher {
                 self.network.commit(next);
                 return Ok(());
             }
+            // No argument is read; the envelope is checked against this
+            // session before its address is answered.
+            Service::ProcessParameters => Ok(self
+                .parameters
+                .as_ref()
+                .ok_or(Error::UnsupportedProfile)?
+                .answer(coordinator, sealed)?),
             // Refused without entering guest access: no argument is read.
             Service::ImageLoadStart => {
                 return Err(Error::ModuleLifecycle(self.modules.image(Image::LoadStart)));
@@ -2800,9 +2838,6 @@ impl Dispatcher {
                 let block = self.arguments.ok_or(Error::UnsupportedProfile)?;
                 Ok(Ok(block.0 + 8))
             }
-            Service::ProcessParameters => {
-                Ok(Ok(self.parameters.ok_or(Error::UnsupportedProfile)?.0))
-            }
             Service::PosixClockGettime => {
                 let id = int(&args, 0)? as i32;
                 let output = GuestVa(int(&args, 1)? as u64);
@@ -2893,8 +2928,10 @@ impl Dispatcher {
                 .unload(int(&args, 0)? as u32)
                 .map(|()| Ok(0))
                 .map_err(Error::ModuleLifecycle),
-            // Refused in `serve` before decoding.
-            Service::ImageLoadStart | Service::ImageStopUnload => Err(Error::Host),
+            // Refused or answered in `serve` before decoding.
+            Service::ImageLoadStart | Service::ImageStopUnload | Service::ProcessParameters => {
+                Err(Error::Host)
+            }
             // Only a null parameter record is proven; any other is refused.
             Service::UserInitialize => match int(&args, 0)? {
                 0 => Ok(self.local.user_init()),

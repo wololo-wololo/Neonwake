@@ -13,7 +13,8 @@ use crate::services::preflight::{Import, STT_FUNC, check};
 use crate::services::sync::{INFINITE, RESET_AUTO, RESET_MANUAL};
 use crate::services::waits::{Limits, now};
 use crate::services::{
-    Dispatcher, KEYS_MAX, Provider, ProviderKey, ReadLimits, ReadPath, Registry, Service,
+    Dispatcher, KEYS_MAX, ProcessEnvelope, Provider, ProviderKey, ReadLimits, ReadPath, Registry,
+    Service,
 };
 use crate::tls::{
     Arg, EntryKind, EntryRequest, PoolConfig, StaticTlsPlan, ThreadBlock, ThreadPool, TlsCaps,
@@ -2359,12 +2360,23 @@ mod local {
     }
 }
 
+/// An envelope of `len` bytes at `start`, inside one of `memory`'s views.
+fn envelope(memory: &Memory, start: u64, len: u64) -> ProcessEnvelope {
+    let range = ByteRange::new(GuestVa(start), len).unwrap();
+    ProcessEnvelope {
+        memory: memory.clone(),
+        mapping: memory.resolve(range).unwrap(),
+        range,
+    }
+}
+
 #[test]
 fn the_process_parameter_getter_answers_the_bound_envelope_address() {
-    const ENVELOPE: u64 = 0x1_2345_6000;
+    const ENVELOPE: u64 = ROM + 0x100;
     let mut d = Driver::new(Limits::DEFAULT);
     d.dispatcher
-        .bind_process_parameters(Some(GuestVa(ENVELOPE)));
+        .bind_process_parameters(Some(envelope(&d.memory, ENVELOPE, 64)));
+    assert_eq!(d.dispatcher.process_parameters(), Some(GuestVa(ENVELOPE)));
     let main = d.main(|g| {
         // Arguments are not read; the same address answers every call.
         assert_eq!(
@@ -2376,6 +2388,31 @@ fn the_process_parameter_getter_answers_the_bound_envelope_address() {
     });
     d.run_while(|_| !main.worker.is_finished()).unwrap();
     main.worker.join().unwrap().unwrap();
+    d.join_workers();
+}
+
+#[test]
+fn the_process_parameter_getter_stops_on_another_memorys_envelope() {
+    // Same address, same layout, but another address space: never answered.
+    let foreign = Memory::with_backend(1 << 20, Backend::Model);
+    let backing = foreign.allocate(4096).unwrap();
+    let range = ByteRange::new(GuestVa(ROM), 4096).unwrap();
+    foreign.map(range, backing, 0, Protection::Read).unwrap();
+    let mut d = Driver::new(Limits::DEFAULT);
+    d.dispatcher
+        .bind_process_parameters(Some(envelope(&foreign, ROM + 0x100, 64)));
+    let main = d.main(|g| {
+        let rax = g.call(Service::ProcessParameters, &[])?;
+        panic!("a foreign envelope reached the guest: {rax:#x}");
+    });
+    assert_eq!(
+        d.run_while(|_| !main.worker.is_finished()),
+        Err(Error::StaleCapability)
+    );
+    assert!(matches!(
+        main.worker.join().unwrap(),
+        Err(End::Fail(Error::Closed))
+    ));
     d.join_workers();
 }
 

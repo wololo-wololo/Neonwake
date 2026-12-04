@@ -38,6 +38,7 @@ pub mod waits;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
+pub(crate) use dispatch::ProcessEnvelope;
 pub use dispatch::{
     ATTRIBUTE_LEN, BUFFER_ENTRY_LEN, COMMAND_BUFFER_LEN, DispatchError, Dispatcher,
     FLIP_STATUS_LEN, SUBMISSION_LEN, Service,
