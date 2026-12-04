@@ -8,7 +8,7 @@ in merge ancestry:
 | --- | --- |
 | Startup, teardown and kernel services | #169, #170, #171, #179, #185 |
 | User, controller and audio services | #173, #174, #177, #178, #180, #181, #184, #197 |
-| GPU, display and command builders | #176, #182, #183, #186, #198, #199, #200 |
+| GPU, display and command builders | #176, #182, #183, #186, #198, #199, #200, #203 |
 
 ## Review corrections
 
@@ -33,7 +33,7 @@ in merge ancestry:
   before a later command fails. Each waiting caller receives its event; excess
   events coalesce without work proportional to the guest flip count.
 
-The draw extension also rejects canonical target/index feedback from writable
+The initial draw extension also rejects canonical target/index feedback from writable
 shader buffers, checks dimensions and aggregate vertex/raster work before
 expensive processing, validates before expanding dependencies, and coalesces
 duplicate access records. It admits the explicit triangle edge profile only,
@@ -94,7 +94,7 @@ profiles remain deliberately narrow; unsupported calls continue to refuse.
 Controller and audio host-device behavior beyond the documented fixtures remains
 separate. Hardware validation on one NVIDIA GPU does not establish other vendors.
 
-## Final validation
+## Prior 20-PR validation
 
 Runtime/test source: `7783cb9f2371af3e26cfc220c7742b6f8507fb31`. The subsequent evidence-only
 commit changes this document. The frozen source passed formatting, workspace
@@ -151,3 +151,76 @@ missing local validation-layer setup and a resource-exhausted release link are
 retained locally and excluded from passing results. The historical CI conflict
 source remains unproven as described above. Wide-index feature absence and
 other GPU vendors are not hardware-covered by this adapter.
+
+## PR #203: display-sized draw follow-up
+
+This follow-up preserves author head `a30a3466408d3732b708e46a767805baa6dc5c18`
+and the prior 20-PR umbrella through merge ancestry. Reviewed runtime/test source
+is `e12a3ab1f30e319b54345b2e19dec2b34feacc14`; the subsequent documentation-only
+commit records its evidence.
+
+Review reproduced two defects before fixing them:
+
+- Unreferenced draw metadata could size shared images and overflow the scratch
+  charge. Extent now comes from validated operation references in the bounded
+  operation pass, uses checked arithmetic, and is shared by planning and allocation.
+  A giant unused scissor is covered by both CPU admission and actual GPU rendering.
+- A partially admitted command could promote an earlier read binding to a write,
+  or leave provisional output bindings behind after failure. Binding write intent
+  now commits only after every range is admitted; both split and error rollback
+  remove provisional entries. Fallible command preparation precedes this commit.
+  Actual GPU tests cover split/error prefix publication and successful read-to-write
+  reuse, checking bytes, canonical generations and complete retirement.
+
+The shared color/coverage images replace per-draw padded depth copies. The earlier
+packed-depth description and binary hash above apply only to the prior integration.
+The vertex/index cap remains 2,097,152, candidate-sample cap 67,108,864, walk limit
+8 MiB and per-dispatch word slice limit 65,535 times 256 bytes. Draw byte admission
+is 64 MiB with an absolute 512 MiB logical scheduler budget. Shared scratch charges
+18 logical bytes per pixel in the cross-combined extent; this is not physical GPU
+allocation accounting. Extent selection is O(n) time for n <= 256 operations
+and constant extra space. The transactional write-intent pass adds O(R) time and
+no allocation; existing range lookup remains O(R log B) for at most 64 bindings.
+Budget tests cover 1, 8 and 64 draws plus 256 repeated operation references.
+Vertex and raster costs remain separately bounded; see GPU_SCHEDULING.md.
+
+Independent review approved source, cost and unsafe/lifetime obligations at the
+reviewed head. All 14 isolated compiled behavioral mutants failed their intended
+regressions and were restored byte-for-byte; compiler failures are not counted.
+One mutation harness initially failed to match CRLF text; the corrected attempt
+compiled and failed behaviorally. The original geometry overflow and two original
+binding failures are retained separately from passing results.
+
+The GPU conversion oracle exercises 1,555 authored binary32 cases. An independent
+binary64 checker also matches all 75,497,472 inputs reaching the shader's integer
+product and 20 constant-return probes, with zero differences. This establishes the
+documented deterministic conversion profile, not exact console color-buffer fidelity.
+All 13 SPIR-V files validate for Vulkan 1.3. The new resolve binary reproduces with
+SDK 1.4.363.1 `glslc --target-env=vulkan1.3 -O`, SHA256
+`78fb54d6e06124e201f1848b874f6b9f68823245fc7ef258edbb9a41f17087b1`.
+
+The frozen source passed formatting, workspace check/build, warnings-as-errors
+Clippy, synthetic replay and CLI status. The same pinned toolchain, build settings,
+hardware and validation layers described above apply. Hardware checks explicitly
+included ignored tests and used one test thread.
+
+| Check | Passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| Windows workspace debug | 1624 | 0 | 153 |
+| Windows workspace release | 1624 | 0 | 153 |
+| Host/memory fault injection | 110 | 0 | 4 |
+| GPU services debug, explicitly included | 31 | 0 | 0 |
+| GPU services release, explicitly included | 31 | 0 | 0 |
+| Vulkan/replay debug, explicitly included | 258 | 0 | 0 |
+| Vulkan/replay release, explicitly included | 258 | 0 | 0 |
+
+The changed concurrent draw fixture and all three binding transaction regressions
+passed 100 repetitions: 400 tests in 200 fresh, sequential GPU processes, zero
+failures and zero ignored. Source revision and both executable hashes remained
+unchanged. This is correctness evidence, not a performance benchmark.
+
+Both exact-source Windows/Ubuntu runs passed: [pull_request CI](https://github.com/wololo-wololo/Neonwake/actions/runs/47353697552) and [push CI](https://github.com/wololo-wololo/Neonwake/actions/runs/47353689367).
+The subsequent documentation-only commit does not alter runtime/test source;
+its newly triggered CI is separate from the acceptance recorded here. Raw local
+logs, source/binary hashes, mutation results and independent review are retained
+under ignored `local/`. No title was launched or private input used.
