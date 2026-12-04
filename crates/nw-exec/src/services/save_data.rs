@@ -29,9 +29,17 @@ pub const SLOTS: u32 = 4;
 pub const MAX_RANGES: u32 = 5;
 /// The largest memory size a setup accepts: [`MAX_DATA`].
 pub const MAX_MEMORY: u64 = MAX_DATA;
-/// Live (user, slot) pairs at once. Users are not bounded by the sources,
-/// so the table is: 16 users with all four slots each.
-pub const MAX_LIVE: usize = 64;
+/// Prepared slots at once, across users. One source answers a further
+/// setup with a limitation error, the other has no limit: past it, a setup
+/// is refused.
+pub const MAX_PREPARED: usize = 4;
+/// Total prepared memory, a double-buffered slot counting twice. The same
+/// source bounds it; past it, a setup is refused.
+pub const MAX_TOTAL: u64 = MAX_DATA;
+/// Table entries, stale markers included; past it, a setup is refused.
+pub const MAX_ENTRIES: usize = 64;
+/// Bytes of the setup result record.
+const RESULT_LEN: usize = 24;
 
 /// Save-data result codes.
 pub mod code {
@@ -45,7 +53,8 @@ pub mod code {
 
 /// Option bit 0: a parameter record is kept with the data.
 pub const OPTION_SET_PARAM: u32 = 1;
-/// Option bit 1: double buffering, with no guest-visible effect.
+/// Option bit 1: double buffering; the slot counts twice towards
+/// [`MAX_TOTAL`].
 pub const OPTION_DOUBLE_BUFFER: u32 = 2;
 /// Byte offset of the mtime word in the parameter record.
 const MTIME: usize = 1288;
@@ -69,8 +78,18 @@ struct Slot {
     /// The parameter record, when one is known: stored, or given at setup.
     param: Option<Box<[u8; PARAM_LEN]>>,
     /// Prepared before the last terminate; the sources disagree on what a
-    /// later get or set sees, so it is refused.
+    /// later get or set sees, so it is refused. Its data is released.
     stale: bool,
+}
+impl Slot {
+    /// What the slot counts towards [`MAX_TOTAL`]; 0 once stale.
+    fn cost(&self) -> u64 {
+        match (self.stale, self.option & OPTION_DOUBLE_BUFFER != 0) {
+            (true, _) => 0,
+            (false, false) => self.data.len() as u64,
+            (false, true) => 2 * self.data.len() as u64,
+        }
+    }
 }
 
 /// The save-data memory state of one dispatcher.
@@ -183,6 +202,8 @@ impl SaveMemory {
                 self.initialized = false;
                 for slot in &mut self.slots {
                     slot.stale = true;
+                    slot.data = Vec::new();
+                    slot.param = None;
                 }
                 Ok(0)
             }
@@ -220,7 +241,18 @@ impl SaveMemory {
         if replaced.is_some_and(|i| !self.slots[i].stale) {
             return Err(Error::UnsupportedProfile);
         }
-        if replaced.is_none() && self.slots.len() >= MAX_LIVE {
+        // The prepared count and total size limits of one source; the other
+        // has none, so a setup past them is refused.
+        let cost = if option & OPTION_DOUBLE_BUFFER != 0 {
+            2 * size
+        } else {
+            size
+        };
+        let total: u64 = self.slots.iter().map(Slot::cost).sum();
+        if self.live().1 >= MAX_PREPARED
+            || total + cost > MAX_TOTAL
+            || (replaced.is_none() && self.slots.len() >= MAX_ENTRIES)
+        {
             return Err(Error::UnsupportedProfile);
         }
         let store = self.store.as_ref().ok_or(Error::UnsupportedProfile)?;
@@ -255,7 +287,10 @@ impl SaveMemory {
             }
         };
         if result != 0 {
-            access.write(GuestVa(result), &existed.to_le_bytes())?;
+            // The stored length, then zeroed reserved bytes.
+            let mut out = [0u8; RESULT_LEN];
+            out[..8].copy_from_slice(&existed.to_le_bytes());
+            access.write(GuestVa(result), &out)?;
         }
         let prepared = Slot {
             user,
@@ -325,23 +360,22 @@ impl SaveMemory {
         let (user, slot) = identity(u32_at(&record, 0), u32_at(&record, 36))?;
         let (data_at, param_at, icon_at) =
             (u64_at(&record, 8), u64_at(&record, 16), u64_at(&record, 24));
-        let count = u32_at(&record, 32);
+        // A data pointer with a zero count is one range in both sources.
+        // A bad count is checked before the slot lookup, as in the source
+        // that checks it at all.
+        let count = match (data_at, u32_at(&record, 32)) {
+            (0, 0) => 0,
+            (0, _) => return Err(Error::UnsupportedProfile),
+            (_, 0) => 1,
+            (_, n) if n > MAX_RANGES => return Err(Error::UnsupportedProfile),
+            (_, n) => n,
+        };
         let i = match self.prepared(user, slot)? {
             Ok(i) => i,
             Err(code) => return Ok(code),
         };
         let current = &self.slots[i];
-        // A data pointer with a zero count is one range in both sources.
-        let count = match (data_at, count) {
-            (0, 0) => 0,
-            (0, _) => return Err(Error::UnsupportedProfile),
-            (_, 0) => 1,
-            (_, n) => n,
-        };
-        if icon_at != 0
-            || count > MAX_RANGES
-            || (param_at != 0 && current.option & OPTION_SET_PARAM == 0)
-        {
+        if icon_at != 0 || (param_at != 0 && current.option & OPTION_SET_PARAM == 0) {
             return Err(Error::UnsupportedProfile);
         }
         // Every range is checked before any byte changes.

@@ -56,12 +56,15 @@ persists for the application. Both sources agree on:
 - Set copies each data range at its offset and persists synchronously before
   returning. A data count of 0 with a data pointer means one range.
 - Option bit 0 keeps a parameter record with the data, bit 1 asks for double
-  buffering (no guest-visible effect in either source).
+  buffering. One source counts a double-buffered slot twice towards a total
+  memory limit; neither gives it another guest-visible effect.
 
 ## Where the sources disagree (refused here)
 
 Each of these ends the session with `UnsupportedProfile` instead of a guessed
-code: calls before initialization; terminate while not initialized; a second
+code: a fifth prepared slot or a total prepared size above 32 MiB (one source
+answers a limitation error, the other has no limit); calls before
+initialization; terminate while not initialized; a second
 setup of a live slot; slot ids above 3; memory size 0 or above 32 MiB;
 negative user ids; option bits other than the two above; a parameter pointer
 without option bit 0; a non-null icon pointer on get or set; data ranges out
@@ -88,7 +91,8 @@ host path.
   and, on Unix, flushes the directory. The live state changes only after the
   rename succeeded. A crash or host error at any point leaves either the old
   or the new complete file. A host I/O error ends the session with
-  `Error::Host`; no success or console code is invented for it.
+  `Error::Host`; no success or console code is invented for it. On Unix the
+  directories a first commit creates are flushed into their parents too.
 - **No silent loss.** Setup never truncates stored data. A broken file is
   never overwritten by the provider.
 - **Modification time.** The parameter's mtime is the host commit time in

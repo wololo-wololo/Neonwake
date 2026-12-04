@@ -157,23 +157,29 @@ fn every_damaged_container_loads_broken_and_is_left_untouched() {
     let mut extended = good.clone();
     extended.push(0);
     cases.push(("extended", extended));
-    // A consistent checksum over an unknown flag or a zero length is still
-    // refused by the field checks.
-    for (name, at, value) in [("unknown flag", 12usize, 3u8), ("zero length", 16, 0)] {
-        let mut bad = good.clone();
-        bad[at] = value;
-        if name == "zero length" {
-            bad.truncate(data_at);
-        }
+    // A consistent checksum over a wrong magic, version, flag or length is
+    // still refused by the field checks.
+    let resealed = |mut bad: Vec<u8>| {
         let body = bad.len() - 4;
         let crc = crc32(&bad[..body]).to_le_bytes();
-        if name == "zero length" {
-            bad.extend(crc);
-        } else {
-            bad[body..].copy_from_slice(&crc);
-        }
-        cases.push((name, bad));
+        bad[body..].copy_from_slice(&crc);
+        bad
+    };
+    for (name, at, value) in [
+        ("magic", 0usize, b'X'),
+        ("version", 8, 2),
+        ("unknown flag", 12, 3),
+        // The length word says one byte less than the file holds.
+        ("length mismatch", 16, 12),
+    ] {
+        let mut bad = good.clone();
+        bad[at] = value;
+        cases.push((name, resealed(bad)));
     }
+    let mut zero = good[..data_at].to_vec();
+    zero[16] = 0;
+    zero.extend([0; 4]);
+    cases.push(("zero length", resealed(zero)));
     for (name, bytes) in cases {
         fs::write(&path, &bytes).unwrap();
         assert_eq!(s.load(0, 1).unwrap(), Load::Broken, "{name}");

@@ -170,13 +170,15 @@ impl SaveStore {
             .try_reserve_exact(len as usize)
             .map_err(io::Error::other)?;
         Read::take(&mut file, len + 1).read_to_end(&mut image)?;
-        Ok(decode(&image))
+        Ok(decode(image))
     }
 
     /// Commits `data` (1 to [`MAX_DATA`] bytes) and the optional parameter
     /// record for `user`'s `slot`, replacing the previous file atomically.
-    /// O(n): one CRC pass and one sequential write of the image. On any
-    /// error the previous file is still the committed state.
+    /// O(n): one CRC pass and one sequential write of the image. An error
+    /// before the rename leaves the previous file as the committed state;
+    /// after it (a failed directory flush), the new file is in place but may
+    /// not be durable yet. Either way the caller ends the session.
     pub fn commit(
         &self,
         user: u32,
@@ -202,6 +204,9 @@ impl SaveStore {
         let crc = !crc;
 
         let directory = self.directory(user);
+        // Directories this commit creates are flushed into their parents
+        // after the rename, so a first save survives a crash on Unix.
+        let created = !directory.is_dir();
         fs::create_dir_all(&directory)?;
         let target = self.path(user, slot);
         let temporary = target.with_extension("nwsm.tmp");
@@ -229,6 +234,12 @@ impl SaveStore {
         }
         fs::rename(&temporary, &target)?;
         sync_directory(&directory)?;
+        if created {
+            sync_directory(&self.root)?;
+            if let Some(profile) = self.root.parent() {
+                sync_directory(profile)?;
+            }
+        }
         Ok(())
     }
 }
@@ -243,8 +254,9 @@ fn sync_directory(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Checks and splits a whole container image. O(n).
-fn decode(image: &[u8]) -> Load {
+/// Checks and splits a whole container image. O(n); the data is moved
+/// within the image's own allocation, never copied to a second one.
+fn decode(mut image: Vec<u8>) -> Load {
     let fixed = HEADER + PARAM_LEN + CRC;
     if image.len() <= fixed || image[..8] != MAGIC {
         return Load::Broken;
@@ -272,10 +284,9 @@ fn decode(image: &[u8]) -> Load {
         record.copy_from_slice(&image[HEADER..HEADER + PARAM_LEN]);
         record
     });
-    Load::Present {
-        data: image[HEADER + PARAM_LEN..body].to_vec(),
-        param,
-    }
+    image.truncate(body);
+    image.drain(..HEADER + PARAM_LEN);
+    Load::Present { data: image, param }
 }
 
 #[cfg(test)]

@@ -36,7 +36,10 @@ L2/L4 and #16 evidence.
   result is written before the slot is recorded, so a fault never prepares a
   slot.
 - **Host failures.** An I/O error from the store ends the session with
-  `Error::Host`. The previously committed file stays the stored state.
+  `Error::Host`. An error before the rename leaves the previously committed
+  file as the stored state; a failed directory flush after it leaves the new
+  file in place, possibly not yet durable. The live slot is unchanged in both
+  cases.
 - No call blocks on guest time, waits or holds a wait token. A set performs
   its host write synchronously, as the console call does.
 
@@ -68,7 +71,9 @@ Codes: `PARAMETER` `0x809F0000`, `BROKEN` `0x809F000F`, `MEMORY_NOT_READY`
 3. Refused: option bits other than 0 (keep a parameter) and 1 (double
    buffering); a negative user id; a slot above 3; a size of 0 or above
    32 MiB; an initial parameter without option bit 0; a slot that is already
-   prepared and not stale; a 65th prepared slot.
+   prepared and not stale; a fifth prepared slot; a total prepared size
+   above 32 MiB, a double-buffered slot counting twice; a 65th table entry
+   (stale markers included).
 4. The initial parameter, when given, is read (1,328 bytes).
 5. The stored slot is loaded:
    - none: the data is `size` zero bytes and the parameter is the initial
@@ -78,7 +83,8 @@ Codes: `PARAMETER` `0x809F0000`, `BROKEN` `0x809F000F`, `MEMORY_NOT_READY`
      and the stored parameter. Stored data longer than `size` is refused,
      because truncating it would lose it.
 6. A non-null result receives the stored data length as an 8-byte word (0
-   when nothing was stored). Its reserved bytes are not written.
+   when nothing was stored) followed by 16 zero reserved bytes. One source
+   zeroes them, the other leaves them; zeroing is the chosen answer.
 7. The slot is prepared. A stale slot of the same user and slot is replaced.
 
 **Get** `(record)`
@@ -97,10 +103,11 @@ Codes: `PARAMETER` `0x809F0000`, `BROKEN` `0x809F000F`, `MEMORY_NOT_READY`
 
 1. Null record: `PARAMETER`. The user id, data, parameter and icon pointers,
    range count and slot id are read (40 bytes).
-2. Identity and preparation as for get.
-3. The range count: a data pointer with count 0 is one range; a null data
-   pointer with a nonzero count, a count above 5, a non-null icon pointer, or
-   a parameter without option bit 0 is refused.
+2. Identity as for get.
+3. The range count, checked before the slot lookup: a data pointer with
+   count 0 is one range; a null data pointer with a nonzero count or a count
+   above 5 is refused. Then preparation as for get; then a non-null icon
+   pointer or a parameter without option bit 0 is refused.
 4. Every range record is read and checked before any byte changes. The new
    parameter, when given, is read.
 5. No ranges and no parameter: 0, nothing is committed.
@@ -111,9 +118,10 @@ Codes: `PARAMETER` `0x809F0000`, `BROKEN` `0x809F000F`, `MEMORY_NOT_READY`
 7. The image is committed durably (below). Only then does the live slot
    change. A failed commit ends the session with `Error::Host`.
 
-**Terminate** marks every prepared slot stale and clears the initialization
-flag. After a new initialization, a stale slot must be set up again: the
-sources disagree on whether its old state is still visible.
+**Terminate** marks every prepared slot stale, releases its data and
+parameter, and clears the initialization flag. Stale slots no longer count
+towards the limits. After a new initialization, a stale slot must be set up
+again: the sources disagree on whether its old state is still visible.
 
 **Refused before initialization:** setup, get, set and terminate.
 
@@ -133,7 +141,8 @@ Each slot is one Neonwake container file:
 
 - **Commit.** The image is written to `slot-<n>.nwsm.tmp` in the same
   directory, flushed with `sync_all`, renamed over the slot file and, on
-  Unix, the directory is flushed. A crash or host error before the rename
+  Unix, the directory is flushed, and so are the parents of any directory
+  this commit created. A crash or host error before the rename
   leaves the old file; after it, the new one. A stale temporary file is
   replaced by the next commit and is never read.
 - **Integrity.** A wrong magic, version, flag, length or checksum, a short or
@@ -149,14 +158,17 @@ Each slot is one Neonwake container file:
 ## Costs
 
 - Setup: O(n) for an n-byte stored file (one read, one CRC pass), plus the
-  zero fill up to the slot size; one guest write of 8 bytes.
+  zero fill up to the slot size; one guest write of 24 bytes. The data is
+  moved within the file image's allocation; growing it to the slot size may
+  reallocate once, so the transient peak is at most twice the slot size.
 - Get: O(r) for r bytes copied out; two small guest reads.
 - Set: O(m + r) for an m-byte slot and r copied bytes, plus one CRC pass and
   one sequential write of the m-byte image, one flush and one rename. Host
   memory is the live slot plus one image copy during a set: at most
   2 × 32 MiB per set.
-- Live state: at most 64 prepared slots of at most 32 MiB each. Slot lookup
-  is a linear scan of at most 64 entries.
+- Live state: at most four prepared slots totalling at most 32 MiB (a
+  double-buffered slot counting twice), and at most 64 table entries. Slot
+  lookup is a linear scan of at most 64 entries.
 
 ## Validation
 
@@ -167,20 +179,23 @@ model-port coordinator.
 - **Store:** CRC-32 check value; round trips with and without a parameter;
   the path layout; a missing or non-directory profile; empty and oversized
   images; one flipped byte in every container region, truncated, extended,
-  empty and oversized files, and checksummed files with invalid fields all
-  load damaged and stay byte-identical; a simulated crash mid-write and
-  before the rename keeps the previous save for a fresh store, and the next
-  commit replaces the stale temporary file; a crash before the first commit
-  leaves no save.
+  empty and oversized files, and checksummed files with a wrong magic,
+  version, flag or length all load damaged and stay byte-identical; a
+  simulated crash mid-write and before the rename keeps the previous save for
+  a fresh store, and the next commit replaces the stale temporary file; a
+  crash before the first commit leaves no save.
 - **Providers:** zero-filled fresh slots, overlapping ranges, the
   zero-count/one-range rule, empty ranges and no-op sets; parameter round
   trips with the cleared and stamped mtime; null records and unprepared
-  slots; 24 refused sub-paths, each on a fresh session, committing nothing;
+  slots; 27 refused sub-paths, each on a fresh session, committing nothing;
   a later invalid range commits nothing; no store means no successful
   setup; faulting records, results, parameters and buffers prepare and
   commit nothing; a damaged save answers `BROKEN` and is left untouched;
   stored data larger than the slot is not truncated; a host write failure
-  ends the session and keeps the last save; the slot cap.
+  ends the session and keeps the last save; the prepared-count and
+  total-size limits with their accepted boundaries; terminate releasing
+  slots and a later setup reloading them; a no-op set committing nothing;
+  five ranges in one set; faults on a second range record or source.
 - **Relaunch:** three save/exit/relaunch/load cycles, each on a fresh
   dispatcher and session over the same profile, load exactly the previous
   cycle's data and the first cycle's parameter.

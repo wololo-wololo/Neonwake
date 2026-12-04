@@ -4,7 +4,10 @@
 //! temporary profile directory.
 use super::super::save_store::tests::Profile;
 use super::super::save_store::{Load, PARAM_LEN, SaveStore};
-use super::{MAX_LIVE, MAX_MEMORY, OPTION_DOUBLE_BUFFER, OPTION_SET_PARAM, code};
+use super::{
+    MAX_ENTRIES, MAX_MEMORY, MAX_PREPARED, MAX_RANGES, MAX_TOTAL, OPTION_DOUBLE_BUFFER,
+    OPTION_SET_PARAM, code,
+};
 use crate::Error;
 use crate::coordinator::{
     AddressMode, Coordinator, ImportId, ModelPort, Participant, Reply, Request, Wakeup,
@@ -369,6 +372,8 @@ fn a_fresh_slot_reads_zeroes_then_keeps_every_committed_range() {
         assert_eq!(g.init(), Ok(0));
         let setup = g.setup(0, 1, 256, 0, 0);
         let existed = g.existed();
+        // The result's reserved bytes are zeroed.
+        assert_eq!(g.bytes(RESULT, 24), vec![0; 24]);
         let zeroes = g.read_slot(1, 0, 0, 256);
         // Two ranges in one call (the second overlaps the first), then a
         // data pointer with a zero count: one range.
@@ -504,7 +509,7 @@ fn sub_paths_the_sources_answer_differently_end_the_session() {
     }
     type Prefix = fn(&mut Guest);
     type Case = fn(&mut Guest) -> Result<i64, Error>;
-    let cases: [(&str, Prefix, Case); 24] = [
+    let cases: [(&str, Prefix, Case); 27] = [
         ("terminate before init", none, |g| {
             g.call(Service::SaveDataTerminate, &[])
         }),
@@ -549,6 +554,14 @@ fn sub_paths_the_sources_answer_differently_end_the_session() {
             g.get(0, 0, RANGES, 0, 0)
         }),
         ("six ranges", prepared, |g| g.set(0, 0, RANGES, 6, 0, 0)),
+        ("six ranges unprepared", init, |g| {
+            g.set(0, 1, RANGES, 6, 0, 0)
+        }),
+        ("null ranges unprepared", init, |g| g.set(0, 1, 0, 2, 0, 0)),
+        ("setup after terminate", prepared, |g| {
+            assert_eq!(g.call(Service::SaveDataTerminate, &[]), Ok(0));
+            g.setup(0, 0, 64, 0, 1)
+        }),
         ("null ranges with a count", prepared, |g| {
             g.set(0, 0, 0, 2, 0, 0)
         }),
@@ -609,7 +622,7 @@ fn without_a_store_no_setup_succeeds() {
 #[test]
 fn faulting_records_and_buffers_end_the_session_without_state() {
     type Case = fn(&mut Guest) -> Result<i64, Error>;
-    let cases: [(&str, Case, (bool, usize)); 6] = [
+    let cases: [(&str, Case, (bool, usize)); 8] = [
         (
             "setup record",
             |g| g.call(Service::SaveDataMemorySetup, &[HOLE, RESULT]),
@@ -640,6 +653,29 @@ fn faulting_records_and_buffers_end_the_session_without_state() {
                 g.setup(0, 0, 64, 0, 0).unwrap();
                 g.range(0, ROM, 8, 0);
                 g.get(0, 0, RANGES, 0, 0)
+            },
+            (true, 1),
+        ),
+        (
+            "second range record",
+            |g| {
+                g.setup(0, 0, 64, 0, 0).unwrap();
+                let last = DATA + DATA_LEN - 64;
+                let mut r = vec![0u8; 64];
+                r[0..8].copy_from_slice(&BUF.to_le_bytes());
+                r[8..16].copy_from_slice(&4u64.to_le_bytes());
+                g.put(last, &r);
+                g.set(0, 0, last, 2, 0, 0)
+            },
+            (true, 1),
+        ),
+        (
+            "second range source",
+            |g| {
+                g.setup(0, 0, 64, 0, 0).unwrap();
+                g.range(0, BUF, 4, 0);
+                g.range(1, HOLE, 4, 8);
+                g.set(0, 0, RANGES, 2, 0, 0)
             },
             (true, 1),
         ),
@@ -798,22 +834,95 @@ fn three_save_exit_relaunch_load_cycles_keep_every_save() {
 }
 
 #[test]
-fn the_slot_table_has_a_fixed_cap() {
+fn prepared_count_and_total_size_are_bounded() {
+    fn init(g: &mut Guest) {
+        g.init().unwrap();
+    }
+    fn four(g: &mut Guest) {
+        g.init().unwrap();
+        for slot in 0..MAX_PREPARED as u32 {
+            assert_eq!(g.setup(0, 0, 16, 0, slot), Ok(0));
+        }
+    }
+    fn full(g: &mut Guest) {
+        g.init().unwrap();
+        let half = MAX_TOTAL / 2;
+        assert_eq!(g.setup(0, 0, half, 0, 0), Ok(0));
+        assert_eq!(g.setup(0, 0, half, 0, 1), Ok(0));
+    }
+    refused("fifth prepared slot", four, |g| g.setup(0, 1, 16, 0, 0));
+    refused("total plus one", full, |g| g.setup(0, 1, 1, 0, 0));
+    refused("double-buffered over half", init, |g| {
+        g.setup(OPTION_DOUBLE_BUFFER, 0, MAX_TOTAL / 2 + 1, 0, 0)
+    });
+    // The largest single slot and an exactly-half double-buffered slot fit.
+    for (option, size) in [(0, MAX_MEMORY), (OPTION_DOUBLE_BUFFER, MAX_TOTAL / 2)] {
+        let profile = Profile::new();
+        let mut d = Driver::new(Some(profile.path()));
+        let result = d.solo(move |g| {
+            g.init().unwrap();
+            g.setup(option, 0, size, 0, 0)
+        });
+        assert_eq!(result, Ok(0), "{option} {size}");
+        assert_eq!(d.dispatcher.save_data_live(), (true, 1));
+    }
+    // Stale markers count towards the table cap, never towards the limits.
+    const { assert!(MAX_ENTRIES >= MAX_PREPARED) };
+}
+
+#[test]
+fn terminate_releases_slots_and_a_later_setup_reloads_them() {
     let profile = Profile::new();
     let mut d = Driver::new(Some(profile.path()));
-    let (error, prepared) = d.aborts(|g| {
+    let (results, existed, loaded) = d.solo(|g| {
         g.init().unwrap();
-        let mut prepared = 0;
-        for user in 0..(MAX_LIVE as i32 / 4) {
-            for slot in 0..4 {
-                assert_eq!(g.setup(0, user, 16, 0, slot), Ok(0));
-                prepared += 1;
-            }
+        for slot in 0..MAX_PREPARED as u32 {
+            assert_eq!(g.setup(0, 0, 64, 0, slot), Ok(0));
         }
-        (prepared, g.setup(0, 1000, 16, 0, 0))
+        assert_eq!(g.write_slot(0, 0, 0, b"abc"), Ok(0));
+        let mut r = vec![g.call(Service::SaveDataTerminate, &[]), g.init()];
+        // The four stale slots no longer count: the same key is prepared
+        // again and reloads its committed data.
+        r.push(g.setup(0, 0, 64, 0, 0));
+        let existed = g.existed();
+        let loaded = g.read_slot(0, 0, 0, 3);
+        r.push(g.setup(0, 0, 64, 0, 2));
+        (r, existed, loaded)
     });
-    assert_eq!(error, Error::UnsupportedProfile);
-    assert_eq!(prepared, (MAX_LIVE, Err(Error::Closed)));
+    assert_eq!(ok(results), [0, 0, 0, 0]);
+    assert_eq!((existed, loaded), (64, b"abc".to_vec()));
+    assert_eq!(d.dispatcher.save_data_live(), (true, 2));
+}
+
+#[test]
+fn a_set_with_nothing_to_write_commits_nothing() {
+    let profile = Profile::new();
+    let mut d = Driver::new(Some(profile.path()));
+    let result = d.solo(|g| {
+        g.init().unwrap();
+        g.setup(0, 0, 64, 0, 0).unwrap();
+        g.set(0, 0, 0, 0, 0, 0)
+    });
+    assert_eq!(result, Ok(0));
+    assert_eq!(stored(&profile, 0, 0), Load::Absent);
+}
+
+#[test]
+fn the_most_ranges_one_set_accepts_are_all_applied() {
+    let profile = Profile::new();
+    let mut d = Driver::new(Some(profile.path()));
+    let (result, after) = d.solo(|g| {
+        g.init().unwrap();
+        g.setup(0, 0, 8, 0, 0).unwrap();
+        for k in 0..u64::from(MAX_RANGES) {
+            g.put(BUF + k, &[b'a' + k as u8]);
+            g.range(k, BUF + k, 1, k as i64);
+        }
+        let result = g.set(0, 0, RANGES, MAX_RANGES, 0, 0);
+        (result, g.read_slot(0, 0, 0, 8))
+    });
+    assert_eq!(result, Ok(0));
+    assert_eq!(after, b"abcde\0\0\0".to_vec());
 }
 
 #[test]
