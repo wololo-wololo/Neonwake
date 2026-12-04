@@ -1,7 +1,7 @@
 use super::{ExitCode, OsString, unavailable};
 use nw_exec::services::{
     Service,
-    catalog::Catalog,
+    catalog::{Catalog, GUARD_BYTES, MAX_ARGV0, ObjectValues},
     manifest::{self, MAX_MANIFEST_BYTES, ManifestError},
 };
 use nw_host::worker::{ExitObservation, Limits, OutputState, Stop, run_worker};
@@ -30,13 +30,17 @@ use std::{
 
 const MAX_MODULES: usize = 16;
 const MAX_INPUT: u64 = 512 << 20;
-const RECORD_BYTES: usize = 120;
-const VERSION: &[u8; 8] = b"NWSTART4";
+const RECORD_BYTES: usize = 128;
+const VERSION: &[u8; 8] = b"NWSTART5";
 const PROVIDERS: &str = "--providers";
+const PROGRAM_NAME: &str = "--program-name";
 /// Explicit diagnostic service-entry base inside the first 4 GiB slot, which
 /// holds no module (input biases start at 4 GiB). The loader still refuses any
 /// overlap with owned module pages. Not a proven retail address.
 const SERVICE_BASE: u64 = 0x1000_0000;
+/// Explicit diagnostic object-region base in the same unused slot, above the
+/// largest service-entry range. Not a proven retail address.
+const OBJECT_BASE: u64 = 0x2000_0000;
 /// Cap on the catalog's own accounted metadata, far above MAX_PROVIDERS entries.
 const CATALOG_WORKSPACE: usize = 16 << 20;
 
@@ -80,10 +84,11 @@ enum Reason {
     ManifestChanged,
     ManifestRefused,
     CatalogRefused,
+    EntropyUnavailable,
 }
 
 impl Reason {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 38] = [
         Self::InputUnavailable,
         Self::InputType,
         Self::InputLimit,
@@ -121,6 +126,7 @@ impl Reason {
         Self::ManifestChanged,
         Self::ManifestRefused,
         Self::CatalogRefused,
+        Self::EntropyUnavailable,
     ];
     fn labels(self) -> (&'static str, &'static str) {
         match self {
@@ -161,6 +167,7 @@ impl Reason {
             Self::ManifestChanged => ("providers", "manifest-size-changed"),
             Self::ManifestRefused => ("providers", "manifest-refused"),
             Self::CatalogRefused => ("providers", "catalog-refused"),
+            Self::EntropyUnavailable => ("providers", "entropy-unavailable"),
         }
     }
 }
@@ -343,6 +350,11 @@ struct Record {
     cleanup_failed: bool,
     /// Whether a provider manifest was supplied.
     providers: bool,
+    /// Whether an explicit `argv[0]` was supplied for the process-name object.
+    program_name: bool,
+    /// Whether the guard bytes were actually drawn from the host generator.
+    /// Set only after a successful draw; implies `providers`.
+    entropy: bool,
     attribute_gate: AttributeGate,
     weak_gate: WeakGate,
     // Supplied modules, input bytes, missing dependency records, raw attributes,
@@ -351,10 +363,10 @@ struct Record {
     // lookup, catalog-bound symbol requirements, admitted attribute records,
     // weak rows bound (weak definitions, weak-involved exact candidates and
     // catalog-bound weak references), proven-absent weak references, weak rows
-    // still refused, and the catalog-bound requirements whose provider is a
-    // support-family service (#139). No names, addresses, hashes, identities
-    // or file paths.
-    counts: [u64; 13],
+    // still refused, the catalog-bound requirements whose provider is a
+    // support-family service (#139), and catalog-owned object requirements (#130).
+    // No names, addresses, hashes, identities, guard bytes or file paths.
+    counts: [u64; 14],
 }
 impl Record {
     fn encode(&self) -> [u8; RECORD_BYTES] {
@@ -364,6 +376,8 @@ impl Record {
         bytes[9] = u8::from(self.cleanup_failed);
         bytes[10] = u8::from(self.providers);
         bytes[11] = self.attribute_gate.code();
+        bytes[12] = u8::from(self.program_name);
+        bytes[13] = u8::from(self.entropy);
         bytes[15] = self.weak_gate.code();
         for (out, value) in bytes[16..]
             .as_chunks_mut::<8>()
@@ -380,7 +394,10 @@ impl Record {
             || &bytes[..8] != VERSION
             || bytes[9] > 1
             || bytes[10] > 1
-            || bytes[12..15] != [0; 3]
+            || bytes[12] > 1
+            || bytes[13] > 1
+            || bytes[14] != 0
+            || (bytes[13] != 0 && bytes[10] == 0)
         {
             return None;
         }
@@ -388,7 +405,7 @@ impl Record {
         let providers = bytes[10] != 0;
         let attribute_gate = AttributeGate::from_code(bytes[11])?;
         let weak_gate = WeakGate::from_code(bytes[15])?;
-        let mut counts = [0; 13];
+        let mut counts = [0; 14];
         for (value, input) in counts.iter_mut().zip(bytes[16..].as_chunks::<8>().0) {
             *value = u64::from_le_bytes(*input);
         }
@@ -403,10 +420,15 @@ impl Record {
             || counts[6] > max_symbols
             || counts[7] > max_symbols - counts[6]
             || counts[10] > max_symbols - counts[6] - counts[7]
+            || counts[13] > max_symbols - counts[6] - counts[7] - counts[10]
             // Weak-policy rows are unresolved, catalog-bound or proven absent.
             || counts[4] > counts[6] + counts[7] + counts[10]
             || counts[10] > counts[4]
-            || (!providers && (counts[5] != counts[2] || counts[7] != 0))
+            || (!providers
+                && (counts[5] != counts[2]
+                    || counts[7] != 0
+                    || counts[12] != 0
+                    || counts[13] != 0))
             || counts[8] > counts[3]
             || match attribute_gate {
                 AttributeGate::Admitted => counts[8] != counts[3],
@@ -431,6 +453,8 @@ impl Record {
             reason,
             cleanup_failed: bytes[9] != 0,
             providers,
+            program_name: bytes[12] != 0,
+            entropy: bytes[13] != 0,
             attribute_gate,
             weak_gate,
             counts,
@@ -438,26 +462,50 @@ impl Record {
     }
 }
 
-/// An optional leading `--providers <manifest>` pair, then the module inputs.
-/// Only the first argument can be the flag; later arguments are input paths.
-fn split(args: &[OsString]) -> Option<(Option<&OsString>, &[OsString])> {
-    match args {
-        [flag, rest @ ..] if flag == PROVIDERS => {
-            let (manifest, inputs) = rest.split_first()?;
-            Some((Some(manifest), inputs))
+/// Leading options, each at most once and in either order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Options<'a> {
+    manifest: Option<&'a OsString>,
+    /// Explicit `argv[0]` for a catalog process-name object.
+    program_name: Option<&'a OsString>,
+}
+/// Optional leading `--providers <manifest>` and `--program-name <argv0>`
+/// pairs, then the module inputs. Only leading arguments can be flags; later
+/// arguments are input paths. A repeated or valueless flag refuses.
+fn split(args: &[OsString]) -> Option<(Options<'_>, &[OsString])> {
+    let mut options = Options::default();
+    let mut rest = args;
+    loop {
+        let slot = match rest.first() {
+            Some(flag) if flag == PROVIDERS => &mut options.manifest,
+            Some(flag) if flag == PROGRAM_NAME => &mut options.program_name,
+            _ => return Some((options, rest)),
+        };
+        let (value, tail) = rest[1..].split_first()?;
+        if slot.replace(value).is_some() {
+            return None;
         }
-        _ => Some((None, args)),
+        rest = tail;
     }
+}
+/// An explicit program name is printable ASCII of at most `MAX_ARGV0` bytes.
+fn program_name(name: &OsString) -> Option<&[u8]> {
+    name.to_str()
+        .map(str::as_bytes)
+        .filter(|b| b.len() <= MAX_ARGV0 && b.iter().all(|c| (b' '..=b'~').contains(c)))
 }
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
-    let Some((manifest, paths)) = split(args).filter(|(_, p)| (1..=MAX_MODULES).contains(&p.len()))
-    else {
+    let Some((options, paths)) = split(args).filter(|(o, p)| {
+        (1..=MAX_MODULES).contains(&p.len())
+            && o.program_name.is_none_or(|n| program_name(n).is_some())
+    }) else {
         eprintln!(
-            "startup-check requires [--providers <manifest>], one main and at most 15 companions."
+            "startup-check requires [--providers <manifest>] [--program-name <printable argv0>], one main and at most 15 companions."
         );
         return ExitCode::from(2);
     };
+    let manifest = options.manifest;
     // Resolve only the lexical path here; all file opens and parsing take place
     // in the contained worker. Its working directory is the executable's parent.
     let paths = match paths
@@ -479,6 +527,9 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let mut args = vec![OsStr::new("__startup-check-worker")];
     if let Some(manifest) = &manifest {
         args.extend([OsStr::new(PROVIDERS), manifest.as_os_str()]);
+    }
+    if let Some(name) = options.program_name {
+        args.extend([OsStr::new(PROGRAM_NAME), name.as_os_str()]);
     }
     args.extend(paths.iter().map(|p| p.as_os_str()));
     let report = match run_worker(
@@ -504,7 +555,9 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         .then(|| Record::decode(&report.stdout.bytes))
         .flatten();
     let Some(record) = record.filter(|record| {
-        record.counts[0] == paths.len() as u64 && record.providers == manifest.is_some()
+        record.counts[0] == paths.len() as u64
+            && record.providers == manifest.is_some()
+            && record.program_name == options.program_name.is_some()
     }) else {
         // Never forward raw worker output or OS error text: either may contain
         // a private path. Keep timeout, abnormal exit and protocol failure distinct.
@@ -532,31 +585,41 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         weak_absent,
         weak_blocked,
         support,
+        objects,
     ] = record.counts;
     let attribute_gate = record.attribute_gate.label();
     let weak_gate = record.weak_gate.label();
     let providers = if record.providers { "manifest" } else { "none" };
+    // Reported only after a successful host draw; the bytes are never reported.
+    let entropy = if record.entropy { "host" } else { "none" };
+    let name = if record.program_name {
+        "explicit"
+    } else {
+        "none"
+    };
     println!(
-        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"support_bound_symbol_requirements":{support},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_gate":"{weak_gate}","weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
+        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"support_bound_symbol_requirements":{support},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_gate":"{weak_gate}","weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000,"catalog_bound_object_requirements":{objects},"guard_entropy":"{entropy}","program_name":"{name}"}}"#,
         record.cleanup_failed,
     );
     ExitCode::from(3)
 }
 
 pub(crate) fn worker(args: &[OsString]) -> ExitCode {
-    let Some((manifest, paths)) = split(args).filter(|(_, p)| (1..=MAX_MODULES).contains(&p.len()))
+    let Some((options, paths)) = split(args).filter(|(_, p)| (1..=MAX_MODULES).contains(&p.len()))
     else {
         return ExitCode::from(2);
     };
     let mut record = Record {
         reason: Reason::ExecutionPolicy,
         cleanup_failed: false,
-        providers: manifest.is_some(),
+        providers: options.manifest.is_some(),
+        program_name: options.program_name.is_some(),
+        entropy: false,
         attribute_gate: AttributeGate::NotEvaluated,
         weak_gate: WeakGate::NotEvaluated,
-        counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
-    if let Err(reason) = attempt(manifest, paths, &mut record) {
+    if let Err(reason) = attempt(options, paths, &mut record) {
         record.reason = reason;
     }
     match std::io::stdout().write_all(&record.encode()) {
@@ -589,8 +652,13 @@ fn read_bounded(
 /// Bounded read of the manifest, counted separately from module input bytes,
 /// then a strict parse into an implemented catalog. The buffer is leaked for
 /// this short-lived worker's lifetime because catalog keys are `'static`; it
-/// is at most MAX_MANIFEST_BYTES + 1 bytes and is never written back.
-fn providers(path: &OsStr) -> Result<Catalog, Reason> {
+/// is at most MAX_MANIFEST_BYTES + 1 bytes and is never written back. Object
+/// initial values are the host guard bytes and the explicit program name.
+fn providers(
+    path: &OsStr,
+    argv0: Option<&OsString>,
+    entropy: &mut bool,
+) -> Result<Catalog, Reason> {
     let file = File::open(path).map_err(|_| Reason::ManifestUnavailable)?;
     let metadata = file.metadata().map_err(|_| Reason::ManifestUnavailable)?;
     if !metadata.is_file() {
@@ -606,7 +674,18 @@ fn providers(path: &OsStr) -> Result<Catalog, Reason> {
         Reason::ManifestUnavailable,
         Reason::ManifestChanged,
     )?;
-    manifest::parse(bytes.leak(), CATALOG_WORKSPACE).map_err(|e| match e {
+    let mut guard = [0; GUARD_BYTES];
+    nw_host::entropy::fill(&mut guard).map_err(|_| Reason::EntropyUnavailable)?;
+    *entropy = true;
+    let argv0 = match argv0 {
+        Some(name) => Some(program_name(name).ok_or(Reason::ManifestRefused)?),
+        None => None,
+    };
+    let values = ObjectValues {
+        guard: Some(&guard),
+        argv0,
+    };
+    manifest::parse_with(bytes.leak(), CATALOG_WORKSPACE, values).map_err(|e| match e {
         ManifestError::Line { .. } => Reason::ManifestRefused,
         ManifestError::Catalog(_) => Reason::CatalogRefused,
     })
@@ -617,6 +696,7 @@ fn record_summary(record: &mut Record, summary: Summary) {
     record.counts[6] = summary.unresolved_symbols as u64;
     record.counts[7] = summary.resolver_symbols as u64;
     record.counts[12] = summary.classified_resolver_symbols as u64;
+    record.counts[13] = summary.object_symbols as u64;
 }
 
 fn finish<A, R: Resolver>(
@@ -646,13 +726,12 @@ fn finish<A, R: Resolver>(
     })
 }
 
-fn attempt(
-    manifest: Option<&OsString>,
-    paths: &[OsString],
-    record: &mut Record,
-) -> Result<(), Reason> {
+fn attempt(options: Options<'_>, paths: &[OsString], record: &mut Record) -> Result<(), Reason> {
     // The small manifest is admitted, parsed and checked before any module input.
-    let catalog = manifest.map(|p| providers(p.as_os_str())).transpose()?;
+    let catalog = options
+        .manifest
+        .map(|p| providers(p.as_os_str(), options.program_name, &mut record.entropy))
+        .transpose()?;
     let mut files = Vec::with_capacity(paths.len());
     // Admit the aggregate size before reserving any file-sized buffer. Retain
     // the same read-only handles from metadata through the bounded read.
@@ -753,8 +832,9 @@ fn attempt(
     match catalog {
         None => finish(plan.link_diagnostic(Default::default()), record),
         Some(catalog) => {
-            let layout =
-                services::Layout::new(GuestVa(SERVICE_BASE), &[]).map_err(|_| Reason::Services)?;
+            let layout = services::Layout::new(GuestVa(SERVICE_BASE), &[])
+                .and_then(|l| l.with_objects(GuestVa(OBJECT_BASE)))
+                .map_err(|_| Reason::Services)?;
             finish(
                 plan.link_diagnostic_with_services(Default::default(), NoTls, catalog, layout),
                 record,
@@ -771,12 +851,14 @@ mod tests {
             reason: Reason::MissingDependency,
             cleanup_failed: false,
             providers,
+            program_name: providers,
+            entropy: providers,
             attribute_gate: AttributeGate::Admitted,
             weak_gate: WeakGate::Classified,
             counts: if providers {
-                [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2, 3]
+                [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2, 3, 1]
             } else {
-                [3, 1024, 2, 1, 0, 2, 5, 0, 1, 3, 0, 2, 0]
+                [3, 1024, 2, 1, 0, 2, 5, 0, 1, 3, 0, 2, 0, 0]
             },
         }
     }
@@ -803,7 +885,8 @@ mod tests {
             (11, 12),
             (11, 0),
             (11, 2),
-            (12, 1),
+            (12, 2),
+            (13, 2),
             (14, 1),
             // Unknown weak gate code.
             (15, 5),
@@ -828,6 +911,8 @@ mod tests {
             (106, 4),
             // More support-bound than catalog-bound requirements.
             (112, 5),
+            // Object requirements beyond the symbol limit left by the others.
+            (122, 4),
         ] {
             let mut bad = good;
             bad[index] = value;
@@ -839,20 +924,23 @@ mod tests {
             reason: Reason::MissingDependency,
             cleanup_failed: false,
             providers: true,
+            program_name: false,
+            entropy: true,
             attribute_gate: AttributeGate::Admitted,
             weak_gate: WeakGate::Classified,
-            counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0, 0],
+            counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0, 0, 0],
         };
         let over = Record {
-            counts: [3, 1024, 2, 1, weak + 1, 1, weak + 1, 0, 1, weak, 0, 0, 0],
+            counts: [3, 1024, 2, 1, weak + 1, 1, weak + 1, 0, 1, weak, 0, 0, 0, 0],
             ..at_limit
         }
         .encode();
         assert_eq!(Record::decode(&at_limit.encode()), Some(at_limit));
         assert!(Record::decode(&over).is_none());
-        // Without a manifest, no coverage or catalog binding can be reported.
+        // Without a manifest, no coverage, catalog binding or guard draw can
+        // be reported.
         let none = record(false).encode();
-        for (index, value) in [(56, 1), (72, 1), (112, 1)] {
+        for (index, value) in [(13, 1), (56, 1), (72, 1), (112, 1), (120, 1)] {
             let mut bad = none;
             bad[index] = value;
             assert!(Record::decode(&bad).is_none(), "{index}");
@@ -923,6 +1011,11 @@ mod tests {
         }
         assert!(Record::decode(&good[..RECORD_BYTES - 1]).is_none());
         assert!(Record::decode(&[good.as_slice(), b"extra"].concat()).is_none());
+        // The previous 120-byte version is refused rather than misread.
+        let mut fourth = [0; 120];
+        fourth[..8].copy_from_slice(b"NWSTART4");
+        fourth[16] = 1;
+        assert!(Record::decode(&fourth).is_none());
         // The previous 112-byte version is refused rather than misread.
         let mut third = [0; 112];
         third[..8].copy_from_slice(b"NWSTART3");
@@ -1033,9 +1126,11 @@ mod tests {
             reason: Reason::PreflightInvariant,
             cleanup_failed: false,
             providers: false,
+            program_name: false,
+            entropy: false,
             attribute_gate: AttributeGate::NotEvaluated,
             weak_gate: WeakGate::NotEvaluated,
-            counts: [2, 1024, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+            counts: [2, 1024, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         };
         record_summary(&mut record, summary);
         assert_eq!(
@@ -1051,15 +1146,42 @@ mod tests {
         assert_eq!(Record::decode(&record.encode()), Some(record));
     }
     #[test]
-    fn only_a_leading_flag_with_a_value_selects_a_manifest() {
+    fn only_leading_flags_with_values_select_options() {
         let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
         let with = args(&["--providers", "m", "a", "b"]);
-        let (manifest, inputs) = split(&with).unwrap();
-        assert_eq!(manifest.unwrap(), "m");
+        let (options, inputs) = split(&with).unwrap();
+        assert_eq!(options.manifest.unwrap(), "m");
+        assert_eq!(options.program_name, None);
         assert_eq!(inputs, &with[2..]);
         let later = args(&["a", "--providers", "m"]);
-        assert_eq!(split(&later).unwrap(), (None, later.as_slice()));
+        assert_eq!(
+            split(&later).unwrap(),
+            (Options::default(), later.as_slice())
+        );
         assert!(split(&args(&["--providers"])).is_none());
         assert_eq!(split(&args(&["--providers", "m"])).unwrap().1.len(), 0);
+        for order in [
+            args(&["--program-name", "/a/b", "--providers", "m", "x"]),
+            args(&["--providers", "m", "--program-name", "/a/b", "x"]),
+        ] {
+            let (options, inputs) = split(&order).unwrap();
+            assert_eq!(options.manifest.unwrap(), "m");
+            assert_eq!(options.program_name.unwrap(), "/a/b");
+            assert_eq!(inputs, &order[4..]);
+        }
+        assert!(split(&args(&["--program-name", "a", "--program-name", "b", "x"])).is_none());
+        assert!(split(&args(&["--providers", "m", "--providers", "n", "x"])).is_none());
+        assert!(split(&args(&["--program-name"])).is_none());
+    }
+    #[test]
+    fn program_name_is_bounded_printable_ascii() {
+        let name = |s: &str| program_name(&OsString::from(s)).map(<[u8]>::to_vec);
+        assert_eq!(name("/app/run.bin"), Some(b"/app/run.bin".to_vec()));
+        assert_eq!(name(""), Some(Vec::new()));
+        for bad in ["tab\there", "line\nbreak", "del\u{7f}", "caf\u{e9}"] {
+            assert_eq!(name(bad), None, "{bad:?}");
+        }
+        assert!(name(&"x".repeat(MAX_ARGV0)).is_some());
+        assert!(name(&"x".repeat(MAX_ARGV0 + 1)).is_none());
     }
 }

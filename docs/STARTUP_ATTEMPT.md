@@ -3,7 +3,7 @@
 On Windows x64, build `neonwake`, then run:
 
 ```text
-neonwake startup-check [--providers <manifest>] <main-file> [companion-files...]
+neonwake startup-check [--providers <manifest>] [--program-name <argv0>] <main-file> [companion-files...]
 ```
 
 This command checks how far the supplied files reach in the existing diagnostic
@@ -11,8 +11,11 @@ loader. It does not execute guest instructions. A successful worker protocol is
 distinct from a successful game launch: the public command returns 3 (untested)
 for every completed admission result, including a successfully linked diagnostic
 image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly
-report unsupported containment. `--providers` is recognized only as the first
-argument and needs a manifest path and at least one input; otherwise usage error 2.
+report unsupported containment. `--providers` and `--program-name` are recognized
+only before the first input, each at most once and in either order; each needs a
+value and at least one input must follow. Otherwise usage error 2. The program
+name must be at most 4,096 printable ASCII bytes; an empty name is explicit
+and gives an empty process name, as an empty `argv[0]` does in the FreeBSD CRT.
 
 The parent launches its own installed executable through
 [`nw_host::worker`](WORKER_CONTAINMENT.md), with a 60-second observation deadline
@@ -62,11 +65,19 @@ construction rule such as an incomplete family, undeclared coverage or a
 conflicting association). A catalog that conflicts with the supplied guests is
 reported by the link as `services-refused`.
 
+The manifest may also name [runtime data objects](RUNTIME_DATA_IMPORTS.md).
+With any manifest the worker fills 64 stack-guard bytes from the host system
+random generator after reading it and before parsing it, and passes `--program-name` as the explicit `argv[0]`; it never derives one from
+an input path. Without `--program-name`, a process-name object refuses as
+`catalog-refused`; a failed random draw reports `entropy-unavailable` before any
+module input. Objects are laid out at the explicit diagnostic base `0x20000000`,
+also inside the first 4 GiB slot, and allocated only if one binds.
+
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-120-byte `NWSTART4` record with checked codes, a provider flag matching the request,
-an attribute gate code in byte 11, a weak gate code in byte 15 (previously
-reserved zero) and bounded, mutually consistent counts (for example,
+128-byte `NWSTART5` record with checked codes, a provider flag matching the request,
+an attribute gate code in byte 11, program-name/entropy flags in bytes 12–13,
+a weak gate code in byte 15, and bounded, mutually consistent counts (for example,
 uncovered records never exceed missing ones, preflight weak rows never exceed the
 unresolved, catalog-bound and proven-absent rows together, admitted attribute
 records equal raw ones exactly when the gate is `admitted`, and weak bound and
@@ -75,8 +86,9 @@ weak gate is `classified` or `absent-weak-use`). The record
 passes only from the worker to its own parent, which is the same executable, so
 the weak gate keeps the 112-byte `NWSTART3` size and version. It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
-aggregate counts, provider mode (`none` or `manifest`), cleanup result and
-explicit zero guest instructions. Names,
+aggregate counts, provider mode (`none` or `manifest`), `guard_entropy`
+(`host` only after a successful host draw, else `none`), `program_name` (`explicit` or `none`,
+never the name), cleanup result and explicit zero guest instructions. Names,
 paths, addresses, registers, hashes and input bytes are not emitted. Deadline,
 abnormal exit and incomplete protocol remain distinct failures to obtain evidence.
 
@@ -85,10 +97,12 @@ providers before coverage), `raw_attribute_records`, `unresolved_weak_records`,
 `uncovered_dependency_records` (missing-provider records the catalog does not
 supply), `unresolved_symbol_requirements` (undefined, non-null requirements with
 no exact guest candidate and no catalog provider, including weak and unsupported
-rows), `catalog_bound_symbol_requirements` and
-`support_bound_symbol_requirements` (the catalog-bound requirements whose provider
-is a [support service](SUPPORT_IMPORTS.md), never more than the catalog-bound
-ones). The last four use the link's own coverage and service-binding rules. Without a manifest, or when the catalog refuses
+rows), `catalog_bound_symbol_requirements` (catalog services),
+`support_bound_symbol_requirements` (the catalog-bound requirements whose
+provider is a [support service](SUPPORT_IMPORTS.md), never more than the
+catalog-bound ones), and `catalog_bound_object_requirements` (catalog data
+objects). The remaining summary counts use the link's own coverage and
+service-binding rules. Without a manifest, or when the catalog refuses
 the guest set as a conflict, no coverage applies: uncovered equals missing and no
 symbol is catalog- or support-bound. Counts stay zero for a phase that was not reached.
 

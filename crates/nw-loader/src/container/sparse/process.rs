@@ -108,6 +108,7 @@ pub(super) fn plan<'a>(
         cost,
         backend,
         memory_capacity: cost.logical_bytes,
+        object_bytes: 0,
         logical_limit: limits.logical,
         inspection: budget.usage,
         _workspace: workspace,

@@ -10,6 +10,8 @@ use nw_loader::container::{
     sparse::linked::services::{Error, Resolver},
 };
 use std::sync::atomic::{AtomicU64, Ordering};
+mod objects;
+pub use objects::{DataObject, GUARD_BYTES, MAX_ARGV0, ObjectValues};
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// A separate, explicit declaration of diagnostic console module coverage. No
@@ -40,6 +42,8 @@ pub struct GuestNeeded {
 pub struct Token {
     generation: u64,
     slot: u32,
+    /// Object declaration tokens and service tokens are distinct spaces.
+    object: bool,
 }
 pub struct Catalog {
     registry: Registry,
@@ -51,6 +55,7 @@ pub struct Catalog {
     guest_needed: Vec<(&'static [u8], usize)>,
     /// Sorted, unique module identities that `guest_needed` refers to.
     guest_modules: Vec<(&'static [u8], u16)>,
+    objects: objects::Objects,
     generation: u64,
     workspace: usize,
 }
@@ -438,9 +443,44 @@ impl Catalog {
             elf: sonames,
             guest_needed: needed,
             guest_modules: modules,
+            objects: objects::Objects::default(),
             generation,
             workspace: charge,
         })
+    }
+    /// Add the qualified data objects (docs/RUNTIME_DATA_IMPORTS.md) with
+    /// their explicit initial values, replacing any earlier set, and mint a new
+    /// generation so no earlier token selects anything here. Refuses with
+    /// `Conflict` when an object key equals a service provider key, `Limit`
+    /// when the catalog's accounted workspace would exceed `workspace` (the
+    /// same cap as `new`), plus the refusals of each entry's own checks (see
+    /// `ObjectValues`).
+    pub fn with_objects(
+        mut self,
+        entries: &[(ProviderKey<'static>, DataObject)],
+        values: ObjectValues<'_>,
+        workspace: usize,
+    ) -> Result<Self, Error> {
+        let objects = objects::Objects::new(entries, values)?;
+        if entries.iter().any(|(k, _)| self.registry.find(*k).is_ok()) {
+            return Err(Error::Conflict);
+        }
+        let total = self.workspace - self.objects.workspace() + objects.workspace();
+        if total > workspace {
+            return Err(Error::Limit);
+        }
+        self.workspace = total;
+        self.objects = objects;
+        self.generation = NEXT_GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Limit)?;
+        Ok(self)
+    }
+    /// The data object an object token selects.
+    pub fn object(&self, token: Token) -> Result<DataObject, Error> {
+        self.objects
+            .object(self.object_index(token)?)
+            .ok_or(Error::Stale)
     }
     /// Whether the catalog itself claims this dependency declaration, through
     /// module coverage, ELF coverage or a guest-needed association. O(log N).
@@ -503,13 +543,46 @@ impl Resolver for Catalog {
             Ok(id) => Ok(Some(Token {
                 generation: self.generation,
                 slot: id.0,
+                object: false,
             })),
             Err(super::Missing::OtherVersion) => Err(Error::VersionMismatch),
             Err(super::Missing::Absent) => Ok(None),
         }
     }
     fn index(&self, token: Token) -> Result<usize, Error> {
-        if token.generation != self.generation || token.slot as usize >= self.registry.len() {
+        if token.object
+            || token.generation != self.generation
+            || token.slot as usize >= self.registry.len()
+        {
+            return Err(Error::Stale);
+        }
+        Ok(token.slot as usize)
+    }
+    fn object_count(&self) -> usize {
+        self.objects.count()
+    }
+    fn object(
+        &self,
+        index: usize,
+    ) -> Option<nw_loader::container::sparse::linked::services::ObjectDecl<'_>> {
+        self.objects.decl(index)
+    }
+    /// O(K) for K <= 2 objects. Only exact newer-family `OBJECT` identities.
+    fn find_object(&self, identity: Identity<'_>) -> Result<Option<Token>, Error> {
+        if identity.family != NamespaceFamily::Newer || identity.kind != 1 {
+            return Err(Error::Unsupported);
+        }
+        Ok(self.objects.find(key(identity))?.map(|slot| Token {
+            generation: self.generation,
+            slot: slot as u32,
+            object: true,
+        }))
+    }
+    fn object_index(&self, token: Token) -> Result<usize, Error> {
+        if !token.object
+            || token.generation != self.generation
+            || token.slot as usize >= self.objects.exported()
+        {
             return Err(Error::Stale);
         }
         Ok(token.slot as usize)
@@ -531,7 +604,7 @@ impl Resolver for Catalog {
                 || req.outcome == Outcome::ExactCandidate
                 || proven_absent)
                 && let Some(identity) = req.identity
-                && self.registry.find(key(identity)).is_ok()
+                && (self.registry.find(key(identity)).is_ok() || self.objects.claims(key(identity)))
             {
                 return Err(Error::Conflict);
             }

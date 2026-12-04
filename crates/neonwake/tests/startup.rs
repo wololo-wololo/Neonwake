@@ -32,10 +32,16 @@ fn run(inputs: &[&Input]) -> String {
     run_with(None, inputs)
 }
 fn run_with(manifest: Option<&Input>, inputs: &[&Input]) -> String {
+    run_named(manifest, None, inputs)
+}
+fn run_named(manifest: Option<&Input>, name: Option<&str>, inputs: &[&Input]) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_neonwake"));
     command.arg("startup-check");
     if let Some(manifest) = manifest {
         command.arg("--providers").arg(&manifest.0);
+    }
+    if let Some(name) = name {
+        command.arg("--program-name").arg(name);
     }
     let output = command
         .args(inputs.iter().map(|input| &input.0))
@@ -458,4 +464,82 @@ fn attribute_and_weak_gates_are_reported_independently_of_dependencies() {
         "{text}"
     );
     assert!(text.contains(r#""weak_gate":"absent-weak-use","#), "{text}");
+}
+
+#[test]
+fn catalog_objects_need_an_explicit_program_name_and_are_counted() {
+    // Main imports one file service and one OBJECT of the same module.
+    let mut spec = importer();
+    spec.names.pop();
+    spec.symbols.push(nw_loader::container::test_fixtures::Sym {
+        name: b"HIJKLMNOPQR#B#C".to_vec(),
+        kind: 1,
+        ..nw_loader::container::test_fixtures::Sym::import()
+    });
+    spec.relocs.push((6, 2));
+    let input = Input::new(&bytes(&spec, Role::Main));
+    let text = run(&[&input]);
+    assert!(
+        text.contains(
+            r#""unresolved_symbol_requirements":2,"catalog_bound_symbol_requirements":0"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#""catalog_bound_object_requirements":0,"guard_entropy":"none","program_name":"none"}"#
+        ),
+        "{text}"
+    );
+    let manifest = Input::new(
+        format!(
+            "{FILES}module module 0x102
+             object StackGuard module 0x102 library 0x7 HIJKLMNOPQR
+             object ProcessName module 0x102 library 0x7 IJKLMNOPQRS
+"
+        )
+        .as_bytes(),
+    );
+    // The process-name object is refused without an explicit argv[0].
+    let text = run_with(Some(&manifest), &[&input]);
+    assert!(
+        text.contains(r#""phase":"providers","reason":"catalog-refused""#),
+        "{text}"
+    );
+    let text = run_named(
+        Some(&manifest),
+        Some("/private-startup-sentinel/run"),
+        &[&input],
+    );
+    assert!(
+        text.contains(r#""phase":"execution-admission","reason":"execution-policy-unverified""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""catalog_bound_object_requirements":1,"guard_entropy":"host","program_name":"explicit"}"#),
+        "{text}"
+    );
+    // A manifest that is never read draws no guard bytes, and says so.
+    fs::remove_file(&manifest.0).unwrap();
+    let text = run_named(Some(&manifest), Some("/a/run"), &[&input]);
+    assert!(
+        text.contains(r#""phase":"providers","reason":"manifest-unavailable""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""guard_entropy":"none","program_name":"explicit"}"#),
+        "{text}"
+    );
+    // An unprintable program name is a usage error in the parent.
+    let output = Command::new(env!("CARGO_BIN_EXE_neonwake"))
+        .args(["startup-check", "--program-name", "bad	name"])
+        .arg(&input.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
 }

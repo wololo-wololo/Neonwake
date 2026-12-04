@@ -99,6 +99,7 @@ or one directive:
 
 ```text
 service <Service> <module> <module-version> <library> <library-version> <nid>
+object <Object> <module> <module-version> <library> <library-version> <nid>
 module <module> <version>
 elf <soname> <module> <version> [<module> <version> ...]
 guest-needed <soname> <module> <version>
@@ -126,8 +127,12 @@ guest-needed <soname> <module> <version>
   `Service::SAVE_DATA`: `SaveDataInitialize`, `SaveDataTerminate`,
   `SaveDataMemorySetup`, `SaveDataMemoryGet`, `SaveDataMemorySet`), and the 15
   support services ([support imports](SUPPORT_IMPORTS.md#services),
-  `Service::SUPPORT`). Matching
-  is exact and case-sensitive.
+  `Service::SUPPORT`). Matching is exact and case-sensitive.
+- `<Object>` is `StackGuard` or `ProcessName`, a catalog-owned
+  [runtime data object](RUNTIME_DATA_IMPORTS.md). Objects need explicit initial
+  values from `manifest::parse_with(text, workspace, values)`; plain `parse`
+  supplies none, so an object directive then refuses as a catalog error. Object
+  and service directives share the entry limit and one duplicate-key space.
 - Versions are `0x` followed by one to four hexadecimal digits (`0x102`).
 - A NID is exactly 11 identity-alphabet bytes (`is_nid`).
 - Names are 1 to 255 printable non-blank bytes. Any other byte, including

@@ -143,6 +143,8 @@ pub struct Sym {
     pub visibility: u8,
     pub section: u16,
     pub value: u64,
+    /// `st_size`; zero unless a test sets it.
+    pub size: u64,
 }
 impl Sym {
     pub fn import() -> Self {
@@ -153,6 +155,7 @@ impl Sym {
             visibility: 0,
             section: 0,
             value: 0,
+            size: 0,
         }
     }
     pub fn export() -> Self {
@@ -226,6 +229,7 @@ pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64], fill: u8) ->
         syms[at + 5] = s.visibility;
         put16(&mut syms, at + 6, s.section);
         put64(&mut syms, at + 8, s.value);
+        put64(&mut syms, at + 16, s.size);
     }
     let mut payload = vec![0; 16];
     let str_at = payload.len();
