@@ -377,6 +377,11 @@ pub enum Service {
     /// `(compute command buffer, cache actions, base, size, poll interval)
     /// -> packet`: appends an `ACQUIRE_MEM` over the requested range.
     GpuCommandComputeAcquire,
+    /// `() -> address`: the main module's relocated process parameter
+    /// envelope (the same canonical bytes admission checked). A process
+    /// whose main module declares none stops the session
+    /// (`UnsupportedProfile`). See `docs/STARTUP_SERVICES.md`.
+    ProcessParameters,
     // Offline network family (#138, `network.rs`): console result codes.
     /// `(state out) -> 0`, writing the disconnected state.
     NetStateGet,
@@ -599,7 +604,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 126] = [
+    pub const ALL: [Self; 127] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -726,6 +731,7 @@ impl Service {
         Self::GpuCommandSetNop,
         Self::GpuCommandComputeEvent,
         Self::GpuCommandComputeAcquire,
+        Self::ProcessParameters,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -937,6 +943,7 @@ impl Service {
             Self::ModuleCleanupNoticeHookSet => "ModuleCleanupNoticeHookSet",
             Self::ProcessArgc => "ProcessArgc",
             Self::ProcessArgv => "ProcessArgv",
+            Self::ProcessParameters => "ProcessParameters",
             Self::KernelOpen => "KernelOpen",
             Self::KernelClose => "KernelClose",
             Self::KernelRead => "KernelRead",
@@ -1145,7 +1152,10 @@ impl Service {
             Self::ThreadCreate => signature(&[U64, U64, ATTRS], SIZE),
             Self::ThreadExit => signature(&[U64], Ret::Void),
             Self::ThreadJoin => signature(&[U64, VALUE_OUT], STATUS),
-            Self::ThreadSelf | Self::ErrnoLocation | Self::ProcessArgv => signature(&[], WORD),
+            Self::ThreadSelf
+            | Self::ErrnoLocation
+            | Self::ProcessArgv
+            | Self::ProcessParameters => signature(&[], WORD),
             // C `int`, like the count the entry's CRT reads.
             Self::ProcessArgc => signature(&[], STATUS),
             Self::KeyCreate => signature(&[U64], STATUS),
@@ -1464,6 +1474,8 @@ pub struct Dispatcher {
     /// the argument getters answer from. `None` without one: a getter call
     /// then stops the session rather than invent arguments.
     arguments: Option<GuestVa>,
+    /// The main module's process parameter envelope, from the owner.
+    parameters: Option<GuestVa>,
     /// The GPU submission and display provider, once installed.
     #[cfg(feature = "gpu")]
     gpu: Option<Box<super::gpu::Gpu>>,
@@ -1631,6 +1643,7 @@ impl Dispatcher {
             vm: None,
             network: Network::new(),
             arguments: None,
+            parameters: None,
             #[cfg(feature = "gpu")]
             gpu: None,
             save_data: SaveMemory::new(),
@@ -2252,6 +2265,16 @@ impl Dispatcher {
         self.arguments = block;
     }
 
+    /// The startup owner names the main module's admitted process parameter
+    /// envelope when it builds the dispatcher. O(1).
+    pub(crate) fn bind_process_parameters(&mut self, envelope: Option<GuestVa>) {
+        self.parameters = envelope;
+    }
+    /// The process parameter envelope the getter answers, for inspection.
+    pub fn process_parameters(&self) -> Option<GuestVa> {
+        self.parameters
+    }
+
     /// The session binds resolver authority from the exact GuestThread it just
     /// attached/adopted, before launching it. External drivers do not gain it
     /// merely by supplying a participant id and an errno address.
@@ -2776,6 +2799,9 @@ impl Dispatcher {
             Service::ProcessArgv => {
                 let block = self.arguments.ok_or(Error::UnsupportedProfile)?;
                 Ok(Ok(block.0 + 8))
+            }
+            Service::ProcessParameters => {
+                Ok(Ok(self.parameters.ok_or(Error::UnsupportedProfile)?.0))
             }
             Service::PosixClockGettime => {
                 let id = int(&args, 0)? as i32;

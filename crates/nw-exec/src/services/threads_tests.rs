@@ -172,6 +172,7 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-123",
     b"nid-svc-124",
     b"nid-svc-125",
+    b"nid-svc-126",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -2356,4 +2357,42 @@ mod local {
             Ok(())
         });
     }
+}
+
+#[test]
+fn the_process_parameter_getter_answers_the_bound_envelope_address() {
+    const ENVELOPE: u64 = 0x1_2345_6000;
+    let mut d = Driver::new(Limits::DEFAULT);
+    d.dispatcher
+        .bind_process_parameters(Some(GuestVa(ENVELOPE)));
+    let main = d.main(|g| {
+        // Arguments are not read; the same address answers every call.
+        assert_eq!(
+            g.call(Service::ProcessParameters, &[7, 8, 9])?,
+            ENVELOPE as i64
+        );
+        assert_eq!(g.call(Service::ProcessParameters, &[])?, ENVELOPE as i64);
+        Ok(0)
+    });
+    d.run_while(|_| !main.worker.is_finished()).unwrap();
+    main.worker.join().unwrap().unwrap();
+    d.join_workers();
+}
+
+#[test]
+fn the_process_parameter_getter_stops_without_an_envelope() {
+    let mut d = Driver::new(Limits::DEFAULT);
+    let main = d.main(|g| {
+        let rax = g.call(Service::ProcessParameters, &[])?;
+        panic!("an invented envelope reached the guest: {rax:#x}");
+    });
+    assert_eq!(
+        d.run_while(|_| !main.worker.is_finished()),
+        Err(Error::UnsupportedProfile)
+    );
+    assert!(matches!(
+        main.worker.join().unwrap(),
+        Err(End::Fail(Error::Closed))
+    ));
+    d.join_workers();
 }

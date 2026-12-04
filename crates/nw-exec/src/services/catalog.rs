@@ -184,6 +184,7 @@ pub(super) const fn family(service: Service) -> Service {
         }
         NpAccountCountryGet => NpAccountCountryGet,
         ProcessArgc | ProcessArgv => ProcessArgc,
+        ProcessParameters => ProcessParameters,
         KernelOpen | KernelClose | KernelRead | KernelPread | KernelLseek => KernelOpen,
         QueuedResolve | QueuedResolveEach | QueuedStat | QueuedSubmit | QueuedSubmitResult
         | QueuedWait => QueuedResolve,

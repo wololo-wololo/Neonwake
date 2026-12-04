@@ -1931,6 +1931,27 @@ store to it since. Without an entry block, a call stops the session with
 `UnsupportedProfile`. Each call is O(1). Rationale and tests are in
 [remaining startup evidence](STARTUP_TCB_ARGUMENT_EVIDENCE.md#caller-profiles-admitted-from-private-call-site-decoding).
 
+### Process parameter getter
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `ProcessParameters` | none read | the guest address of the main module's process parameter envelope |
+
+Its own family. The startup owner names the envelope admission already
+checked and relocated (`StartupOwner::process_parameters`) when it builds the
+dispatcher, so the answer is the same canonical bytes the loader admitted,
+never a copy. A process whose main module declares no envelope stops the
+session (`UnsupportedProfile`) instead of answering null.
+
+- Decision: answer the envelope's start, because a companion C library reads
+  the process parameters through this getter during its own initializer and
+  takes its error path on a null answer. Private real-input evidence of that
+  call order stays local.
+- Cost: O(1) per call; one `Option<GuestVa>` in the dispatcher.
+- Tests: `the_process_parameter_getter_answers_the_bound_envelope_address`,
+  `the_process_parameter_getter_stops_without_an_envelope` and
+  `the_owner_names_the_main_process_envelope_to_its_dispatcher`.
+
 ## Registry and clock evidence
 
 All of the following were run on Windows: formatting check, all-target Clippy

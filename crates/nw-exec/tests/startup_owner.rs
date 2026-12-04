@@ -1342,3 +1342,16 @@ fn replacing_a_parameter_mapping_invalidates_its_envelope_in_both_epochs() {
     assert_eq!(during_result, Err(Error::StaleCapability));
     assert_eq!((before, during), (guard, guard));
 }
+
+#[test]
+fn the_owner_names_the_main_process_envelope_to_its_dispatcher() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let (mut owner, _) = owner_with_alias(&fixture);
+    let kernel = Kernel::new(false);
+    let start = owner.process_parameters().unwrap().range().start();
+    assert_eq!(start, GuestVa(fixture.envelope()));
+    let d = dispatcher(&mut owner, &kernel);
+    assert_eq!(d.process_parameters(), Some(start));
+    drop(d);
+    owner.close().unwrap();
+}

@@ -120,7 +120,8 @@ guest-needed <soname> <module> <version>
   ([direct memory](DIRECT_MEMORY.md)): `DirectAllocate`, `DirectAllocateMain`,
   `DirectRelease`, `DirectSize`, `VirtualReserve`, `DirectMap`,
   `DirectMapTyped`, `FlexibleMap`, `FlexibleMapNamed`, `MemoryUnmap`,
-  `MemoryProtect`, `MemoryTypeProtect`, `VirtualQuery`, the 20 offline
+  `MemoryProtect`, `MemoryTypeProtect`, `VirtualQuery`, the process parameter
+  getter `ProcessParameters`, the 20 offline
   network services ([offline network services](NETWORK_SERVICES.md#services),
   `Service::NETWORK`), the save-data memory family
   ([content and save services](CONTENT_SAVE_SERVICES.md#services),

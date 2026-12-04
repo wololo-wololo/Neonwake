@@ -460,6 +460,11 @@ impl<'a> StartupOwner<'a> {
                 notifier: coordinator.notifier(),
             },
         )
+        .map(|mut dispatcher| {
+            dispatcher
+                .bind_process_parameters(self.process_parameters().map(|p| p.range().start()));
+            dispatcher
+        })
         .map_err(SessionError::Dispatch)
     }
 
