@@ -65,9 +65,13 @@ pub enum Error {
     Memory(nw_memory::Error),
     /// The producer submission failed. Terminal.
     Producer(schedule::Error),
-    /// The producer submission ended with a walk outcome
-    /// ([`schedule::Error::is_walk_outcome`]), such as no hit, and was
-    /// cancelled without publishing. Only its flip is skipped.
+    /// The producer submission's walk found no leaf
+    /// ([`schedule::Error::NoHit`]) or stopped at its step or stack cap
+    /// ([`schedule::Error::TraversalLimit`],
+    /// [`schedule::Error::TraversalDepth`]), so it was cancelled without
+    /// publishing. Only its flip is skipped. Every other producer failure,
+    /// including a guest status or group count the scheduler also cancels,
+    /// is [`Error::Producer`].
     ProducerCancelled(schedule::Error),
     Screen(crate::Error),
     /// The screen reported an unknown or out-of-order retirement.
@@ -75,6 +79,18 @@ pub enum Error {
     /// Flips remain pending; call again after progress.
     Timeout,
     Shutdown,
+}
+
+/// Whether a producer failure skips only its flip. A walk's own result
+/// (no leaf, step or stack cap) is guest behaviour the frame can survive.
+/// A nonzero guest status or an oversized group count means the guest did
+/// not run as required, so it stops the display like any other failure,
+/// although the scheduler cancels those submissions in the same way.
+fn skips_flip(error: schedule::Error) -> bool {
+    matches!(
+        error,
+        schedule::Error::NoHit | schedule::Error::TraversalLimit | schedule::Error::TraversalDepth
+    )
 }
 
 impl From<nw_memory::Error> for Error {
@@ -643,7 +659,7 @@ impl<S: Screen> Display<S> {
                     State::Waiting(token)
                 }
                 Ok(Status::CpuVisible) => return Err(Error::MissedPublication),
-                Err(e) if e.is_walk_outcome() => return Err(Error::ProducerCancelled(e)),
+                Err(e) if skips_flip(e) => return Err(Error::ProducerCancelled(e)),
                 Err(e) => return Err(Error::Producer(e)),
             },
         };
@@ -715,7 +731,7 @@ impl<S: Screen> Display<S> {
                         failure = Some(Error::MissedPublication);
                         break;
                     }
-                    Err(e) if e.is_walk_outcome() => {
+                    Err(e) if skips_flip(e) => {
                         // Nothing was published, so the observer captured
                         // nothing: the previous frame stays on screen.
                         lock(&self.inbox).waiting.retain(|w| w.id != entry.id);

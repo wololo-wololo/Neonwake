@@ -48,9 +48,8 @@ impl Error {
     /// Whether this is a walk's own result rather than a failure of the run:
     /// no leaf matched, or the walk reached its step or stack cap. Invalid
     /// addresses, permissions and alignment stay fatal, because they are
-    /// unbacked guest accesses. A submission that ends with one is cancelled
-    /// without publishing, and the scheduler and memory stay usable.
-    pub fn is_walk_outcome(self) -> bool {
+    /// unbacked guest accesses.
+    fn is_walk_outcome(self) -> bool {
         matches!(
             self,
             Self::NoHit

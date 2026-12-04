@@ -53,12 +53,18 @@ for it therefore has nothing new to show. Other producer failures stay terminal.
 **Defect.** `Display::collect` turned every producer error into a permanent
 display failure, including a cancelled walk.
 
-**Fix.** The scheduler exposes whether an error is a cancelled outcome
-(`schedule::Error::is_walk_outcome`, now public). The display completes only
-that flip, as `Outcome::Skipped(Error::ProducerCancelled(e))`, and keeps going.
-Device loss, unknown completion and other producer failures stay terminal. A
-forgotten outcome (`StaleToken`) also stays terminal, because the scheduler can
-no longer say whether that token published.
+**Fix.** The display has its own narrow rule: only `NoHit`, `TraversalLimit`
+and `TraversalDepth` skip. It completes that flip as
+`Outcome::Skipped(Error::ProducerCancelled(e))` and keeps going; a flip queued
+after the cancellation is refused with the same error, while a flip queued
+before it is skipped. The scheduler also cancels a nonzero guest status
+(`GuestStatus`) and an oversized indirect group count (`GuestGroups`) without
+publishing, but those mean the guest did not run as required, so they stop the
+display as `Error::Producer`; otherwise one such failure would silently skip
+every later frame. Device loss, unknown completion and other producer failures
+stay terminal too. A forgotten outcome (`StaleToken`) also stays terminal,
+because the scheduler can no longer say whether that token published. The
+scheduler is unchanged.
 
 ### S4: an unrelated edit made registered buffers stale
 

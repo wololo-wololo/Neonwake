@@ -170,8 +170,10 @@ refuse these.
 - A skipped flip shows nothing new; the guest still sees it complete.
 - A flip whose producer was cancelled without publishing, because its walk
   found no leaf or stopped at a cap, is skipped with
-  `Error::ProducerCancelled`. Later flips continue. Every other producer
-  failure stops the display.
+  `Error::ProducerCancelled`. Later flips continue. A flip queued after the
+  cancellation is refused with the same error. Every other producer failure
+  stops the display, including a nonzero guest status or group count that the
+  scheduler also cancels.
 
 ## Costs
 

@@ -59,6 +59,41 @@ fn a_producer_cancelled_without_publishing_skips_only_its_flip() {
     );
 }
 
+/// Queues a flip after a producer that the scheduler cancels with `error`,
+/// and returns the display's skipped count once the cancellation is seen.
+fn pump_after_cancelled_producer(error: schedule::Error) -> Result<u64, Error> {
+    let mut f = fixture(2);
+    let token = f.fill(0, 0x3434_3434);
+    f.flip(Some(0), FlipSource::After(token), 1);
+    f.core.driver_mut().read_error = Some(error);
+    f.complete();
+    assert_eq!(f.core.status(token), Err(error));
+    f.display.pump(&f.core).map(|status| status.skipped)
+}
+
+#[test]
+fn only_a_walk_result_skips_a_flip() {
+    for walk in [
+        schedule::Error::NoHit,
+        schedule::Error::TraversalLimit,
+        schedule::Error::TraversalDepth,
+    ] {
+        assert_eq!(pump_after_cancelled_producer(walk), Ok(1), "{walk:?}");
+    }
+    // The scheduler cancels these the same way, but the guest did not run
+    // as required, so the display stops instead of skipping every frame.
+    for failure in [
+        schedule::Error::GuestStatus(1),
+        schedule::Error::GuestGroups,
+    ] {
+        assert_eq!(
+            pump_after_cancelled_producer(failure),
+            Err(Error::Producer(failure)),
+            "{failure:?}"
+        );
+    }
+}
+
 #[test]
 fn buffers_follow_their_canonical_bytes_across_unrelated_topology_edits() {
     let mut f = fixture(2);
