@@ -335,3 +335,31 @@ fn a_manifest_object_is_bound_and_readable_during_the_run() {
         "{text}"
     );
 }
+
+/// `mov rcx,slot; mov rax,[rcx]; mov rax,[rax]; test rax,rax; jnz ret; ud2;
+/// ret`: returns only when the object's first word is nonzero, as FreeBSD
+/// requires of an initialized stack guard.
+fn guard_check(slot: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0xb9];
+    c.extend_from_slice(&slot.to_le_bytes());
+    c.extend_from_slice(&[
+        0x48, 0x8b, 0x01, 0x48, 0x8b, 0x00, 0x48, 0x85, 0xc0, 0x75, 0x02, 0x0f, 0x0b, 0xc3,
+    ]);
+    c
+}
+
+#[test]
+fn the_bound_stack_guard_is_initialized_before_guest_code_reads_it() {
+    let input = Temp::new(&build(guard_check(relocation_target(load(0), 1))));
+    let manifest = Temp::new(b"object StackGuard module 0x102 library 0x7 BCDEFGHIJKL\n");
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--providers".as_ref(),
+        manifest.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    assert!(
+        text.contains(r#""stage":"run","class":"entry-returned""#),
+        "{text}"
+    );
+}
