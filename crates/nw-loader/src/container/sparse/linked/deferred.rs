@@ -260,6 +260,8 @@ fn the_region_must_be_aligned_and_overlap_nothing() {
         stops(&[reserved]),
         services::Layout::with_deferred_stops(GuestVa(STOPS), &[], GuestVa(STOPS)).unwrap(),
         services::Layout::with_deferred_stops(GuestVa(SERVICE), &[], GuestVa(0x8000)).unwrap(),
+        // Past the 2^47 user-address bound.
+        services::Layout::with_deferred_stops(GuestVa(SERVICE), &[], GuestVa(1 << 47)).unwrap(),
     ] {
         let result = checked(&inputs).link_diagnostic_with_services(
             Limits::default(),
