@@ -31,6 +31,8 @@ use std::{
     time::Duration,
 };
 
+pub(super) mod run;
+
 const MAX_MODULES: usize = 16;
 const MAX_INPUT: u64 = 512 << 20;
 const RECORD_BYTES: usize = 144;
@@ -593,6 +595,94 @@ fn providers(path: &OsStr) -> Result<Catalog, Reason> {
     })
 }
 
+/// Opens every input read-only, admits the aggregate metadata size against
+/// `MAX_INPUT` before any file-sized allocation (adding each size to
+/// `input_bytes` as it is admitted), then reads each retained handle with
+/// `read_bounded`. Shared by `startup-check` and `startup-run`.
+fn read_inputs(paths: &[OsString], input_bytes: &mut u64) -> Result<Vec<Vec<u8>>, Reason> {
+    let mut files = Vec::with_capacity(paths.len());
+    // Admit the aggregate size before reserving any file-sized buffer. Retain
+    // the same read-only handles from metadata through the bounded read.
+    for path in paths {
+        let file = File::open(path).map_err(|_| Reason::InputUnavailable)?;
+        let metadata = file.metadata().map_err(|_| Reason::InputUnavailable)?;
+        if !metadata.is_file() {
+            return Err(Reason::InputType);
+        }
+        let size = metadata.len();
+        *input_bytes = input_bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_INPUT)
+            .ok_or(Reason::InputLimit)?;
+        files.push((file, size));
+    }
+    let mut buffers = Vec::with_capacity(files.len());
+    for (file, size) in files {
+        buffers.push(read_bounded(
+            file,
+            size,
+            Reason::InputUnavailable,
+            Reason::InputChanged,
+        )?);
+    }
+    Ok(buffers)
+}
+
+/// Plans input zero as main and the rest as companions in disjoint 4 GiB
+/// diagnostic slots on the model backend, with `headroom` bytes of explicit
+/// later-allocation capacity (zero for admission only).
+fn plan_inputs(buffers: &[Vec<u8>], headroom: usize) -> Result<SparseProcessPlan<'_>, Reason> {
+    let inputs: Vec<_> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| ModuleInput {
+            bytes,
+            placement: ModulePlacement {
+                ordinal: i,
+                role: if i == 0 { Role::Main } else { Role::Shared },
+                bias: (i as u64 + 1) << 32,
+            },
+        })
+        .collect();
+    let plan = SparseProcessPlan::new(&inputs, nw_memory::Backend::Model, Default::default())
+        .map_err(plan_reason)?;
+    if headroom == 0 {
+        return Ok(plan);
+    }
+    plan.with_memory_headroom(headroom).map_err(plan_reason)
+}
+
+fn plan_reason(error: sparse::Error) -> Reason {
+    match error {
+        sparse::Error::Source(_) => Reason::Source,
+        sparse::Error::Dynamic(_) => Reason::Dynamic,
+        sparse::Error::Limit => Reason::PlanLimit,
+        sparse::Error::Overflow => Reason::Overflow,
+        sparse::Error::Profile => Reason::Profile,
+        sparse::Error::Layout => Reason::Layout,
+        sparse::Error::Entry => Reason::Entry,
+        sparse::Error::Placement => Reason::Placement,
+        sparse::Error::Descriptor => Reason::Descriptor,
+        sparse::Error::MissingSource => Reason::MissingSource,
+        sparse::Error::Memory(_) => Reason::Memory,
+    }
+}
+
+fn link_reason(error: linked::Error) -> Reason {
+    match error {
+        linked::Error::Storage(_) => Reason::LinkStorage,
+        linked::Error::Preflight(_) => Reason::LinkPreflight,
+        linked::Error::Binding(_) => Reason::Binding,
+        linked::Error::Patches(_) => Reason::Patches,
+        linked::Error::Tls(_) => Reason::Tls,
+        linked::Error::Services(_) => Reason::Services,
+        linked::Error::MissingDependency => Reason::MissingDependency,
+        linked::Error::Attributes(_) => Reason::Attributes,
+        linked::Error::Limit => Reason::LinkLimit,
+        linked::Error::Allocation => Reason::LinkAllocation,
+    }
+}
+
 fn record_summary(record: &mut Record, summary: Summary) {
     record.counts[5] = summary.uncovered_dependencies as u64;
     record.counts[6] = summary.unresolved_symbols as u64;
@@ -605,18 +695,7 @@ fn finish<A, R: Resolver>(
 ) -> Result<(), Reason> {
     let image = result.map_err(|error| {
         record.cleanup_failed = error.cleanup.is_some();
-        match error.cause {
-            linked::Error::Storage(_) => Reason::LinkStorage,
-            linked::Error::Preflight(_) => Reason::LinkPreflight,
-            linked::Error::Binding(_) => Reason::Binding,
-            linked::Error::Patches(_) => Reason::Patches,
-            linked::Error::Tls(_) => Reason::Tls,
-            linked::Error::Services(_) => Reason::Services,
-            linked::Error::MissingDependency => Reason::MissingDependency,
-            linked::Error::Attributes(_) => Reason::Attributes,
-            linked::Error::Limit => Reason::LinkLimit,
-            linked::Error::Allocation => Reason::LinkAllocation,
-        }
+        link_reason(error.cause)
     })?;
     // Diagnostic linking never grants execution admission. Close all canonical
     // storage and report the remaining policy gate even for an authored success.
@@ -633,57 +712,8 @@ fn attempt(
 ) -> Result<(), Reason> {
     // The small manifest is admitted, parsed and checked before any module input.
     let catalog = manifest.map(|p| providers(p.as_os_str())).transpose()?;
-    let mut files = Vec::with_capacity(paths.len());
-    // Admit the aggregate size before reserving any file-sized buffer. Retain
-    // the same read-only handles from metadata through the bounded read.
-    for path in paths {
-        let file = File::open(path).map_err(|_| Reason::InputUnavailable)?;
-        let metadata = file.metadata().map_err(|_| Reason::InputUnavailable)?;
-        if !metadata.is_file() {
-            return Err(Reason::InputType);
-        }
-        let size = metadata.len();
-        record.counts[1] = record.counts[1]
-            .checked_add(size)
-            .filter(|n| *n <= MAX_INPUT)
-            .ok_or(Reason::InputLimit)?;
-        files.push((file, size));
-    }
-    let mut buffers = Vec::with_capacity(files.len());
-    for (file, size) in files {
-        buffers.push(read_bounded(
-            file,
-            size,
-            Reason::InputUnavailable,
-            Reason::InputChanged,
-        )?);
-    }
-    let inputs: Vec<_> = buffers
-        .iter()
-        .enumerate()
-        .map(|(i, bytes)| ModuleInput {
-            bytes,
-            placement: ModulePlacement {
-                ordinal: i,
-                role: if i == 0 { Role::Main } else { Role::Shared },
-                bias: (i as u64 + 1) << 32,
-            },
-        })
-        .collect();
-    let plan = SparseProcessPlan::new(&inputs, nw_memory::Backend::Model, Default::default())
-        .map_err(|error| match error {
-            sparse::Error::Source(_) => Reason::Source,
-            sparse::Error::Dynamic(_) => Reason::Dynamic,
-            sparse::Error::Limit => Reason::PlanLimit,
-            sparse::Error::Overflow => Reason::Overflow,
-            sparse::Error::Profile => Reason::Profile,
-            sparse::Error::Layout => Reason::Layout,
-            sparse::Error::Entry => Reason::Entry,
-            sparse::Error::Placement => Reason::Placement,
-            sparse::Error::Descriptor => Reason::Descriptor,
-            sparse::Error::MissingSource => Reason::MissingSource,
-            sparse::Error::Memory(_) => Reason::Memory,
-        })?;
+    let buffers = read_inputs(paths, &mut record.counts[1])?;
+    let plan = plan_inputs(&buffers, 0)?;
     // The owner's code and parameter rules over the declared layout. Planning
     // already parsed every input, so a parse failure here leaves the preview
     // not evaluated rather than refusing the check.
