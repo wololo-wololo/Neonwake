@@ -312,9 +312,12 @@ impl Interface {
             local_size: self.host_local_size,
             output_vertices: mesh.max_threads,
             output_primitives: mesh.max_threads,
-            output_components: 4 * params,
+            // Position and CullPrimitiveEXT each occupy an effective
+            // location. The Vulkan mesh output memory formula uses four
+            // 32-bit components per location and excludes primitive indices.
+            output_components: 4 * (2 + params),
             vertex_output_bytes: 16 * (1 + params),
-            primitive_output_bytes: 4,
+            primitive_output_bytes: 16,
             shared_memory_bytes: self.lds_bytes + 4 * (mesh::ALLOCATION_WORDS + mesh.max_threads),
             subgroup_size: self.wave_lowering.and_then(WaveLowering::required_subgroup),
             full_subgroups: true,
@@ -700,9 +703,8 @@ fn emit(
     emitter.lane_slots = lane_slots;
     if lowering == Some(WaveLowering::Paired) {
         emitter.lanes_per_host = 2;
-        // A per-lane memory write is made by every lane, so once per slot,
-        // even with wave-uniform operands (its EXEC bit, presence and
-        // `add_tid` address are the lane's).
+        // Memory writes and mesh exports write each lane's own result or
+        // address. Emit them per slot even when all operands are uniform.
         emitter.varying = crate::opt::uniform::uniform_values(function)
             .into_iter()
             .zip(&function.values)
@@ -4247,6 +4249,7 @@ fn per_lane_write(op: Op) -> bool {
             | Op::ScratchStore { .. }
             | Op::LdsStore { .. }
             | Op::GdsStore { .. }
+            | Op::Export(_)
     )
 }
 

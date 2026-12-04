@@ -507,10 +507,10 @@ fn modules_declare_their_limits_and_requirements() {
             let r = module.interface().mesh_requirements().unwrap();
             assert_eq!(r.local_size, [host, waves, 1]);
             assert_eq!((r.output_vertices, r.output_primitives), (t_max, t_max));
-            // pos0 and one u32x4 parameter per vertex; 4 bytes of indices.
-            assert_eq!(r.output_components, 4);
+            // Position, one u32x4 parameter, and CullPrimitiveEXT.
+            assert_eq!(r.output_components, 12);
             assert_eq!(r.vertex_output_bytes, 32);
-            assert_eq!(r.primitive_output_bytes, 4);
+            assert_eq!(r.primitive_output_bytes, 16);
             // LDS, the allocation words and one usability word per thread.
             assert_eq!(r.shared_memory_bytes, ngg::LDS_BYTES + 4 * (4 + t_max));
             assert_eq!(r.subgroup_size, Some(host));

@@ -260,15 +260,14 @@ pub struct MeshRequirements {
     pub output_vertices: u32,
     /// `T_max`, declared as `OutputPrimitivesEXT`.
     pub output_primitives: u32,
-    /// Scalar components of the `Location` outputs (4 per parameter), the
-    /// components `maxMeshOutputComponents` limits.
+    /// Effective scalar components of `Position`, the parameters, and
+    /// `CullPrimitiveEXT`: four per output location.
     pub output_components: u32,
-    /// Bytes of one output vertex: `Position` and 4 scalars per parameter,
-    /// 4 bytes each.
+    /// Bytes of one output vertex: `Position` and the parameters, 16 bytes
+    /// per location in Vulkan's mesh output memory formula.
     pub vertex_output_bytes: u32,
-    /// Bytes of one output primitive: `CullPrimitiveEXT`, one scalar
-    /// (primitive indices are not counted, as the spec's formula excludes
-    /// them).
+    /// Bytes of one output primitive: 16 bytes for `CullPrimitiveEXT`, its
+    /// one location. The memory formula excludes primitive indices.
     pub primitive_output_bytes: u32,
     /// Workgroup memory: the guest LDS, the allocation words and the vertex
     /// usability words.

@@ -686,10 +686,10 @@ are 2 + waves + 9·waves·64 words per subgroup, O(T) per workgroup, bounded
 by the draw work limit, and charged to the batch budget. Host work beyond
 that is one host-visible launch buffer and descriptor set per chunk.
 
-On this PC the RTX 4070 Ti SUPER (driver 0x9b460000, 32-lane subgroups)
-draws every case with the `Paired` lowering. The AMD iGPU (0x164e) does not
-expose `VK_EXT_mesh_shader`, so it refuses them by that name; `Native`
-wave64 mesh draws are unverified on hardware here.
+The author reported exact mesh outputs on an RTX 4070 Ti SUPER with the
+`Paired` lowering and a named extension refusal on an AMD integrated GPU.
+These are component-branch results. Integrated-tree hardware evidence and
+unverified paths are recorded in `SERVICE_INTEGRATION_REVIEW.md`.
 
 `tests/draw.rs` (GPU, validation and synchronization validation on) draws an
 authored rectangle as two triangles with an authored passthrough vertex
@@ -702,11 +702,10 @@ and face combinations, the UNORM8 conversion of 1555 boundary values, and
 command order: positions and indices written by `WRITE_DATA` in the same
 batch just before the draws that read them, writes around the draws, a
 second draw over the first, and a flip in the same command buffer showing
-them. It reads 100 frames concurrently without a torn frame (a frame whose
-batch admission meets the reader's lease, `Memory(Busy)`, has published
-nothing and is submitted again; without that retry the test failed 10 of
-100 runs before this change and 7 of 100 after it), and checks
-refusals: 8-bit indices, an incomplete triangle, a target bound as a
+them. It reads 100 frames concurrently without a torn frame. A nonblocking
+`Memory(Busy)` refusal must leave scheduler statistics and pending publication
+unchanged before one fixture retry with the reader gated; runtime operations
+are not retried. It also checks refusals: 8-bit indices, an incomplete triangle, a target bound as a
 program buffer (exactly or in part) and missing state. The author reported
 passing the nine passthrough cases on an NVIDIA RTX 4070 Ti SUPER and AMD
 integrated GPU with core and synchronization validation. Mesh cases and

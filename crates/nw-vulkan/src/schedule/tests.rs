@@ -1518,6 +1518,47 @@ fn unused_draw_records_never_size_images_or_invalidate_a_fill() {
 }
 
 #[test]
+fn mesh_features_follow_bounded_operation_references() {
+    let vertex = guest_triangle();
+    let mut mesh = vertex.clone();
+    // Deliberately invalid unused metadata must not require mesh support.
+    mesh.mesh = Some(GuestMesh {
+        records: Vec::new(),
+        words: 0,
+    });
+    for count in [1, 8, 64] {
+        let mut draws = vec![mesh.clone(); count];
+        draws.push(vertex.clone());
+        assert_eq!(
+            referenced_mesh(
+                &[Operation::Fill {
+                    target: 0,
+                    value: 7
+                }],
+                &draws
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            referenced_mesh(&[Operation::GuestDraw { draw: count }; 256], &draws),
+            Ok(false)
+        );
+        assert_eq!(
+            referenced_mesh(&[Operation::GuestDraw { draw: 0 }], &draws),
+            Ok(true)
+        );
+        assert_eq!(
+            referenced_mesh(&[Operation::GuestDraw { draw: count + 1 }], &draws),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            referenced_mesh(&[Operation::GuestDraw { draw: count }; 257], &draws),
+            Err(Error::Capacity)
+        );
+    }
+}
+
+#[test]
 fn planned_draw_extent_uses_only_validated_operation_references() {
     let (memory, binding) = draw_target(8, 8);
     let mut draw = guest_triangle();

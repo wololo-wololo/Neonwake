@@ -7,6 +7,89 @@ const SOURCE: u32 = 0x1234_abcd;
 const DESTINATION: u32 = 0x5555_aaaa;
 const UNRELATED: u32 = 0x9876_4321;
 
+#[test]
+fn mesh_run_variants_share_one_pinned_program_generation() {
+    use nw_gpu::ngg::{OutputPrimitive, Passthrough, ProvokingVertex};
+    use nw_shader::testing::{
+        asm::{F_HALF, F_ONE, OP_V_MOV_B32, vop1},
+        ngg,
+    };
+    use nw_shader::wave::WaveLowering;
+    use std::sync::Arc;
+
+    let words = ngg::program(false);
+    let position_w = words
+        .iter()
+        .position(|&word| word == vop1(OP_V_MOV_B32, 23, F_ONE))
+        .unwrap();
+    let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let memory = Memory::with_backend(bytes.len(), Backend::Model);
+    let backing = memory.allocate(bytes.len()).unwrap();
+    let map = |at| {
+        let range = ByteRange::new(GuestVa(at), bytes.len() as u64).unwrap();
+        memory
+            .map(range, backing, 0, Protection::ReadWrite)
+            .unwrap()
+    };
+    let code = map(ngg::CODE_ADDRESS);
+    let alias = map(ngg::CODE_ADDRESS + 0x1000);
+    let writer = memory.clone();
+    memory.write_exact(code.range().start(), &bytes).unwrap();
+
+    let ngg = ngg::module(
+        OutputPrimitive::TriStrip,
+        ProvokingVertex::First,
+        Passthrough::Off,
+    );
+    let mut options = TranslateOptions::ngg(&ngg);
+    options.shared_vgpr_blocks = Some(0);
+    options.strict_mode_writes = true;
+    let mut cache = ModuleCache::new();
+    let mut lower = |waves| {
+        cache
+            .module(
+                &memory,
+                code,
+                code.range(),
+                &options,
+                Lowering::Mesh {
+                    ngg,
+                    mesh: MeshLowering {
+                        wave: WaveLowering::Paired,
+                        waves,
+                    },
+                },
+            )
+            .map_err(|error| Error::Module { command: 0, error })
+    };
+    let (one, two) = with_pinned_mesh_code(&memory, code, 0, || {
+        let one = lower(1)?;
+        assert!(matches!(
+            writer.try_lease(alias),
+            Err(nw_memory::Error::Busy)
+        ));
+        let two = lower(2)?;
+        assert!(matches!(
+            writer.try_lease(alias),
+            Err(nw_memory::Error::Busy)
+        ));
+        Ok((one, two))
+    })
+    .unwrap();
+    assert_eq!(one.module.interface().host_local_size, [32, 1, 1]);
+    assert_eq!(two.module.interface().host_local_size, [32, 2, 1]);
+
+    let mut edit = writer.try_lease(alias).unwrap();
+    let address = GuestVa(alias.range().start().0 + (position_w * 4) as u64);
+    edit.write(address, &vop1(OP_V_MOV_B32, 23, F_HALF).to_le_bytes())
+        .unwrap();
+    drop(edit);
+    let fresh = with_pinned_mesh_code(&memory, code, 0, || lower(1)).unwrap();
+    assert!(!Arc::ptr_eq(&one, &fresh));
+    assert_ne!(one.module.bytes(), fresh.module.bytes());
+    assert_eq!(cache.statistics().evicted, 2);
+}
+
 struct Fixture {
     memory: Memory,
     a: ByteRange,

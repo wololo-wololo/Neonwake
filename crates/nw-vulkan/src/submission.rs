@@ -16,8 +16,9 @@
 //! work that has not run, images, samplers and device-address accesses.
 
 use crate::schedule::{
-    Binding, Error as ScheduleError, GuestDraw, GuestGroups, GuestLaunch, GuestMesh, GuestStage,
-    MAX_BINDINGS, MAX_BYTES, MAX_OPERATIONS, Operation, Scheduler, Status, Token, draw_work,
+    Binding, DrawWork, Error as ScheduleError, GuestDraw, GuestGroups, GuestLaunch, GuestMesh,
+    GuestStage, MAX_BINDINGS, MAX_BYTES, MAX_OPERATIONS, Operation, Scheduler, Status, Token,
+    draw_work,
 };
 use nw_gpu::builder::Flip;
 use nw_gpu::decode::{Compare, Decoded, Draw, Groups, IndexType, Op};
@@ -100,6 +101,20 @@ pub enum Error {
 /// records for a mesh module.
 type Run = (std::sync::Arc<module_cache::Lowered>, Option<GuestMesh>);
 
+/// Keep one canonical program generation while lowering a draw's mesh variants.
+/// The caller resolves the code and publishes its pending writers first.
+fn with_pinned_mesh_code<T>(
+    memory: &Memory,
+    code: Mapping,
+    command: usize,
+    lower: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let _pin = memory
+        .try_lease_read(code)
+        .map_err(|error| Error::Memory { command, error })?;
+    lower()
+}
+
 /// The name of what subgroup formation refuses.
 fn subgroup_refusal(error: SubgroupError) -> &'static str {
     match error {
@@ -166,6 +181,7 @@ struct Batch {
     launches: Vec<GuestLaunch>,
     writes: Vec<Vec<u32>>,
     draws: Vec<GuestDraw>,
+    draw_work: DrawWork,
     interrupts: Vec<usize>,
 }
 
@@ -282,7 +298,7 @@ impl Batch {
     }
 
     fn is_full(&self) -> bool {
-        self.operations.len() == MAX_OPERATIONS
+        self.operations.len() >= MAX_OPERATIONS
     }
 }
 
@@ -761,7 +777,7 @@ impl Executor {
         // the normal refusal path that publishes commands already queued.
         let area = [scissor[2], scissor[3]];
         let (count, copies) = (u64::from(vertices), u64::from(instances));
-        draw_work((count * copies, count.div_ceil(3) * copies), area)
+        let input_work = DrawWork::new((count * copies, count.div_ceil(3) * copies), area)
             .map_err(|_| unsupported("draw work limit"))?;
         let wave = |wave32| if wave32 { 32 } else { 64 };
         let v = &launch.vertex;
@@ -861,7 +877,41 @@ impl Executor {
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let pixel_control = pr.control(command, &pixel, p.user_data())?;
+        let command_work =
+            runs.iter()
+                .try_fold(DrawWork::default(), |total, (module, mesh, _)| {
+                    let work = match mesh {
+                        Some(mesh) => {
+                            let threads = module
+                                .module
+                                .interface()
+                                .mesh
+                                .ok_or(unsupported("mesh module"))?
+                                .max_threads;
+                            DrawWork::new(mesh.work(threads), area)
+                                .map_err(|_| unsupported("draw work limit"))?
+                        }
+                        None => input_work,
+                    };
+                    total
+                        .checked_add(work)
+                        .map_err(|_| unsupported("draw work limit"))
+                })?;
+        // A guest command may expand into several operations. Flush the
+        // accepted prefix before either operation slots or aggregate work
+        // would overflow; no bindings of the new command are committed yet.
+        if runs.len() > MAX_OPERATIONS.saturating_sub(batch.operations.len())
+            || batch.draw_work.checked_add(command_work).is_err()
+        {
+            self.flush(scheduler, batch, command, report)?;
+        }
         let bound = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
+        // Binding can only leave this batch unchanged or flush it. Either
+        // case has no more work than the preflight just accepted.
+        batch.draw_work = batch
+            .draw_work
+            .checked_add(command_work)
+            .expect("binding cannot increase admitted draw work");
         let (stages, rest) = bound.split_at(vr.buffers.len() + pr.buffers.len());
         let (vertex_buffers, pixel_buffers) = stages.split_at(vr.buffers.len());
         let pixel = GuestStage {
@@ -984,6 +1034,9 @@ impl Executor {
                     waves,
                 };
                 if runs.last().is_none_or(|&(w, _)| w != waves) {
+                    if runs.len() == MAX_OPERATIONS {
+                        return Err(unsupported("mesh run limit"));
+                    }
                     runs.push((waves, Vec::new()));
                 }
                 let (_, records) = runs.last_mut().expect("pushed above");
@@ -1001,32 +1054,41 @@ impl Executor {
         let mut options = TranslateOptions::ngg(&stage.module);
         options.shared_vgpr_blocks = Some(launch.vertex.shared_vgprs);
         options.strict_mode_writes = true;
-        let mut lowered = Vec::with_capacity(runs.len());
-        for (waves, records) in runs {
-            let module = self.module(
-                scheduler,
-                batch,
-                command,
-                launch.vertex.shader,
-                &options,
-                Lowering::Mesh {
-                    ngg: stage.module,
-                    mesh: MeshLowering { wave, waves },
-                },
-                report,
-            )?;
-            let interface = module.module.interface();
-            let (Some(m), Some(requirements)) = (interface.mesh, interface.mesh_requirements())
-            else {
-                return Err(unsupported("mesh module"));
-            };
-            scheduler
-                .mesh_check(&requirements.into())
-                .map_err(|rejection| Error::Mesh { command, rejection })?;
-            let words = m.layout.words();
-            lowered.push((module, Some(GuestMesh { records, words })));
+        if runs.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(lowered)
+        let (code, range) =
+            self.published_code(scheduler, batch, command, launch.vertex.shader, report)?;
+        let memory = scheduler.memory();
+        with_pinned_mesh_code(memory, code, command, || {
+            let mut lowered = Vec::with_capacity(runs.len());
+            for (waves, records) in runs {
+                let module = self
+                    .cache
+                    .module(
+                        memory,
+                        code,
+                        range,
+                        &options,
+                        Lowering::Mesh {
+                            ngg: stage.module,
+                            mesh: MeshLowering { wave, waves },
+                        },
+                    )
+                    .map_err(|error| Error::Module { command, error })?;
+                let interface = module.module.interface();
+                let (Some(m), Some(requirements)) = (interface.mesh, interface.mesh_requirements())
+                else {
+                    return Err(unsupported("mesh module"));
+                };
+                scheduler
+                    .mesh_check(&requirements.into())
+                    .map_err(|rejection| Error::Mesh { command, rejection })?;
+                let words = m.layout.words();
+                lowered.push((module, Some(GuestMesh { records, words })));
+            }
+            Ok(lowered)
+        })
     }
 
     /// The bytes of `range`, read from canonical memory once every earlier
@@ -1071,6 +1133,21 @@ impl Executor {
         lowering: Lowering,
         report: &mut Report,
     ) -> Result<std::sync::Arc<module_cache::Lowered>, Error> {
+        let (code, range) = self.published_code(scheduler, batch, command, shader, report)?;
+        self.cache
+            .module(scheduler.memory(), code, range, options, lowering)
+            .map_err(|error| Error::Module { command, error })
+    }
+
+    /// Resolve the bounded program window and publish earlier writes to its backing.
+    fn published_code(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        shader: GuestVa,
+        report: &mut Report,
+    ) -> Result<(Mapping, ByteRange), Error> {
         let memory_error = |error| Error::Memory { command, error };
         let code = scheduler
             .memory()
@@ -1087,9 +1164,7 @@ impl Executor {
         {
             self.flush(scheduler, batch, command, report)?;
         }
-        self.cache
-            .module(scheduler.memory(), code, code_range, options, lowering)
-            .map_err(|error| Error::Module { command, error })
+        Ok((code, code_range))
     }
 
     /// The guest resources `lowered` reads with `user_data`, materialized

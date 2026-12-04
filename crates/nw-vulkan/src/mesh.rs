@@ -485,6 +485,72 @@ mod tests {
     }
 
     #[test]
+    fn emitted_mesh_cull_location_counts_toward_both_output_memory_limits() {
+        use nw_gpu::ngg::{OutputPrimitive, Passthrough, ProvokingVertex};
+        use nw_shader::{
+            mesh::{MeshLowering, MeshShape},
+            spirv,
+            testing::{asm::*, compile_planned, ngg},
+            translate::TranslateOptions,
+            wave::WaveLowering,
+        };
+
+        // Position plus eleven user locations and the per-primitive cull
+        // location. At 256 vertices and primitives this exceeds even the
+        // minimum maxMeshPayloadAndOutputMemorySize of 48,128 bytes.
+        let mut stage = ngg::module(
+            OutputPrimitive::TriStrip,
+            ProvokingVertex::First,
+            Passthrough::NoMessage,
+        );
+        stage.exports.param_count_minus_one = 10;
+        let mut code = vec![vop1(OP_V_MOV_B32, 20, F_ONE)];
+        for target in 32..43 {
+            code.extend(exp(target, 0xF, [20; 4], false, false));
+        }
+        code.extend(exp(12, 0xF, [20; 4], true, false));
+        code.push(S_ENDPGM);
+        let options = TranslateOptions::ngg(&stage);
+        let (function, plan) = compile_planned(&code, ngg::CODE_ADDRESS, &options).unwrap();
+        let shape = MeshShape::new(
+            &stage,
+            MeshLowering {
+                wave: WaveLowering::Paired,
+                waves: 4,
+            },
+        )
+        .unwrap();
+        let module = spirv::emit_mesh(&function, &plan, shape).unwrap();
+        let required = Requirements::from(module.interface().mesh_requirements().unwrap());
+        assert_eq!(required.output_components, 13 * 4);
+        const OUTPUT_MEMORY: u32 = 256 * 13 * 16;
+        let mut profile = device();
+        mesh(&mut profile).max_mesh_output_memory_size = OUTPUT_MEMORY;
+        mesh(&mut profile).max_mesh_payload_and_output_memory_size = OUTPUT_MEMORY;
+        assert_eq!(check(&profile, &required), Ok(()));
+
+        mesh(&mut profile).max_mesh_output_memory_size -= 1;
+        assert_eq!(
+            check(&profile, &required),
+            Err(Rejection::Limit {
+                name: "maxMeshOutputMemorySize",
+                device: u64::from(OUTPUT_MEMORY - 1),
+                required: u64::from(OUTPUT_MEMORY),
+            })
+        );
+        mesh(&mut profile).max_mesh_output_memory_size = OUTPUT_MEMORY;
+        mesh(&mut profile).max_mesh_payload_and_output_memory_size -= 1;
+        assert_eq!(
+            check(&profile, &required),
+            Err(Rejection::Limit {
+                name: "maxMeshPayloadAndOutputMemorySize",
+                device: u64::from(OUTPUT_MEMORY - 1),
+                required: u64::from(OUTPUT_MEMORY),
+            })
+        );
+    }
+
+    #[test]
     fn oversized_invocation_count_never_wraps_or_panics() {
         let mut required = requirements();
         required.local_size = [u32::MAX; 3];

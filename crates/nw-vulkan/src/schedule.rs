@@ -9,6 +9,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Device admission follows the bounded operation list, just like scratch
+/// geometry and work admission. Unused draw records require no device feature.
+fn referenced_mesh(operations: &[Operation], draws: &[GuestDraw]) -> Result<bool, Error> {
+    if operations.len() > MAX_OPERATIONS {
+        return Err(Error::Capacity);
+    }
+    let mut mesh = false;
+    for &operation in operations {
+        if let Operation::GuestDraw { draw } = operation {
+            mesh |= draws.get(draw).ok_or(Error::Invalid)?.mesh.is_some();
+        }
+    }
+    Ok(mesh)
+}
+
 pub const MAX_BINDINGS: usize = 64;
 pub const MAX_OPERATIONS: usize = 256;
 /// Summed binding bytes of one admission: room for a 3840x2160 8-bit
@@ -218,6 +233,11 @@ impl GuestMesh {
     pub fn workgroups(&self) -> usize {
         self.records.len() / self.words.max(1) as usize
     }
+
+    pub(crate) fn work(&self, max_threads: u32) -> (u64, u64) {
+        let items = self.workgroups() as u64 * u64::from(max_threads);
+        (items, items)
+    }
 }
 
 impl GuestDraw {
@@ -239,9 +259,8 @@ impl GuestDraw {
                     .module
                     .interface()
                     .mesh
-                    .map_or(0, |m| u64::from(m.max_threads));
-                let items = mesh.workgroups() as u64 * threads;
-                (items, items)
+                    .map_or(0, |m| m.max_threads);
+                mesh.work(threads)
             }
         }
     }
@@ -767,22 +786,49 @@ pub(crate) fn draw_work(
     let raster_work = primitives
         .checked_mul(width * height)
         .ok_or(Error::Capacity)?;
+    bounded_draw_work(vertex_work, raster_work)
+}
+
+fn bounded_draw_work(vertex_work: u64, raster_work: u64) -> Result<(u64, u64), Error> {
     if vertex_work > MAX_DRAW_VERTEX_WORK || raster_work > MAX_DRAW_RASTER_WORK {
         return Err(Error::Capacity);
     }
     Ok((vertex_work, raster_work))
 }
 
+/// Shared admission counters for a command, its builder batch and the
+/// scheduler. A counter is committed only after all of that work is admitted.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DrawWork {
+    vertices: u64,
+    raster: u64,
+}
+impl DrawWork {
+    pub(crate) fn new(items: (u64, u64), scissor: [u32; 2]) -> Result<Self, Error> {
+        let (vertices, raster) = draw_work(items, scissor)?;
+        Ok(Self { vertices, raster })
+    }
+
+    pub(crate) fn checked_add(self, other: Self) -> Result<Self, Error> {
+        let (vertices, raster) = bounded_draw_work(
+            self.vertices
+                .checked_add(other.vertices)
+                .ok_or(Error::Capacity)?,
+            self.raster
+                .checked_add(other.raster)
+                .ok_or(Error::Capacity)?,
+        )?;
+        Ok(Self { vertices, raster })
+    }
+}
+
 fn validate_draw_work(operations: &[Operation], guest: &Guest) -> Result<(), Error> {
-    let mut vertices_left = MAX_DRAW_VERTEX_WORK;
-    let mut raster_left = MAX_DRAW_RASTER_WORK;
+    let mut total = DrawWork::default();
     for &op in operations {
         if let Operation::GuestDraw { draw } = op {
             let d = guest.draws.get(draw).ok_or(Error::Invalid)?;
             let [_, _, width, height] = d.scissor;
-            let (vertices, raster) = draw_work(d.work(), [width, height])?;
-            vertices_left = vertices_left.checked_sub(vertices).ok_or(Error::Capacity)?;
-            raster_left = raster_left.checked_sub(raster).ok_or(Error::Capacity)?;
+            total = total.checked_add(DrawWork::new(d.work(), [width, height])?)?;
         }
     }
     Ok(())
@@ -1540,7 +1586,7 @@ impl Scheduler {
     ) -> Result<Token, Error> {
         // Barriers name the mesh stage for a mesh draw's bindings before
         // its pipeline is made, so the device must draw mesh shaders.
-        if draws.iter().any(|d| d.mesh.is_some()) {
+        if referenced_mesh(operations, &draws)? {
             self.core.driver.mesh_shaders().map_err(Error::Mesh)?;
         }
         let guest = Guest {
