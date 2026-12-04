@@ -711,9 +711,11 @@ pub struct Token {
 pub struct Published<'a> {
     pub token: Token,
     pub outputs: &'a [(BackingId, u64)],
-    /// The bytes this publication wrote, by canonical backing offset. They are
-    /// exactly those bytes at the listed output version, whatever a CPU writer
-    /// does to the backing afterwards.
+    /// The bytes this publication wrote, by canonical backing offset, as
+    /// maximal contiguous runs: a range written through several overlapping
+    /// or adjacent bindings is one run. They are exactly those bytes at the
+    /// listed output version, whatever a CPU writer does to the backing
+    /// afterwards.
     pub writes: &'a [Written<'a>],
 }
 /// Bytes one publication wrote at canonical `offset` of `backing`.
@@ -722,6 +724,34 @@ pub struct Written<'a> {
     pub backing: BackingId,
     pub offset: usize,
     pub bytes: &'a [u8],
+}
+/// A publication's written bytes as maximal contiguous runs. Parts are
+/// disjoint tails in canonical order, so overlapping or adjacent write
+/// bindings yield several parts; a part continues the previous run only when
+/// it is adjacent both in the staging bytes and in the backing. O(parts).
+/// Ownership validated every part's extent before publishing.
+fn written<'a>(parts: &[Vec<Part>], bytes: &'a [Vec<u8>]) -> Vec<Written<'a>> {
+    // (backing, canonical offset, group, staging offset, length)
+    let mut runs: Vec<(BackingId, usize, usize, usize, usize)> = Vec::new();
+    for part in parts.iter().flatten() {
+        if let Some(run) = runs.last_mut()
+            && run.0 == part.backing
+            && run.2 == part.group
+            && run.3 + run.4 == part.offset
+            && run.1 + run.4 == part.at
+        {
+            run.4 += part.len;
+            continue;
+        }
+        runs.push((part.backing, part.at, part.group, part.offset, part.len));
+    }
+    runs.into_iter()
+        .map(|(backing, offset, group, start, len)| Written {
+            backing,
+            offset,
+            bytes: &bytes[group][start..start + len],
+        })
+        .collect()
 }
 /// Called once for each published submission, on every path that publishes:
 /// polls, CPU readmission and shutdown.
@@ -1023,17 +1053,7 @@ impl<D: Driver> Core<D> {
                     // Runs before any later submission publishes. Ownership
                     // validated every part's extent before publishing.
                     if let Some(observer) = &mut self.observer {
-                        let writes: Vec<Written<'_>> = p
-                            .ownership
-                            .parts
-                            .iter()
-                            .flatten()
-                            .map(|part| Written {
-                                backing: part.backing,
-                                offset: part.at,
-                                bytes: &bytes[part.group][part.offset..part.offset + part.len],
-                            })
-                            .collect();
+                        let writes = written(&p.ownership.parts, &bytes);
                         observer(Published {
                             token: Token {
                                 epoch: self.epoch,

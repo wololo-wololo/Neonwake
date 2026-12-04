@@ -512,6 +512,86 @@ fn cpu_writes_after_a_publication_never_reach_its_frame() {
     assert_eq!(shown[1].3, Some((backing, base + 4)));
 }
 
+/// Submits one fill per write binding, in order, as one submission.
+fn fill_bindings(f: &mut Fixture, ranges: &[(u64, u64, u32)]) -> Token {
+    let bindings: Vec<_> = ranges
+        .iter()
+        .map(|&(address, len, _)| Binding {
+            mapping: f.mapping,
+            range: ByteRange::new(GuestVa(address), len).unwrap(),
+            write: true,
+        })
+        .collect();
+    let fills: Vec<_> = (0..ranges.len())
+        .map(|target| Operation::Fill {
+            target,
+            value: ranges[target].2,
+        })
+        .collect();
+    f.core.submit(&bindings, &fills).unwrap()
+}
+
+#[test]
+fn buffers_written_through_overlapping_bindings_are_captured_from_the_publication() {
+    let mut f = fixture(2);
+    let base = f.version().1;
+    let memory = f.memory.clone();
+    let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = published.clone();
+    // At the publication, record the canonical bytes it produced, then let a
+    // CPU writer overwrite the whole buffer before the display's observer.
+    f.intercept(move || {
+        let mut bytes = vec![0; 2 * BUFFER as usize];
+        memory.read_exact(GuestVa(BASE), &mut bytes).unwrap();
+        *seen.lock().unwrap() = bytes;
+        memory.write_exact(GuestVa(BASE), &pixels(0xdead)).unwrap();
+        memory
+            .write_exact(GuestVa(BASE + BUFFER), &pixels(0xdead))
+            .unwrap();
+    });
+    // Buffer 0 is written through a binding and a smaller one inside it, and
+    // buffer 1 through a binding adjacent to both: three bindings, one run.
+    let token = fill_bindings(
+        &mut f,
+        &[
+            (BASE, BUFFER / 2, 0x3333_3333),
+            (BASE, BUFFER, 0x4444_4444),
+            (BASE + BUFFER, BUFFER, 0x5555_5555),
+        ],
+    );
+    f.flip(Some(0), FlipSource::After(token), 1);
+    f.complete();
+    f.pump();
+    let (backing, now) = f.version();
+    assert_eq!(now, base + 3, "two CPU writes followed the publication");
+    let published = published.lock().unwrap().clone();
+    assert_ne!(&published[..BUFFER as usize], &pixels(0xdead)[..]);
+    let shown = &f.display.screen().shown;
+    assert_eq!(shown[0].2, &published[..BUFFER as usize]);
+    assert_eq!(shown[0].3, Some((backing, base + 1)));
+
+    // A CPU writer that only holds the backing does not skip such a flip.
+    let mut f = fixture(2);
+    let memory = f.memory.clone();
+    let mapping = f.mapping;
+    let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let hold = held.clone();
+    f.intercept(move || {
+        *hold.lock().unwrap() = Some(memory.try_lease(mapping).unwrap());
+    });
+    let token = fill_bindings(
+        &mut f,
+        &[(BASE, BUFFER / 2, 0x3333_3333), (BASE, BUFFER, 0x4444_4444)],
+    );
+    f.flip(Some(0), FlipSource::After(token), 1);
+    f.complete();
+    held.lock().unwrap().take();
+    f.pump();
+    let status = f.release(1);
+    assert_eq!((status.completed, status.skipped), (1, 0), "{status:?}");
+    assert_eq!(f.display.screen().shown.len(), 1);
+}
+
 #[test]
 fn partly_written_buffers_read_canonical_bytes_at_the_publication() {
     let mut f = fixture(2);

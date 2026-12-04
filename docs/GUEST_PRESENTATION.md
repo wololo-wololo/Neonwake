@@ -20,7 +20,10 @@ publication and before any later one. It receives a `Published` value:
 - each output backing with the canonical version this publication created
   (the admission version plus one, because a version-checked publication
   advances its backing exactly once);
-- each range it wrote, as a canonical backing offset and the bytes written.
+- the bytes it wrote, as maximal contiguous runs, each a canonical backing
+  offset and its bytes. A range written through several overlapping or adjacent
+  bindings is one run, so a buffer the submission wrote completely is always
+  covered by a single run.
 
 The written bytes are exactly the backing's bytes at that version, whatever a
 CPU writer does afterwards. Backing versions count every write to any part of a
