@@ -14,7 +14,7 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// A separate, explicit declaration of diagnostic module coverage. No single
 /// service import implies this. ELF DT_NEEDED closure remains unsupported.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Coverage {
     pub module: &'static [u8],
     pub version: u16,
@@ -227,6 +227,17 @@ impl Catalog {
     pub fn provider(&self, token: Token) -> Result<&Provider, Error> {
         Ok(&self.registry.providers[self.index(token)?])
     }
+    /// Whether this catalog explicitly covers the exact module and version.
+    /// O(log C) for C coverage records.
+    pub fn covers(&self, module: &[u8], version: u16) -> bool {
+        self.coverage
+            .binary_search_by_key(&(module, version), |c| (c.module, c.version))
+            .is_ok()
+    }
+    /// This catalog's process-unique generation.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 impl Resolver for Catalog {
     type Token = Token;
@@ -258,12 +269,7 @@ impl Resolver for Catalog {
     fn supplies(&self, declaration: &Declaration<'_>) -> bool {
         declaration.family == NamespaceFamily::Newer
             && declaration.kind == DeclarationKind::ModuleImport
-            && self
-                .coverage
-                .binary_search_by_key(&(declaration.name, declaration.version), |c| {
-                    (c.module, c.version)
-                })
-                .is_ok()
+            && self.covers(declaration.name, declaration.version)
     }
     fn check_guests(&self, report: &LinkageReport<'_>) -> Result<(), Error> {
         for req in report.symbols() {
