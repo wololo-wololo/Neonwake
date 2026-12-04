@@ -1472,7 +1472,7 @@ fn guest_triangle() -> GuestDraw {
 }
 
 #[test]
-fn draw_extent_overflow_is_refused_before_recording() {
+fn target_extent_overflow_is_refused_before_recording() {
     let mut draw = guest_triangle();
     let slice = |_| {
         Ok(Slice {

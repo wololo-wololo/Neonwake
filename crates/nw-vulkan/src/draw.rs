@@ -566,7 +566,7 @@ impl Resolve {
         // minimum `maxStorageBufferRange` (precondition).
         unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
         crate::gpu::injected(crate::gpu::Call::Descriptor)?;
-        let push: Vec<u8> = [
+        let words = [
             scissor.offset.x as u32,
             scissor.offset.y as u32,
             width,
@@ -574,10 +574,11 @@ impl Resolve {
             into.pitch,
             into.first,
             u32::from(into.bgra),
-        ]
-        .iter()
-        .flat_map(|w| w.to_ne_bytes())
-        .collect();
+        ];
+        let mut push = [0u8; RESOLVE_PUSH as usize];
+        for (bytes, word) in push.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *bytes = word.to_ne_bytes();
+        }
         let bind = vk::PipelineBindPoint::COMPUTE;
         let device = gpu.device();
         // SAFETY: every command needs a recording command buffer with compute

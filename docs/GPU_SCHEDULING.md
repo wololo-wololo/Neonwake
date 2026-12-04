@@ -512,7 +512,8 @@ viewport and scissor, cull state, vertex and instance counts and an optional
    the batch.
 2. The draw renders into the batch's `R32G32B32A32_UINT` color image (the
    raw bits of the pixel program's export) and `D16` image, over a render
-   area equal to its scissor, which the load op clears to 0 and depth 1.0.
+   area equal to its scissor (1x1 at the origin when the scissor is empty,
+   which then covers nothing), which the load op clears to 0 and depth 1.0.
    Every fragment writes depth 0 (test `ALWAYS`, viewport depth range 0..0),
    so depth 0 marks the pixels the draw covered.
 3. `resolve.comp` samples both images over the scissor rectangle (8x8
@@ -643,8 +644,10 @@ batch just before the draws that read them, writes around the draws, a
 second draw over the first, and a flip in the same command buffer showing
 them. It reads 100 frames concurrently without a torn frame, and checks
 refusals: 8-bit indices, an incomplete triangle, a target bound as a
-program buffer (exactly or in part) and missing state. All six tests pass
-on both local devices (NVIDIA RTX 4070 Ti SUPER and the AMD iGPU).
+program buffer (exactly or in part) and missing state. All nine tests in
+`tests/draw.rs`, #201's three included, pass on both local devices (NVIDIA
+RTX 4070 Ti SUPER and the AMD iGPU) with validation and synchronization
+validation on.
 
 Before the shared images, ten deliberate mutations were each caught: the
 vertex stage dropped from the graphics storage scope and a shader scope for
