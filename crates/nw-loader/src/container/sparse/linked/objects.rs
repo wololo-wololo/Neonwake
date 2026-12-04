@@ -487,6 +487,71 @@ fn stale_or_foreign_tokens_refuse_before_storage() {
 }
 
 #[test]
+fn one_declaration_accepts_only_one_token() {
+    // A resolver that issues a different, individually valid token for the
+    // same declaration on every lookup gives two owners for one storage slot.
+    struct Fresh(Objs, std::cell::Cell<u32>);
+    impl Resolver for Fresh {
+        type Token = (u32, usize);
+        type Guests<'r> = ();
+        fn slots(&self) -> usize {
+            0
+        }
+        fn workspace_bound(&self) -> usize {
+            0
+        }
+        fn find(&self, _: Identity<'_>) -> Result<Option<Self::Token>, SError> {
+            Ok(None)
+        }
+        fn index(&self, _: Self::Token) -> Result<usize, SError> {
+            Err(SError::Identity)
+        }
+        fn check_guests(&self, _: &LinkageReport<'_>) -> Result<(), SError> {
+            Ok(())
+        }
+        fn supplies(&self, g: &(), r: &LinkageReport<'_>, d: usize) -> bool {
+            self.0.supplies(g, r, d)
+        }
+        fn object_count(&self) -> usize {
+            self.0.object_count()
+        }
+        fn object(&self, i: usize) -> Option<ObjectDecl<'_>> {
+            self.0.object(i)
+        }
+        fn find_object(&self, i: Identity<'_>) -> Result<Option<Self::Token>, SError> {
+            let issued = self.1.get();
+            self.1.set(issued + 1);
+            Ok(self.0.find_object(i)?.map(|(_, slot)| (issued, slot)))
+        }
+        fn object_index(&self, (_, slot): Self::Token) -> Result<usize, SError> {
+            Ok(slot)
+        }
+    }
+    let inputs = vec![
+        bytes(&importer(1, vec![(6, 1)]), Role::Main),
+        bytes(&importer(1, vec![(6, 1)]), Role::Shared),
+    ];
+    let fresh = Fresh(Objs::guard(), std::cell::Cell::new(0));
+    let result = plan(&inputs, Backend::Model).link_diagnostic_with_services(
+        Limits::default(),
+        tls::NoTls,
+        fresh,
+        layout(),
+    );
+    assert_eq!(
+        result.map(|_| ()).unwrap_err().cause,
+        Error::Services(SError::Identity)
+    );
+    // One importer alone receives one token and binds.
+    let single = Fresh(Objs::guard(), std::cell::Cell::new(0));
+    plan(&inputs[..1], Backend::Model)
+        .link_diagnostic_with_services(Limits::default(), tls::NoTls, single, layout())
+        .unwrap()
+        .close()
+        .unwrap();
+}
+
+#[test]
 fn region_layout_and_placement_refusals() {
     let input = vec![bytes(&importer(1, vec![(6, 1)]), Role::Main)];
     // A bound object without a selected region refuses; an unused resolver
@@ -668,11 +733,20 @@ fn invalid_declarations_refuse_before_storage() {
             decls,
             ..Objs::guard()
         };
-        assert_eq!(
-            cause(link(&input, Backend::Model, resolver, layout())),
-            Error::Services(expected),
-            "{name}"
+        // Refused while laying out, before the storage phase is ever reached.
+        let mut phases = Vec::new();
+        let result = plan(&input, Backend::Model).link_adapters_with(
+            Limits::default(),
+            tls::NoTls,
+            resolver,
+            layout(),
+            |p| {
+                phases.push(p);
+                Ok(())
+            },
         );
+        assert_eq!(cause(result), Error::Services(expected), "{name}");
+        assert!(!phases.contains(&"objects"), "{name}: {phases:?}");
     }
     // The byte cap includes alignment padding and is checked before storage.
     static BIG: [u8; 4096] = [3; 4096];
