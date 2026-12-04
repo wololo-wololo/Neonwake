@@ -20,7 +20,9 @@ neonwake startup-run --deferred-stops [--providers <manifest>]
 (exit 2) and reads nothing. Flags precede inputs; each flag appears at most
 once; one main and at most 15 companions. Defaults: no provider manifest (an
 empty catalog), main DT_INIT/DT_FINI owned by the entry, nonempty companion
-preinit arrays refused, a budget of 50,000,000 steps, no evidence file.
+preinit arrays owned by their module's `DT_INIT` (#195,
+[PREINIT_OWNERSHIP.md](PREINIT_OWNERSHIP.md); `reject` restores the strict
+refusal), a budget of 50,000,000 steps, no evidence file.
 
 `startup-check`, its `NWSTART4` record and its exit status are unchanged. The
 run uses its own record version, so it does not widen the open `NWSTART4`
@@ -105,10 +107,12 @@ a console would stop:
 5. Admission through `StartupOwner` with 4 pool slots, 1 MiB stacks and one
    16 KiB guard each.
 6. Lifecycle from the retained plan. `--main-init` selects the main owner.
-   `--companion-preinit delegate` passes every shared module with a nonempty
-   preinit array to `Ownership::shared_preinit`, the explicit policy of
-   [COMPANION_STARTUP.md](COMPANION_STARTUP.md); the lifecycle still refuses a
-   missing DT_INIT. The default keeps the refusal.
+   By default (`--companion-preinit delegate`) `init::crt_owned_shared_preinit`
+   passes every shared module with a nonempty preinit array to
+   `Ownership::shared_preinit` ([PREINIT_OWNERSHIP.md](PREINIT_OWNERSHIP.md));
+   the lifecycle still refuses a missing DT_INIT and the run fails an owner
+   that does not read every slot (`init:preinit-unconsumed`).
+   `--companion-preinit reject` keeps the strict refusal.
 7. A dispatcher with an empty kernel namespace (no host files), a 1 GHz guest
    clock and default wait limits.
 8. One `run_initialized` call: all-zero constructor registers, the FreeBSD

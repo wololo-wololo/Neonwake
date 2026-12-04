@@ -42,6 +42,17 @@ and S explicitly delegated modules, bounded by the existing module cap. A fixed
 module-cap bitmap detects duplicate choices without a nested scan. It changes
 neither canonical memory, execution budget, target checks nor thread ownership.
 
+## Researched default and runtime check (#195)
+
+[PREINIT_OWNERSHIP_PLAN.md](PREINIT_OWNERSHIP_PLAN.md) establishes that a
+shared module's preinit array is consumed by that module's own `DT_INIT`,
+not by the loader. `init::crt_owned_shared_preinit` selects every nonempty
+shared array for this primitive, and `startup-run` uses it by default.
+`GuestThread::run_initialized` now fails an owning `DT_INIT` that returns
+without guest loads of every delegated slot (`preinit-unconsumed`). See
+[PREINIT_OWNERSHIP.md](PREINIT_OWNERSHIP.md). `Lifecycle::new` and
+`with_main_owner` still refuse a nonempty shared array.
+
 ## Argument research decision
 
 The initial plan considered distinct register bindings per planned call. Further
