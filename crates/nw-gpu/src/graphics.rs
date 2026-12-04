@@ -660,15 +660,21 @@ impl Ordered<'_> {
         expect(info, bits(2, 6), 10 << 2, "CB_COLOR0_INFO FORMAT")?;
         expect(info, bits(8, 10), 0, "CB_COLOR0_INFO NUMBER_TYPE")?;
         // ENDIAN, LINEAR_GENERAL, fast clear, compression, the blend
-        // optimizations, FMASK, DCC, CMASK and NBC tiling. BLEND_CLAMP,
-        // BLEND_BYPASS, SIMPLE_FLOAT and ROUND_MODE only change values the
-        // executor refuses (see `docs/GPU_COMMANDS.md`).
+        // optimizations, FMASK, DCC, CMASK and NBC tiling. BLEND_CLAMP and
+        // BLEND_BYPASS only act on blending, which is off.
         expect(
             info,
             bits(0, 1) | 1 << 7 | bits(13, 14) | bits(19, 31),
             0,
             "CB_COLOR0_INFO",
         )?;
+        // ROUND_MODE 0 rounds a UNORM conversion to nearest, which the host
+        // reproduces; 1 is the truncation Mesa selects only for float and
+        // integer formats.
+        expect(info, 1 << 18, 0, "CB_COLOR0_INFO ROUND_MODE")?;
+        // SIMPLE_FLOAT 1 is the only value Mesa sets, for every target; what
+        // 0 changes in the conversion is not documented, so it is refused.
+        expect(info, 1 << 17, 1 << 17, "CB_COLOR0_INFO SIMPLE_FLOAT")?;
         let swap = info >> 11 & 3;
         if swap > 1 {
             return Err(LaunchError::Unsupported {

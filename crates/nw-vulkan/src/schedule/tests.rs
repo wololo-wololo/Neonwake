@@ -62,7 +62,7 @@ fn cpu_readmission_rejects_foreign_memory_tokens_and_terminal_scheduler() {
 
 #[test]
 fn invalid_limits_are_rejected_before_device_discovery() {
-    for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, 64 * MAX_BYTES + 1)] {
+    for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, MAX_BUDGET + 1)] {
         assert!(matches!(
             Scheduler::new(
                 Memory::with_backend(64, Backend::Model),
@@ -619,6 +619,72 @@ fn invalid_operations_capacity_and_cpu_contention_never_reach_driver() {
     assert_eq!(other.status(token), Err(Error::StaleToken));
     c.driver.done = 2;
     assert_eq!(c.poll(), Err(Error::CompletionUnknown));
+}
+/// A walk keeps its 8 MiB admission bound (`docs/FIRST_ACCESS.md`) after
+/// other admissions grew to 64 MiB: an 8 MiB readable mapping and the
+/// 8-byte output exceed it.
+#[test]
+fn a_walk_keeps_its_eight_mib_admission_bound() {
+    use crate::residency::{Walk, admit};
+    let m = Memory::with_backend(9 << 20, Backend::Model);
+    let map = |start, len| {
+        let id = m.allocate(len as usize).unwrap();
+        let range = ByteRange::new(GuestVa(start), len).unwrap();
+        (m.map(range, id, 0, Protection::ReadWrite).unwrap(), range)
+    };
+    let (_, readable) = map(0x10_0000, 8 << 20);
+    let (mapping, range) = map(0x100_0000, 8);
+    let output = Binding {
+        mapping,
+        range,
+        write: true,
+    };
+    let walk = Walk {
+        root: readable.start(),
+        selector: 0,
+        max_steps: 1,
+    };
+    let (snapshot, bindings, op) = admit(&m, &[readable], walk, output).unwrap();
+    let mut c = Core::new(Fake::default(), m.clone(), 1, MAX_BUDGET).unwrap();
+    assert_eq!(
+        c.submit_with_snapshot(&bindings, &[op], Some(snapshot)),
+        Err(Error::Capacity)
+    );
+    assert_eq!(c.driver.calls, 0);
+}
+/// The draw images reach every nonempty scissor's right and bottom edge,
+/// offset included; an empty scissor (drawn over 1x1 at the origin) adds
+/// nothing wherever it is.
+#[test]
+fn draw_images_cover_every_nonempty_scissor() {
+    assert_eq!(scissors_extent([]), [1, 1]);
+    assert_eq!(scissors_extent([[16, 4, 16, 4]]), [32, 8]);
+    assert_eq!(
+        scissors_extent([[0, 0, 64, 2], [3, 5, 1, 7], [900, 900, 0, 9]]),
+        [64, 12]
+    );
+    assert_eq!(scissors_extent([[900, 0, 5, 0], [0, 900, 0, 0]]), [1, 1]);
+}
+/// A word operation runs in one dispatch of at most 65535 groups, so its
+/// slice holds at most `MAX_WORD_BYTES` now that a binding may be 64 MiB.
+#[test]
+fn word_slices_fit_one_dispatch() {
+    // 65535 groups of 64 words, then one block more.
+    let len = 65_535 * 256 + 256;
+    let m = Memory::with_backend(len as usize, Backend::Model);
+    let id = m.allocate(len as usize).unwrap();
+    let range = ByteRange::new(GuestVa(0x10_0000), len).unwrap();
+    let mapping = m.map(range, id, 0, Protection::ReadWrite).unwrap();
+    let mut c = Core::new(Fake::default(), m, 1, MAX_BUDGET).unwrap();
+    for (bytes, expected) in [(len, Err(Error::Unsupported)), (len - 256, Ok(()))] {
+        let b = Binding {
+            mapping,
+            range: ByteRange::new(range.start(), bytes).unwrap(),
+            write: true,
+        };
+        let result = c.submit(&[b], &[Operation::Transform { words: 0 }]);
+        assert_eq!(result.map(|_| ()), expected, "{bytes} bytes");
+    }
 }
 #[test]
 fn hazards_retain_all_reader_scopes_and_alias_backing_identity() {

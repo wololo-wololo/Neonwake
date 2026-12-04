@@ -384,6 +384,18 @@ fn unmodelled_fields_are_refused_by_name() {
         (
             C,
             reg::CB_COLOR0_INFO,
+            info | 1 << 18,
+            "CB_COLOR0_INFO ROUND_MODE",
+        ),
+        (
+            C,
+            reg::CB_COLOR0_INFO,
+            info & !(1 << 17),
+            "CB_COLOR0_INFO SIMPLE_FLOAT",
+        ),
+        (
+            C,
+            reg::CB_COLOR0_INFO,
             info | 1 << 12,
             "CB_COLOR0_INFO COMP_SWAP",
         ),
