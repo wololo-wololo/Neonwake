@@ -204,9 +204,6 @@ impl SaveStore {
         let crc = !crc;
 
         let directory = self.directory(user);
-        // Directories this commit creates are flushed into their parents
-        // after the rename, so a first save survives a crash on Unix.
-        let created = !directory.is_dir();
         fs::create_dir_all(&directory)?;
         let target = self.path(user, slot);
         let temporary = target.with_extension("nwsm.tmp");
@@ -233,12 +230,13 @@ impl SaveStore {
             return Err(io::Error::other("simulated crash"));
         }
         fs::rename(&temporary, &target)?;
+        // The slot's directory and its parents are flushed after every
+        // rename, not only when this commit created them: an earlier commit
+        // may have created them and failed before its own flush.
         sync_directory(&directory)?;
-        if created {
-            sync_directory(&self.root)?;
-            if let Some(profile) = self.root.parent() {
-                sync_directory(profile)?;
-            }
+        sync_directory(&self.root)?;
+        if let Some(profile) = self.root.parent() {
+            sync_directory(profile)?;
         }
         Ok(())
     }

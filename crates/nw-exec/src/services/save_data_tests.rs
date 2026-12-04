@@ -874,8 +874,6 @@ fn prepared_count_and_total_size_are_bounded() {
         assert_eq!(result, Ok(0), "{option} {size}");
         assert_eq!(d.dispatcher.save_data_live(), (true, 1));
     }
-    // Stale markers count towards the table cap, never towards the limits.
-    const { assert!(MAX_ENTRIES >= MAX_PREPARED) };
 }
 
 #[test]

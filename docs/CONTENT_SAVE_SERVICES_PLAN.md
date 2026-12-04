@@ -92,7 +92,7 @@ host path.
   rename succeeded. A crash or host error at any point leaves either the old
   or the new complete file. A host I/O error ends the session with
   `Error::Host`; no success or console code is invented for it. On Unix the
-  directories a first commit creates are flushed into their parents too.
+  slot's parent directories are flushed after every rename too.
 - **No silent loss.** Setup never truncates stored data. A broken file is
   never overwritten by the provider.
 - **Modification time.** The parameter's mtime is the host commit time in

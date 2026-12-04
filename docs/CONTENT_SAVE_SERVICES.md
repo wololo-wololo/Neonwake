@@ -141,8 +141,8 @@ Each slot is one Neonwake container file:
 
 - **Commit.** The image is written to `slot-<n>.nwsm.tmp` in the same
   directory, flushed with `sync_all`, renamed over the slot file and, on
-  Unix, the directory is flushed, and so are the parents of any directory
-  this commit created. A crash or host error before the rename
+  Unix, the slot's directory and its two parents are flushed (after every
+  commit, since an earlier failed commit may have created them unflushed). A crash or host error before the rename
   leaves the old file; after it, the new one. A stale temporary file is
   replaced by the next commit and is never read.
 - **Integrity.** A wrong magic, version, flag, length or checksum, a short or

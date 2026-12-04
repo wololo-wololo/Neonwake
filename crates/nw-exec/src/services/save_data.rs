@@ -13,8 +13,9 @@
 //! of a guest buffer sees one ordered version. A non-null pointer that
 //! cannot be accessed ends the session with the memory error, as a native
 //! dereference would. A host I/O failure ends it with [`Error::Host`]: no
-//! console code is invented for it, and the previously committed file stays
-//! the stored state. See docs/CONTENT_SAVE_SERVICES.md.
+//! console code is invented for it, and the live slot is unchanged (see
+//! [`SaveStore::commit`] for what is on disk). See
+//! docs/CONTENT_SAVE_SERVICES.md.
 use super::save_store::{Load, MAX_DATA, PARAM_LEN, SaveStore};
 use super::{Args, Service, dispatch::int};
 use crate::{
