@@ -441,13 +441,16 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
     // The build-time assertion, observable: dense ALL + NETWORK within Mask::BITS.
     assert!(fits(&Service::ALL, Mask::BITS));
     assert!(fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS));
+    let save_start = Service::ALL.len() + Service::NETWORK.len();
+    assert!(fits_from(&Service::SAVE_DATA, save_start, Mask::BITS));
     for (i, s) in Service::each().enumerate() {
-        assert_eq!(s as usize, i, "Service::ALL + NETWORK is dense in order");
+        assert_eq!(s as usize, i, "ALL + NETWORK + SAVE_DATA is dense in order");
     }
     // One service more than a mask holds is refused, as is a gap or reorder.
     let len = TOTAL_SERVICES as u32;
-    assert!(fits_from(&Service::NETWORK, Service::ALL.len(), len));
-    assert!(!fits_from(&Service::NETWORK, Service::ALL.len(), len - 1));
+    assert!(fits_from(&Service::SAVE_DATA, save_start, len));
+    assert!(!fits_from(&Service::SAVE_DATA, save_start, len - 1));
+    assert!(!fits_from(&Service::SAVE_DATA, save_start + 1, Mask::BITS));
     assert!(!fits(&Service::ALL[1..], Mask::BITS));
     let mut swapped = Service::ALL;
     swapped.swap(0, 1);
