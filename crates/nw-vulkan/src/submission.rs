@@ -942,17 +942,14 @@ impl Executor {
             count,
             instances,
         };
-        // T_max of the widest module: 256 threads.
-        let widest = MeshLowering {
-            wave,
-            waves: mesh::MAX_THREADS / lanes,
-        };
-        let max_threads = u16::try_from(widest.max_threads(lanes)).unwrap_or(u16::MAX);
+        // T_max of the widest module (contract §6).
+        const MAX_THREADS: u16 = mesh::MAX_THREADS as u16;
+        const _: () = assert!(MAX_THREADS as u32 == mesh::MAX_THREADS);
         // (waves, records) of each run, in draw order.
         let mut runs: Vec<(u32, Vec<u32>)> = Vec::new();
         let mut work = 0u64;
         for instance in 0..instances {
-            let formed = subgroups(&former, draw, max_threads)
+            let formed = subgroups(&former, draw, MAX_THREADS)
                 .map_err(|error| unsupported(subgroup_refusal(error)))?;
             for subgroup in formed {
                 let waves = subgroup.waves();
@@ -963,16 +960,17 @@ impl Executor {
                     wave_size: lanes,
                     waves,
                 };
-                let record = layout.record(
+                if runs.last().is_none_or(|&(w, _)| w != waves) {
+                    runs.push((waves, Vec::new()));
+                }
+                let (_, records) = runs.last_mut().expect("pushed above");
+                layout.record_into(
+                    records,
                     subgroup.gs_tg_info(),
                     subgroup.threads(),
                     |w| subgroup.merged_wave_info(w),
                     |t| subgroup.launch_vgprs(t, instance),
                 );
-                match runs.last_mut() {
-                    Some((w, records)) if *w == waves => records.extend(record),
-                    _ => runs.push((waves, record)),
-                }
             }
         }
         // The launch, float mode and user data come from the stage; the

@@ -912,6 +912,8 @@ fn validate_draw(
                 || mesh.records.is_empty()
                 || !mesh.records.len().is_multiple_of(mesh.words as usize)
                 || d.indices.is_some()
+                || d.vertices != 0
+                || d.instances != 0
             {
                 return Err(Error::Invalid);
             }
@@ -1534,6 +1536,11 @@ impl Scheduler {
         writes: Vec<Vec<u32>>,
         draws: Vec<GuestDraw>,
     ) -> Result<Token, Error> {
+        // Barriers name the mesh stage for a mesh draw's bindings before
+        // its pipeline is made, so the device must draw mesh shaders.
+        if draws.iter().any(|d| d.mesh.is_some()) {
+            self.core.driver.mesh_shaders().map_err(Error::Mesh)?;
+        }
         let guest = Guest {
             launches,
             writes,

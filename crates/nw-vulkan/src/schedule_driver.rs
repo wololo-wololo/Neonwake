@@ -219,8 +219,9 @@ impl Vulkan {
         // profile has mesh details only for a device with
         // `VK_EXT_mesh_shader`). Each extension is passed exactly when its
         // feature is requested (quad control only with the maximal
-        // reconvergence it requires), and none needs an instance extension. Family supports graphics and compute
-        // and belongs to the physical device from this context.
+        // reconvergence it requires), and none needs an instance extension.
+        // Family supports graphics and compute and belongs to the physical
+        // device from this context.
         let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
         // SAFETY: the three authored compute shaders were built for Vulkan 1.3
         // and validated with `spirv-val`, use only the `Shader` capability, and
@@ -1086,7 +1087,8 @@ fn scope(access: Access) -> (Stage, Flags) {
             Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,
         ),
         Access::IndexRead => (Stage::INDEX_INPUT, Flags::INDEX_READ),
-        // Only a mesh draw, which needs `meshShader` enabled, has it.
+        // Only a mesh draw has it, and `Scheduler::submit_guest` admits
+        // one only with `meshShader` enabled.
         Access::MeshReadWrite => (
             Stage::MESH_SHADER_EXT | Stage::FRAGMENT_SHADER,
             Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,

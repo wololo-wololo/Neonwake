@@ -287,7 +287,7 @@ pub(crate) struct Pass {
 ///   nonempty, `indices` is `None`, and each entry's set is a live set of
 ///   set layout 0 whose launch records cover its count of workgroups, a
 ///   count from 1 to `maxMeshWorkGroupCount[0]` and
-///   `maxMeshWorkGroupTotalCount`; `sets[0]` is the first entry's set. For
+///   `maxMeshWorkGroupTotalCount`; `sets[0]` is not bound. For
 ///   a vertex pipeline `pass.mesh` is empty.
 pub(crate) unsafe fn record_pass(
     gpu: &mut Gpu,
@@ -424,7 +424,16 @@ pub(crate) unsafe fn record_pass(
         device.cmd_pipeline_barrier2(commands, &to_render);
         device.cmd_begin_rendering(commands, &rendering);
         device.cmd_bind_pipeline(commands, bind, pass.pipeline.pipeline);
-        device.cmd_bind_descriptor_sets(commands, bind, pass.pipeline.layout, 0, &pass.sets, &[]);
+        // A mesh pass binds set 0 per chunk below.
+        let first = usize::from(!pass.mesh.is_empty());
+        device.cmd_bind_descriptor_sets(
+            commands,
+            bind,
+            pass.pipeline.layout,
+            first as u32,
+            &pass.sets[first..],
+            &[],
+        );
         device.cmd_set_viewport(commands, 0, &[pass.viewport]);
         device.cmd_set_scissor(commands, 0, &[pass.scissor]);
         match (mesh, pass.indices) {

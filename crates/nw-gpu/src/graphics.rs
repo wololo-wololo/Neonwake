@@ -2,8 +2,9 @@
 //!
 //! [`Ordered::graphics_launch`] gathers what one draw needs from the
 //! per-command register view: the NGG program (passthrough, or a full one
-//! with its decoded [`NggStage`], #88) and the pixel program (address, RSRC words, user data, wave size), the pixel
-//! program's launch inputs, the color target, the viewport, the scissor and
+//! with its decoded [`NggStage`], #88) and the pixel program (address,
+//! RSRC words, user data, wave size), the pixel program's launch inputs,
+//! the color target, the viewport, the scissor and
 //! the cull state. It models one draw shape exactly, and refuses every other
 //! value of a register it reads with the field that differs
 //! ([`LaunchError::Unsupported`]); a register the draw needs but the

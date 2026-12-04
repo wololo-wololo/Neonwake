@@ -19,6 +19,15 @@ use vk::{
     PipelineStageFlags2 as Stage,
 };
 
+/// The most workgroups one mesh draw launches with records of `words`
+/// words: within `maxMeshWorkGroupCount[0]` (`count`),
+/// `maxMeshWorkGroupTotalCount` (`total`) and 2^25 words (2^27 bytes, the
+/// minimum `maxStorageBufferRange`), or `None` if that is zero. O(1).
+pub(super) fn mesh_chunk(count: u32, total: u32, words: u32) -> Option<u32> {
+    let records = (1u32 << 25).checked_div(words)?;
+    Some(count.min(total).min(records)).filter(|&n| n > 0)
+}
+
 /// A batch's draw pipelines by vertex module, pixel module and cull state.
 pub(super) type DrawPipelines = HashMap<(*const Lowered, *const Lowered, Raster), DrawPipeline>;
 
@@ -181,11 +190,8 @@ impl Vulkan {
             sets[k] = unsafe { storage_set_ranges(&mut self.gpu, pipeline.sets[k], &bound) }?;
         }
         let mesh = match &d.mesh {
-            Some(m) => {
-                let draws = self.mesh_sets(m, pipeline.sets[0], mesh_bound)?;
-                sets[0] = draws[0].0;
-                draws
-            }
+            // `record_pass` binds each chunk's set 0, so `sets[0]` stays null.
+            Some(m) => self.mesh_sets(m, pipeline.sets[0], mesh_bound)?,
             None => Vec::new(),
         };
         let targets = self.draw_targets(plan, targets)?;
@@ -317,7 +323,8 @@ impl Vulkan {
     ///
     /// # Safety-usable invariant
     ///
-    /// A success returns at least one entry. Each entry's set is a new set
+    /// A success returns at least one entry (empty records are refused).
+    /// Each entry's set is a new set
     /// of `layout` holding `bound` and then a whole host-visible storage
     /// buffer of exactly its count of records, a count from 1 to both mesh
     /// work-group count limits.
@@ -333,14 +340,16 @@ impl Vulkan {
             .as_ref()
             .and_then(|d| d.mesh.as_ref())
             .ok_or(Error::Unsupported)?;
-        // 2^25 words are 2^27 bytes.
-        let per_chunk = limits.max_mesh_work_group_count[0]
-            .min(limits.max_mesh_work_group_total_count)
-            .min((1 << 25) / m.words.max(1)) as usize;
-        if per_chunk == 0 || m.words == 0 {
-            return Err(Error::Unsupported);
+        if m.records.is_empty() {
+            return Err(Error::Invalid);
         }
-        let chunks = m.records.chunks(per_chunk * m.words as usize);
+        let per_chunk = mesh_chunk(
+            limits.max_mesh_work_group_count[0],
+            limits.max_mesh_work_group_total_count,
+            m.words,
+        )
+        .ok_or(Error::Unsupported)?;
+        let chunks = m.records.chunks(per_chunk as usize * m.words as usize);
         let mut draws = Vec::with_capacity(chunks.len());
         // The last range is each chunk's launch buffer in turn.
         let mut set_bound = bound;
@@ -398,5 +407,26 @@ impl Vulkan {
         let t = unsafe { targets(&mut self.gpu, vk::Extent2D { width, height }) }?;
         *made = Some(t);
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mesh_chunk;
+
+    #[test]
+    fn mesh_chunks_stay_within_every_limit() {
+        // The smallest of the two counts and the 2^27-byte buffer bound.
+        assert_eq!(mesh_chunk(1 << 22, 1 << 22, 1154), Some((1 << 25) / 1154));
+        assert_eq!(mesh_chunk(100, 1 << 22, 1154), Some(100));
+        assert_eq!(mesh_chunk(1 << 22, 7, 1154), Some(7));
+        // A chunk's last word is inside its 2^27-byte buffer.
+        let n = mesh_chunk(u32::MAX, u32::MAX, 1154).unwrap();
+        assert!(u64::from(n) * 1154 <= 1 << 25);
+        assert!(u64::from(n + 1) * 1154 > 1 << 25);
+        // Nothing fits: refused, never a zero-sized chunk.
+        assert_eq!(mesh_chunk(0, 1, 1), None);
+        assert_eq!(mesh_chunk(1, 1, (1 << 25) + 1), None);
+        assert_eq!(mesh_chunk(1, 1, 0), None);
     }
 }

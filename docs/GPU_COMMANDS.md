@@ -345,7 +345,8 @@ only shape waves leave the launch unchanged, and the scissor intersection.
 Not modelled yet: indirect draws, 8-bit indices, other primitive types,
 the full NGG outputs beyond slice 1 of the mesh lowering (#88: clip and cull
 distances, point size and points, POS1-4, window-space positions, primitive
-parameters and wave32, each refused by name), depth and stencil targets, blending, MSAA, tiled
+parameters and wave32, each refused by name), depth and stencil targets,
+blending, MSAA, tiled
 or compressed targets, other formats, more than one target, and subpixel
 precision beyond the host's own. Triangle edge state must be explicitly
 programmed with `PA_SC_EDGERULE.ER_TRI = 0xA` (left/top included, right/bottom
