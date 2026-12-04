@@ -69,31 +69,39 @@ fn profiles_are_checked_and_never_invented() {
     assert_eq!(l.user_init(), Ok(0));
     assert_eq!(l.user_init(), Err(Errno::EALREADY));
     assert_eq!(l.initial_user(), Err(Errno::ENOENT));
-    assert_eq!(l.user_list(), Ok(([0xff; USER_LIST_LEN], 0)));
+    assert_eq!(l.user_list(), Err(Errno::EOPNOTSUPP));
 }
 
 #[test]
-fn users_come_from_the_profile_in_login_order() {
-    let mut l = local(&[(0x51, 2), (0x7000_0001, 0)], &[]);
-    assert_eq!(l.user_init(), Ok(0));
-    assert_eq!(l.initial_user(), Ok(0x51));
-    let (record, count) = l.user_list().unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(record[..4], 0x51u32.to_le_bytes());
-    assert_eq!(record[4..8], 0x7000_0001u32.to_le_bytes());
-    assert_eq!(record[8..], [0xff; 8]);
-}
-
-#[test]
-fn a_full_profile_lists_every_user() {
-    let users = [(9, 3), (8, 2), (7, 1), (6, 0)];
-    let mut l = local(&users, &[]);
-    l.user_init().unwrap();
-    let (record, count) = l.user_list().unwrap();
-    assert_eq!(count, 4);
-    for (chunk, (id, _)) in record.as_chunks::<4>().0.iter().zip(users) {
-        assert_eq!(u32::from_le_bytes(*chunk), id);
+fn a_list_slot_with_no_user_is_refused_not_invented() {
+    // Every profile size below USERS_MAX leaves a slot whose console value
+    // is unproven.
+    let users = [(0x51, 2), (0x7000_0001, 0), (7, 1)];
+    for n in 0..users.len() {
+        let mut l = local(&users[..n], &[]);
+        assert_eq!(l.user_init(), Ok(0));
+        assert_eq!(l.user_list(), Err(Errno::EOPNOTSUPP), "{n} users");
     }
+    let mut l = local(&users[..1], &[]);
+    l.user_init().unwrap();
+    assert_eq!(l.initial_user(), Ok(0x51));
+}
+
+#[test]
+fn a_full_profile_lists_every_user_in_login_order() {
+    let users = [(9, 3), (0x7000_0008, 2), (7, 1), (6, 0)];
+    let mut l = local(&users, &[]);
+    assert_eq!(l.user_list(), Err(Errno::ENXIO));
+    l.user_init().unwrap();
+    assert_eq!(l.initial_user(), Ok(9));
+    let record = l.user_list().unwrap();
+    let ids: Vec<u32> = record
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(ids, [9, 0x7000_0008, 7, 6]);
 }
 
 #[test]

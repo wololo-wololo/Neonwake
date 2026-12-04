@@ -95,11 +95,14 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
-    /// `() -> 0` (#136). Errors: [`Local::user_init`].
+    /// `(initialization parameters: null) -> 0` (#136). A non-null record
+    /// is refused. Errors (refused, see [`Self::refuses_errors`]):
+    /// [`Local::user_init`].
     UserInitialize,
-    /// `(user id out, 4 bytes) -> 0`. Errors: [`Local::initial_user`].
+    /// `(user id out, 4 bytes) -> 0`. Errors (refused):
+    /// [`Local::initial_user`].
     UserInitial,
-    /// `(user list out, USER_LIST_LEN bytes) -> user count`. Errors:
+    /// `(user list out, USER_LIST_LEN bytes) -> 0`. Errors (refused):
     /// [`Local::user_list`].
     UserList,
     /// `() -> 0`. Errors: [`Local::input_init`].
@@ -110,6 +113,9 @@ pub enum Service {
     InputClose,
     /// `(handle, state out, STATE_LEN bytes) -> 0`. Errors: [`Local::read`].
     InputRead,
+    /// `() -> 0` (#136): the host shows no splash screen, so none remains
+    /// after the call. Arguments are not read.
+    SplashHide,
 }
 
 const I32: Arg = Arg::Int {
@@ -184,7 +190,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -222,12 +228,24 @@ impl Service {
         Self::InputOpen,
         Self::InputClose,
         Self::InputRead,
+        Self::SplashHide,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
     fn path_arg(self, i: usize) -> bool {
         matches!(self, Self::FileOpen | Self::PathStat) && i == 0
+    }
+
+    /// Whether this service answers a decoded console call site whose error
+    /// convention is unproven: every error, a bad-argument fault included,
+    /// is then refused (`Error::UnsupportedProfile`) rather than answered
+    /// with an invented code. Success is 0, which those sites ignore.
+    fn refuses_errors(self) -> bool {
+        matches!(
+            self,
+            Self::UserInitialize | Self::UserInitial | Self::UserList | Self::SplashHide
+        )
     }
 
     /// The declared System V signature. O(1).
@@ -261,7 +279,8 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
-            Self::UserInitialize | Self::InputInitialize => signature(&[], STATUS),
+            Self::UserInitialize => signature(&[U64], STATUS),
+            Self::InputInitialize | Self::SplashHide => signature(&[], STATUS),
             Self::UserInitial => signature(&[USER_OUT], STATUS),
             Self::UserList => signature(&[USER_LIST_OUT], STATUS),
             Self::InputOpen => signature(&[U32], SIZE),
@@ -991,7 +1010,11 @@ impl Dispatcher {
                 self.call(access, service, &signature, &request, participant)
             })?,
         };
-        let rax = answer.unwrap_or_else(Errno::ret);
+        let rax = match answer {
+            Ok(value) => value,
+            Err(_) if service.refuses_errors() => return Err(Error::UnsupportedProfile),
+            Err(errno) => errno.ret(),
+        };
         coordinator.respond(sealed, participant, signature.ret.reply(rax))
     }
 
@@ -1072,13 +1095,18 @@ impl Dispatcher {
             | Service::KeySetValue
             | Service::StaticTlsGetAddr => Err(Error::Host),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
-            Service::UserInitialize => Ok(self.local.user_init()),
+            // Only a null parameter record is proven; any other is refused.
+            Service::UserInitialize => match int(&args, 0)? {
+                0 => Ok(self.local.user_init()),
+                _ => Err(Error::UnsupportedProfile),
+            },
+            Service::SplashHide => Ok(Ok(0)),
             Service::UserInitial => match self.local.initial_user() {
                 Ok(user) => deliver(access, &args, &user.to_le_bytes()),
                 Err(errno) => Ok(Err(errno)),
             },
             Service::UserList => match self.local.user_list() {
-                Ok((record, count)) => Ok(deliver(access, &args, &record)?.map(|_| count)),
+                Ok(record) => deliver(access, &args, &record),
                 Err(errno) => Ok(Err(errno)),
             },
             Service::InputInitialize => Ok(self.local.input_init()),

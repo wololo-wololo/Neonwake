@@ -7,8 +7,11 @@
 //! focus reads as intercepted with neutral controls, so no control stays
 //! held across a focus loss.
 //!
-//! Every guest record here is Neonwake's own authored layout (little
-//! endian). Binding a console import to one of them is the private
+//! The user records (the 4-byte user id and the 16-byte list of four u32
+//! ids) follow the decoded first-launch call sites; what those sites do not
+//! prove (a list slot with no user, every error code) is refused. The
+//! device records are Neonwake's own authored layout (little endian), bound
+//! to no console import. Binding a console import is the private
 //! requirement matrix's decision; an unproven console record stays refused.
 use super::errno::Errno;
 use crate::Error;
@@ -17,9 +20,10 @@ use crate::Error;
 pub const USERS_MAX: usize = 4;
 /// Device ports `0..PORTS`. A profile user owns at most one port.
 pub const PORTS: u8 = 4;
-/// The user id that names no user: an unused user-list slot.
+/// An id no profile user may have, like 0: either could be a console
+/// sentinel, and which one is unproven.
 pub const NO_USER: u32 = u32::MAX;
-/// The user-list record: `USERS_MAX` u32 ids, unused slots `NO_USER`.
+/// The user-list record: `USERS_MAX` u32 ids in login order.
 pub const USER_LIST_LEN: usize = USERS_MAX * 4;
 /// The device state record; see [`Local::read`].
 pub const STATE_LEN: usize = 32;
@@ -181,24 +185,24 @@ impl Local {
         }
     }
 
-    /// The user-list record and the user count: ENXIO before `user_init`.
-    /// An empty profile is a count of 0, not an error.
-    pub fn user_list(&self) -> Result<([u8; USER_LIST_LEN], u64), Errno> {
+    /// The user-list record: ENXIO before `user_init`, EOPNOTSUPP unless
+    /// the profile names [`USERS_MAX`] users, because the value of a slot
+    /// with no user is unproven and is never invented.
+    pub fn user_list(&self) -> Result<[u8; USER_LIST_LEN], Errno> {
         if !self.users_ready {
             return Err(Errno::ENXIO);
         }
-        let mut record = [0xff; USER_LIST_LEN];
-        let mut count = 0;
-        for (chunk, (id, _)) in record
+        let mut record = [0; USER_LIST_LEN];
+        for (chunk, user) in record
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(self.profile.users.iter().flatten())
+            .zip(self.profile.users)
         {
+            let (id, _) = user.ok_or(Errno::EOPNOTSUPP)?;
             chunk.copy_from_slice(&id.to_le_bytes());
-            count += 1;
         }
-        Ok((record, count))
+        Ok(record)
     }
 
     /// Input-service initialization: ENODEV without a host source,

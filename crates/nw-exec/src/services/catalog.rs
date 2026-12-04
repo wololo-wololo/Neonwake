@@ -52,6 +52,7 @@ const fn family(service: Service) -> Service {
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         UserInitialize | UserInitial | UserList => UserInitialize,
         InputInitialize | InputOpen | InputClose | InputRead => InputInitialize,
+        SplashHide => SplashHide,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

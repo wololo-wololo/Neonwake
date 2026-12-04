@@ -455,6 +455,42 @@ an assertion:
 
 ### Decisions
 
+- **Decision: the four first-launch services take the decoded shapes:
+  the splash call reads no argument, initialization takes one record
+  pointer and accepts only null, the initial user is a 4-byte output and
+  the list a 16-byte output of four u32 ids, each answering 0, because
+  those are what the call sites pass and read** (enforced by
+  `the_first_launch_user_calls_follow_their_decoded_layout` and, from
+  real guest instructions on both memory backends,
+  `first_launch_user_calls_answer_the_profile_on_both_backends`).
+- **Decision: every error of those four services is refused, never a
+  guest code, because their only call sites ignore the result and so
+  prove no error convention; the SCE kernel status of #171 is a different
+  facility and is not reused** (enforced by
+  `a_user_call_before_initialization_is_refused`,
+  `a_repeated_or_parameterized_initialization_is_refused` and
+  `a_bad_user_record_pointer_is_refused_not_answered_efault`).
+- **Decision: a user list with a slot no profile user fills is refused,
+  because the console value of an empty slot is unproven (the caller
+  zeroes the record first, which proves neither that the slot is written
+  nor with what)** (enforced by
+  `a_missing_user_or_unfilled_list_slot_is_refused_never_invented`,
+  `a_list_slot_with_no_user_is_refused_not_invented` and
+  `an_unproven_list_slot_ends_the_session_on_both_backends`). Until that
+  value is proven, only a 4-user profile passes the list call.
+- **Decision: `SplashHide` answers 0 without acting, because Neonwake
+  shows no splash screen, so none remains after the call; a future host
+  splash must be hidden here** (enforced by
+  `the_first_launch_user_calls_follow_their_decoded_layout`).
+- **Decision: the two online checks of the bundled web-API module (a
+  text filter and a communication-restriction query) get no offline
+  answer, because no decoded call site shows the title handling a
+  "not available" result; the host imports they reach stay unbound**
+  (enforced by `required_imports_bind_only_to_implemented_providers`:
+  preflight blocks a required import with no implemented provider).
+- **Decision: the device services keep their authored layout and bind no
+  console import, because no device call site is decoded yet** (enforced
+  by the same preflight rule: the private matrix binds no device import).
 Each decision is enforced in `waits.rs`, proved by the tests named in it and
 guarded by a mutation that those tests catch (see Evidence).
 
@@ -1879,15 +1915,17 @@ Relative deadlines must fit the guest clock's u64 nanosecond domain.
 `services::input` holds the user and device provider state (`Local`), the
 host input source (`Host`, XInput on Windows x86-64) and deterministic
 authored fixtures (`Fixture`). `Dispatcher::set_local` supplies it to a
-session; without it there is no user and no input source. Two abstract
-families serve it (led by `UserInitialize` and `InputInitialize`, each admitted only
-complete in one scope, over the #132 `u64` family mask):
+session; without it there is no user and no input source. Three
+families serve it (led by `UserInitialize`, `InputInitialize` and
+`SplashHide`, each admitted only complete in one scope, over the #132
+`u64` family mask):
 
 | Service | Arguments | Result |
 | --- | --- | --- |
-| `UserInitialize` | none | 0 |
+| `SplashHide` | none read | 0 |
+| `UserInitialize` | parameter record (u64, only null) | 0 |
 | `UserInitial` | user id (`Out`, 4 bytes) | 0 |
-| `UserList` | list (`Out`, 16 bytes) | user count |
+| `UserList` | list (`Out`, 16 bytes) | 0 |
 | `InputInitialize` | none | 0 |
 | `InputOpen` | user id (u32) | device handle (i64) |
 | `InputClose` | handle (u64) | 0 |
@@ -1899,19 +1937,26 @@ share one service access, so the write-time recheck cannot fault; if it
 did after a sample was taken, the session ends rather than lose the
 sample. `InputOpen` does not need `UserInitialize`: the two families are
 independent, and it accepts any profile user id. The clock is read only
-for an open handle. Errors are the negated
-codes of the operation table below. `InputRead` stamps the guest
-monotonic clock. Every record below is
-Neonwake's own authored layout; the private requirement matrix maps a
-console import to one only with exact evidence, and an unproven console
-record stays refused (its import stays `Unsupported` or missing). No UI
-or system-dialog operation is provided, so none can report success.
+for an open handle. `InputRead` stamps the guest monotonic clock.
+
+The splash and user services follow the decoded first-launch call sites
+(the private requirement matrix holds the evidence): one splash call and
+three user calls in the main thread's prologue, before its frame loop.
+Those sites ignore every result, so no error code is proven, and every
+error of these four services, a bad record pointer included, is refused
+(`UnsupportedProfile` ends the session) instead of answered. The device
+services and their records are still Neonwake's own authored layout,
+bound to no console import, and answer the negated codes below. The
+private requirement matrix maps a console import to a service only with
+exact evidence; an unproven console record stays refused (its import
+stays `Unsupported` or missing). No other UI or system-dialog operation is
+provided, so none can report success.
 
 | Operation | Result |
 | --- | --- |
-| `user_init` | 0; EALREADY when repeated |
-| `initial_user` | the profile's first user id; ENXIO before `user_init`, ENOENT with no user |
-| `user_list` | a 16-byte record of 4 u32 ids (unused `NO_USER`) and the count; ENXIO before `user_init` |
+| `user_init` | 0; EALREADY when repeated (refused) |
+| `initial_user` | the profile's first user id; ENXIO before `user_init`, ENOENT with no user (refused) |
+| `user_list` | a 16-byte record of the 4 profile user ids in login order; ENXIO before `user_init`, EOPNOTSUPP with fewer than 4 users (refused) |
 | `input_init` | 0; ENODEV without a host source, EALREADY when repeated |
 | `open(user)` | a device handle; ENXIO before `input_init`, EINVAL for a user outside the profile, EBUSY when that user's device is open, EAGAIN when handles run out |
 | `close(handle)` | 0; EBADF if not open |
@@ -1972,10 +2017,14 @@ checked before allocation); building one is O(F) time and memory.
 
 ### Limits
 
-- The services are Neonwake's abstract ABI; no console import is bound to
-  one, and no console ABI is claimed.
+- Only the four first-launch shapes above are evidence-backed. The
+  device services are Neonwake's abstract ABI; no console device import
+  is bound to one, and no console device ABI is claimed.
 - Only XInput gamepads on Windows x86-64; no keyboard and mouse, motion,
   touch, light, vibration or other host. No window owns the focus flag
-  yet, so the host source reads intercepted until one does.
+  yet, so the host source reads intercepted until one does: the only
+  window in the tree is the `nw-vulkan` presentation check, which is not
+  a session window. The session's host window owner sets the `Host`
+  focus flag when it gains focus and clears it when it loses it.
 - The real host test passes with or without a gamepad attached; guest
   acceptance must prove guest-visible actions, not host input.

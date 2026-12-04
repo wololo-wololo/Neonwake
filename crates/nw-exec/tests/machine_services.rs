@@ -765,3 +765,6 @@ mod static_tls;
 
 #[path = "machine_services/process_exit.rs"]
 mod process_exit;
+
+#[path = "machine_services/first_launch.rs"]
+mod first_launch;
