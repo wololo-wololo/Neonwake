@@ -196,21 +196,24 @@ one before running anything (`evidence-exists`).
 
 ## Real input result (summary)
 
-With the private provider manifest and the explicit companion preinit
-delegation, the supplied target-title inputs link under deferred stops, admit,
-plan their initializers and execute target instructions inside the first
-planned initializer before the first recorded stop, a deferred import. No
-initializer completes and the entry does not start. With the default preinit
-policy the run refuses at the lifecycle gate instead (#195). Repeated cold runs
-give the same stop. The stop's identity, its mapping to existing issues, the
-counts and the coordinates are private evidence.
+With the private provider manifest, the supplied target-title inputs link
+under deferred stops, admit, plan their initializers and execute target
+instructions inside the first planned initializer before the first recorded
+stop, a deferred import. No initializer completes and the entry does not
+start. Since #195 this needs no option: the default delegates the supplied
+companion's preinit array to its own `DT_INIT`. The run-time consumption check
+is not yet exercised on real input. With `--companion-preinit reject` the run
+refuses at the lifecycle gate. Repeated cold runs give the same stop. The
+stop's identity, its mapping to existing issues, the counts and the
+coordinates are private evidence.
 
 ## Not claimed
 
 No startup, title screen, gameplay or performance claim. Deferred stops
 supply nothing; modules that are not supplied never run their initializers.
-The layout, caller registers, argument block, main owner and companion
-preinit delegation are explicit diagnostic choices. The Job memory limit is
+The layout, caller registers, argument block and main owner are explicit
+diagnostic choices; companion preinit delegation is the researched default of
+[PREINIT_OWNERSHIP_PLAN.md](PREINIT_OWNERSHIP_PLAN.md). The Job memory limit is
 Windows-only; other hosts report `unsupported-host`. After a deferred-import
 stop the worker rebuilds the linkage report once, while the owner is still
 open, to name the stopping row privately; that peak stays under the Job limit
