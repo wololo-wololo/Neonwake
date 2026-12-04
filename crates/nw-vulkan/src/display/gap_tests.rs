@@ -187,41 +187,51 @@ fn split_buffers_refuse_holes_other_bytes_and_too_many_pieces() {
         f.display.submit_flip(request(0), &f.core),
         Err(Error::Memory(nw_memory::Error::Permission))
     );
-    // More pieces than one capture leases.
-    let mut f = fixture(2);
-    let bytes = (MAX_PIECES as u64 + 1) * 4;
-    let a = Attributes {
-        width: (bytes / 4) as u32,
-        height: 1,
-        pitch: (bytes / 4) as u32,
-        ..attributes()
-    };
-    let backing = f.memory.allocate(bytes as usize).unwrap();
-    let start = 0x80000;
-    let whole = f
-        .memory
-        .map(
-            ByteRange::new(GuestVa(start), bytes).unwrap(),
-            backing,
-            0,
-            Protection::ReadWrite,
-        )
-        .unwrap();
-    f.display.register_buffers(4, &[GuestVa(start)], a).unwrap();
-    f.memory.unmap(whole).unwrap();
-    for i in 0..=MAX_PIECES as u64 {
-        f.memory
+    // Exactly `MAX_PIECES` mappings are read; one more is refused.
+    for pieces in [MAX_PIECES as u64, MAX_PIECES as u64 + 1] {
+        let mut f = fixture(2);
+        let bytes = pieces * 4;
+        let a = Attributes {
+            width: pieces as u32,
+            height: 1,
+            pitch: pieces as u32,
+            ..attributes()
+        };
+        let backing = f.memory.allocate(bytes as usize).unwrap();
+        let start = 0x80000;
+        let whole = f
+            .memory
             .map(
-                ByteRange::new(GuestVa(start + i * 4), 4).unwrap(),
+                ByteRange::new(GuestVa(start), bytes).unwrap(),
                 backing,
-                i * 4,
+                0,
                 Protection::ReadWrite,
             )
             .unwrap();
+        let expected: Vec<u8> = (0..bytes).map(|i| i as u8).collect();
+        f.memory.write_exact(GuestVa(start), &expected).unwrap();
+        f.display.register_buffers(4, &[GuestVa(start)], a).unwrap();
+        f.memory.unmap(whole).unwrap();
+        for i in 0..pieces {
+            f.memory
+                .map(
+                    ByteRange::new(GuestVa(start + i * 4), 4).unwrap(),
+                    backing,
+                    i * 4,
+                    Protection::ReadWrite,
+                )
+                .unwrap();
+        }
+        if pieces == MAX_PIECES as u64 {
+            f.flip(Some(4), FlipSource::Current, 1);
+            f.pump();
+            assert_eq!(f.display.screen().shown[0].2, expected);
+        } else {
+            assert_eq!(
+                f.display.submit_flip(request(4), &f.core),
+                Err(Error::Capacity)
+            );
+            assert_eq!(f.display.status().submitted, 0);
+        }
     }
-    assert_eq!(
-        f.display.submit_flip(request(4), &f.core),
-        Err(Error::Capacity)
-    );
-    assert_eq!(f.display.status().submitted, 0);
 }
