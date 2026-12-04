@@ -19,6 +19,41 @@ pub enum Error {
     /// relocation kind, or with a nonzero addend.
     AbsentWeakUse,
 }
+/// Whether a relocation may use a proven-absent weak symbol: gABI S = 0, written
+/// only through 64-bit (`R_X86_64_64`), GLOB_DAT and JUMP_SLOT relocations with
+/// addend zero. A nonzero addend would fabricate a non-null pointer; every other
+/// kind, TLS included, is not an admitted absent-weak use.
+fn absent_weak_use_admitted(kind: u32, addend: i64) -> bool {
+    matches!(kind, 1 | 6 | 7) && addend == 0
+}
+/// Checks every relocation use of a proven-absent weak symbol against the rule
+/// `PatchPlan` applies, without building patches and whether or not other rows
+/// are still unresolved. Returns the number of absent-weak uses, or
+/// `AbsentWeakUse` for the first inadmissible one in module and record order.
+/// Uses whose symbol index lies outside the module's table are not absent-weak
+/// uses here; the patch plan refuses them. O(R) time for R relocation records,
+/// no allocation and no source mutation.
+pub fn check_absent_weak_uses(bindings: &BindingPlan<'_, '_>) -> Result<usize, Error> {
+    let mut uses = 0;
+    let mut first = 0;
+    for module in bindings.report().plan().modules() {
+        for record in module.metadata().relocations() {
+            if record.symbol != 0
+                && bindings
+                    .resolutions()
+                    .get(first + record.symbol as usize)
+                    .is_some_and(|r| *r == Resolution::AbsentWeak)
+            {
+                if !absent_weak_use_admitted(record.kind, record.addend) {
+                    return Err(Error::AbsentWeakUse);
+                }
+                uses += 1;
+            }
+        }
+        first += module.metadata().symbols().len();
+    }
+    Ok(uses)
+}
 pub struct Patch {
     pub(in crate::container) address: GuestVa,
     pub(in crate::container) bytes: [u8; 8],
@@ -139,10 +174,9 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
                         .get(first + record.symbol as usize)
                         .ok_or(Error::UnresolvedSymbol)?;
                     if *resolution == Resolution::AbsentWeak {
-                        // gABI S = 0 for an absent weak symbol. A nonzero addend
-                        // would fabricate a non-null pointer. TLS kinds are refused
-                        // above, so the kind check is defensive for future kinds.
-                        if !matches!(record.kind, 1 | 6 | 7) || record.addend != 0 {
+                        // TLS kinds are refused above, so for them the kind
+                        // check is defensive.
+                        if !absent_weak_use_admitted(record.kind, record.addend) {
                             return Err(Error::AbsentWeakUse);
                         }
                         Some(Value::Absolute(0))

@@ -6,8 +6,9 @@ use nw_exec::services::{
 use nw_host::worker::{ExitObservation, Limits, OutputState, Stop, run_worker};
 use nw_loader::container::{
     attributes::{self, AttributePlan},
-    binding::BindingPlan,
+    binding::{self, BindingPlan},
     linkage::{self, LinkageReport, Outcome},
+    patches,
     sparse::{
         self, ModuleInput, ModulePlacement, Role, SparseProcessPlan,
         linked::{
@@ -233,6 +234,108 @@ const _: () = {
     }
 };
 
+/// Weak classification, evaluated independently of the dependency gate. A
+/// refusal is reported as such, never as zero weak rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WeakGate {
+    NotEvaluated,
+    /// The strict plan classified every row and every relocation use of a
+    /// proven-absent weak symbol is admitted.
+    Classified,
+    /// The strict plan refused; its weak counts are unknown, not zero.
+    Binding(binding::Error),
+    /// A proven-absent weak symbol has a relocation use the link refuses.
+    AbsentWeakUse,
+}
+impl WeakGate {
+    const ALL: [Self; 5] = [
+        Self::NotEvaluated,
+        Self::Classified,
+        Self::Binding(binding::Error::Limit),
+        Self::Binding(binding::Error::Allocation),
+        Self::AbsentWeakUse,
+    ];
+    /// Exhaustive, so a new binding refusal does not compile without a code.
+    const fn code(self) -> u8 {
+        match self {
+            Self::NotEvaluated => 0,
+            Self::Classified => 1,
+            Self::Binding(binding::Error::Limit) => 2,
+            Self::Binding(binding::Error::Allocation) => 3,
+            Self::AbsentWeakUse => 4,
+        }
+    }
+    fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code)).copied()
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotEvaluated => "not-evaluated",
+            Self::Classified => "classified",
+            Self::Binding(binding::Error::Limit) => "weak-binding-limit",
+            Self::Binding(binding::Error::Allocation) => "weak-binding-allocation",
+            Self::AbsentWeakUse => "absent-weak-use",
+        }
+    }
+}
+// Every gate encodes to its own position in `ALL`.
+const _: () = {
+    let mut i = 0;
+    while i < WeakGate::ALL.len() {
+        assert!(WeakGate::ALL[i].code() as usize == i);
+        i += 1;
+    }
+};
+
+/// Records proven-absent rows from the coverage summary, then the weak gate and
+/// its counts. The absent count is written first, so a record stopped by the
+/// gate's invariant still accounts for every preflight weak row and decodes.
+fn record_weak(
+    record: &mut Record,
+    strict: Result<BindingPlan<'_, '_>, binding::Error>,
+    summary: &Summary,
+) -> Result<(), Reason> {
+    // From the summary, so it stays consistent with the unresolved count;
+    // `weak_gate` checks that the strict plan agrees.
+    record.counts[10] = summary.absent_weak_symbols as u64;
+    let (gate, bound, blocked) = weak_gate(strict, summary)?;
+    record.weak_gate = gate;
+    record.counts[9] = bound;
+    record.counts[11] = blocked;
+    Ok(())
+}
+
+/// The weak gate with weak rows bound and still refused, from the strict plan's
+/// own result and the coverage summary of the same report. A strict-plan refusal
+/// is a typed gate with unknown (zero) counts. The plan's proven-absent rows
+/// must equal the summary's, which the record reports as `weak_absent_records`.
+fn weak_gate(
+    strict: Result<BindingPlan<'_, '_>, binding::Error>,
+    summary: &Summary,
+) -> Result<(WeakGate, u64, u64), Reason> {
+    let bindings = match strict {
+        Ok(bindings) => bindings,
+        Err(error) => return Ok((WeakGate::Binding(error), 0, 0)),
+    };
+    let weak = bindings.weak_summary();
+    if weak.absent != summary.absent_weak_symbols {
+        return Err(Reason::PreflightInvariant);
+    }
+    let catalog = summary.weak_resolver_symbols;
+    let bound = weak.definitions + weak.candidates + catalog;
+    // Catalog-bound weak rows are a subset of the strictly blocked ones.
+    let blocked = weak
+        .blocked
+        .checked_sub(catalog)
+        .ok_or(Reason::PreflightInvariant)?;
+    let gate = match patches::check_absent_weak_uses(&bindings) {
+        Ok(_) => WeakGate::Classified,
+        Err(patches::Error::AbsentWeakUse) => WeakGate::AbsentWeakUse,
+        Err(_) => return Err(Reason::PreflightInvariant),
+    };
+    Ok((gate, bound as u64, blocked as u64))
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct Record {
     reason: Reason,
@@ -240,6 +343,7 @@ struct Record {
     /// Whether a provider manifest was supplied.
     providers: bool,
     attribute_gate: AttributeGate,
+    weak_gate: WeakGate,
     // Supplied modules, input bytes, missing dependency records, raw attributes,
     // unresolved weak symbol records, dependency records still missing after
     // coverage, unresolved undefined symbol requirements after guest and catalog
@@ -257,6 +361,7 @@ impl Record {
         bytes[9] = u8::from(self.cleanup_failed);
         bytes[10] = u8::from(self.providers);
         bytes[11] = self.attribute_gate.code();
+        bytes[15] = self.weak_gate.code();
         for (out, value) in bytes[16..]
             .as_chunks_mut::<8>()
             .0
@@ -272,13 +377,14 @@ impl Record {
             || &bytes[..8] != VERSION
             || bytes[9] > 1
             || bytes[10] > 1
-            || bytes[12..16] != [0; 4]
+            || bytes[12..15] != [0; 3]
         {
             return None;
         }
         let reason = *Reason::ALL.get(usize::from(bytes[8]))?;
         let providers = bytes[10] != 0;
         let attribute_gate = AttributeGate::from_code(bytes[11])?;
+        let weak_gate = WeakGate::from_code(bytes[15])?;
         let mut counts = [0; 12];
         for (value, input) in counts.iter_mut().zip(bytes[16..].as_chunks::<8>().0) {
             *value = u64::from_le_bytes(*input);
@@ -306,6 +412,13 @@ impl Record {
             }
             || counts[9] > max_symbols
             || counts[11] > max_symbols - counts[9]
+            || match weak_gate {
+                // Proven-absent rows come from the coverage summary, so a
+                // worker stopped by the weak gate's invariant still reports them.
+                WeakGate::NotEvaluated | WeakGate::Binding(_) => counts[9] != 0 || counts[11] != 0,
+                WeakGate::Classified => false,
+                WeakGate::AbsentWeakUse => counts[10] == 0,
+            }
         {
             return None;
         }
@@ -314,6 +427,7 @@ impl Record {
             cleanup_failed: bytes[9] != 0,
             providers,
             attribute_gate,
+            weak_gate,
             counts,
         })
     }
@@ -414,9 +528,10 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         weak_blocked,
     ] = record.counts;
     let attribute_gate = record.attribute_gate.label();
+    let weak_gate = record.weak_gate.label();
     let providers = if record.providers { "manifest" } else { "none" };
     println!(
-        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
+        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_gate":"{weak_gate}","weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
         record.cleanup_failed,
     );
     ExitCode::from(3)
@@ -432,6 +547,7 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
         cleanup_failed: false,
         providers: manifest.is_some(),
         attribute_gate: AttributeGate::NotEvaluated,
+        weak_gate: WeakGate::NotEvaluated,
         counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
     if let Err(reason) = attempt(manifest, paths, &mut record) {
@@ -611,8 +727,6 @@ fn attempt(
             _ => summarize(&report, &NoServices, &()),
         };
         record_summary(record, summary);
-        // From the summary, so it stays consistent with the unresolved count.
-        record.counts[10] = summary.absent_weak_symbols as u64;
         // Attribute and weak gates use the link's own classifiers but do not
         // depend on dependency coverage, so they are reported even when an
         // earlier gate refuses the link below.
@@ -623,16 +737,7 @@ fn attempt(
             }
             Err(refusal) => record.attribute_gate = AttributeGate::Refused(refusal.error),
         }
-        if let Ok(bindings) = BindingPlan::strict_diagnostic(&report) {
-            let weak = bindings.weak_summary();
-            let catalog = summary.weak_resolver_symbols;
-            record.counts[9] = (weak.definitions + weak.candidates + catalog) as u64;
-            // Catalog-bound weak rows are a subset of the strictly blocked ones.
-            record.counts[11] = weak
-                .blocked
-                .checked_sub(catalog)
-                .ok_or(Reason::PreflightInvariant)? as u64;
-        }
+        record_weak(record, BindingPlan::strict_diagnostic(&report), &summary)?;
     }
     match catalog {
         None => finish(plan.link_diagnostic(Default::default()), record),
@@ -656,6 +761,7 @@ mod tests {
             cleanup_failed: false,
             providers,
             attribute_gate: AttributeGate::Admitted,
+            weak_gate: WeakGate::Classified,
             counts: if providers {
                 [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2]
             } else {
@@ -687,7 +793,9 @@ mod tests {
             (11, 0),
             (11, 2),
             (12, 1),
-            (15, 1),
+            (14, 1),
+            // Unknown weak gate code.
+            (15, 5),
             (16, 0),
             (16, 17),
             (31, 255),
@@ -719,6 +827,7 @@ mod tests {
             cleanup_failed: false,
             providers: true,
             attribute_gate: AttributeGate::Admitted,
+            weak_gate: WeakGate::Classified,
             counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0],
         };
         let over = Record {
@@ -754,6 +863,51 @@ mod tests {
         refused.counts[3] = 0;
         refused.counts[8] = 0;
         assert!(Record::decode(&refused.encode()).is_none());
+        // Every weak gate code round-trips; counts must match the gate.
+        assert_eq!(WeakGate::from_code(WeakGate::ALL.len() as u8), None);
+        for gate in WeakGate::ALL {
+            assert_eq!(WeakGate::from_code(gate.code()), Some(gate));
+            let mut record = record(true);
+            record.weak_gate = gate;
+            // `record` has bound and blocked weak rows but none proven absent.
+            let consistent = gate == WeakGate::Classified;
+            assert_eq!(
+                Record::decode(&record.encode()).is_some(),
+                consistent,
+                "{gate:?}"
+            );
+            record.counts[9] = 0;
+            record.counts[11] = 0;
+            let consistent = !matches!(gate, WeakGate::AbsentWeakUse);
+            assert_eq!(
+                Record::decode(&record.encode()).as_ref() == Some(&record),
+                consistent,
+                "{gate:?}"
+            );
+            // Proven-absent rows come from the summary and are valid with
+            // every gate.
+            record.counts[4] = 1;
+            record.counts[10] = 1;
+            assert_eq!(
+                Record::decode(&record.encode()).as_ref(),
+                Some(&record),
+                "{gate:?}"
+            );
+            // Either unknown count alone breaks a gate that did not classify.
+            for index in [9, 11] {
+                let mut one = Record {
+                    counts: record.counts,
+                    ..record
+                };
+                one.counts[index] = 1;
+                let consistent = matches!(gate, WeakGate::Classified | WeakGate::AbsentWeakUse);
+                assert_eq!(
+                    Record::decode(&one.encode()).is_some(),
+                    consistent,
+                    "{gate:?} {index}"
+                );
+            }
+        }
         assert!(Record::decode(&good[..RECORD_BYTES - 1]).is_none());
         assert!(Record::decode(&[good.as_slice(), b"extra"].concat()).is_none());
         // The previous 80-byte version is refused rather than misread.
@@ -766,6 +920,117 @@ mod tests {
         old[..8].copy_from_slice(b"NWSTART1");
         old[16] = 1;
         assert!(Record::decode(&old).is_none());
+    }
+    /// One report with one weak function reference whose exact scope the
+    /// supplied companion proves absent, used by `relocs`.
+    fn absent_weak(relocs: Vec<(u32, u32)>) -> Vec<Vec<u8>> {
+        use nw_loader::container::test_fixtures::{Spec, pair};
+        let mut main = Spec::importer();
+        main.attrs.clear();
+        main.symbols[0].binding = 2;
+        main.relocs = relocs;
+        let mut provider = Spec::provider();
+        provider.symbols[0].name = b"ZBCDEFGHIJK#B#C".to_vec();
+        pair(&main, &provider)
+    }
+    /// The gate for `buffers`, with the strict plan replaced by `refusal`.
+    fn gate_for(
+        buffers: &[Vec<u8>],
+        refusal: Option<binding::Error>,
+        adjust: impl FnOnce(&mut Summary),
+    ) -> Result<(WeakGate, u64, u64), Reason> {
+        let plan = nw_loader::container::test_fixtures::checked(buffers);
+        let report = LinkageReport::new(&plan, Default::default()).unwrap();
+        let mut summary = summarize(&report, &NoServices, &());
+        adjust(&mut summary);
+        let strict = match refusal {
+            Some(error) => Err(error),
+            None => BindingPlan::strict_diagnostic(&report),
+        };
+        weak_gate(strict, &summary)
+    }
+    #[test]
+    fn weak_gate_reports_refusals_instead_of_zero_rows() {
+        let buffers = absent_weak(vec![(6, 1), (7, 1)]);
+        let strict = None;
+        assert_eq!(
+            gate_for(&buffers, strict, |_| {}),
+            Ok((WeakGate::Classified, 0, 0))
+        );
+        // A strict-plan refusal is its own typed gate with unknown counts, for
+        // every refusal kind; a record carrying it says so, not "no weak rows".
+        for error in [binding::Error::Limit, binding::Error::Allocation] {
+            let (gate, bound, blocked) = gate_for(&buffers, Some(error), |_| {}).unwrap();
+            assert_eq!((gate, bound, blocked), (WeakGate::Binding(error), 0, 0));
+            assert_ne!(gate.label(), WeakGate::Classified.label());
+            assert_ne!(gate.label(), WeakGate::NotEvaluated.label());
+            let mut record = record(true);
+            record.weak_gate = gate;
+            record.counts[9] = bound;
+            record.counts[11] = blocked;
+            assert_eq!(Record::decode(&record.encode()), Some(record));
+        }
+        // An absent weak use the link refuses is reported before any link.
+        // Inspection admits no other kind for a function symbol, so a nonzero
+        // addend is the only refused use that can reach the gate.
+        for (kind, addend) in [(1, 8), (6, 1), (7, -1), (1, i64::MIN)] {
+            let mut main = nw_loader::container::test_fixtures::Spec::importer();
+            main.attrs.clear();
+            main.symbols[0].binding = 2;
+            main.relocs = vec![(6, 1), (kind, 1)];
+            let mut provider = nw_loader::container::test_fixtures::Spec::provider();
+            provider.symbols[0].name = b"ZBCDEFGHIJK#B#C".to_vec();
+            let buffers = vec![
+                nw_loader::container::test_fixtures::bytes_with_addends(
+                    &main,
+                    Role::Main,
+                    &[0, addend],
+                    0,
+                ),
+                nw_loader::container::test_fixtures::bytes(&provider, Role::Shared),
+            ];
+            assert_eq!(
+                gate_for(&buffers, strict, |_| {}),
+                Ok((WeakGate::AbsentWeakUse, 0, 0)),
+                "{kind} {addend}"
+            );
+        }
+        // The strict plan and the summary must agree on proven-absent rows, and
+        // catalog-bound weak rows cannot exceed the strictly blocked ones.
+        assert_eq!(
+            gate_for(&buffers, strict, |s| s.absent_weak_symbols = 0),
+            Err(Reason::PreflightInvariant)
+        );
+        assert_eq!(
+            gate_for(&buffers, strict, |s| s.weak_resolver_symbols = 1),
+            Err(Reason::PreflightInvariant)
+        );
+        // A worker stopped by that invariant still writes a record the parent
+        // decodes, with the proven-absent row accounted and the gate unevaluated.
+        let plan = nw_loader::container::test_fixtures::checked(&buffers);
+        let report = LinkageReport::new(&plan, Default::default()).unwrap();
+        let mut summary = summarize(&report, &NoServices, &());
+        summary.weak_resolver_symbols = 1;
+        let mut record = Record {
+            reason: Reason::PreflightInvariant,
+            cleanup_failed: false,
+            providers: false,
+            attribute_gate: AttributeGate::NotEvaluated,
+            weak_gate: WeakGate::NotEvaluated,
+            counts: [2, 1024, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        };
+        record_summary(&mut record, summary);
+        assert_eq!(
+            record_weak(
+                &mut record,
+                BindingPlan::strict_diagnostic(&report),
+                &summary
+            ),
+            Err(Reason::PreflightInvariant)
+        );
+        assert_eq!(record.counts[10], 1);
+        assert_eq!(record.weak_gate, WeakGate::NotEvaluated);
+        assert_eq!(Record::decode(&record.encode()), Some(record));
     }
     #[test]
     fn only_a_leading_flag_with_a_value_selects_a_manifest() {

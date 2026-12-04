@@ -344,3 +344,133 @@ fn resolver_implementing_a_proven_absent_identity_conflicts() {
         Error::Services(services::Error::Conflict)
     );
 }
+
+/// The gate's absent-weak use check for `a` beside the scope-only provider.
+fn absent_uses(a: &Spec, addends: &[i64]) -> Result<usize, patches::Error> {
+    let buffers = vec![
+        bytes_with_addends(a, Role::Main, addends, 0),
+        bytes(&scope_only(), Role::Shared),
+    ];
+    let plan = checked(&buffers);
+    let report = LinkageReport::new(&plan, Default::default()).unwrap();
+    let bindings = BindingPlan::strict_diagnostic(&report).unwrap();
+    patches::check_absent_weak_uses(&bindings)
+}
+
+#[test]
+fn absent_weak_use_check_matches_the_link_without_needing_other_rows_resolved() {
+    // The same admission as the patch plan, for every admitted kind and addend
+    // sign, and one use per relocation.
+    for kind in [1u32, 6, 7] {
+        let a = importer(2, 2, vec![(kind, 1)]);
+        for addend in [0i64, 8, -1, i64::MIN, i64::MAX] {
+            let check = absent_uses(&a, &[addend]);
+            let linked = link(&a, &[addend]);
+            match linked {
+                Ok(_) => assert_eq!(check, Ok(1), "{kind} {addend}"),
+                Err(Error::Patches(e)) => {
+                    assert_eq!(e, patches::Error::AbsentWeakUse, "{kind} {addend}");
+                    assert_eq!(check, Err(e), "{kind} {addend}");
+                }
+                Err(e) => panic!("{kind} {addend}: {e:?}"),
+            }
+        }
+    }
+    let a = importer(2, 2, vec![(6, 1), (7, 1)]);
+    assert_eq!(absent_uses(&a, &[]), Ok(2));
+    // The second use is refused even though the first is admitted.
+    assert_eq!(absent_uses(&a, &[0, 8]), Err(patches::Error::AbsentWeakUse));
+    // No absent row, no use: a strong or unproven weak reference is not checked
+    // here; the patch plan refuses it as unresolved.
+    assert_eq!(absent_uses(&importer(1, 2, vec![(6, 1)]), &[8]), Ok(0));
+    assert_eq!(absent_uses(&importer(2, 1, vec![(6, 1)]), &[8]), Ok(0));
+    // A missing strong reference beside the absent weak one stops the patch
+    // plan before any absent-weak use is examined; the check still reports the
+    // refused use, independently of that unresolved row.
+    let mut a = importer(2, 2, vec![(6, 1), (6, 2)]);
+    let mut strong = Sym::import();
+    strong.name = b"YBCDEFGHIJK#B#C".to_vec();
+    a.symbols.push(strong);
+    assert_eq!(absent_uses(&a, &[8, 0]), Err(patches::Error::AbsentWeakUse));
+    assert_eq!(absent_uses(&a, &[0, 8]), Ok(1));
+    assert_eq!(
+        link(&a, &[8, 0]),
+        Err(Error::Patches(patches::Error::UnresolvedSymbol))
+    );
+    // A companion's uses are found through its own symbol offset, after a main
+    // module whose symbol table is not empty and has no absent row.
+    let user = importer(2, 2, vec![(6, 1), (7, 1)]);
+    let mut main = scope_only();
+    let mut other = Sym::export();
+    other.name = b"XBCDEFGHIJK#B#C".to_vec();
+    main.symbols.push(other);
+    for (addends, expected) in [
+        (&[0i64, 0][..], Ok(2)),
+        (&[0, 8][..], Err(patches::Error::AbsentWeakUse)),
+    ] {
+        let buffers = vec![
+            bytes(&main, Role::Main),
+            bytes_with_addends(&user, Role::Shared, addends, 0),
+        ];
+        let plan = checked(&buffers);
+        assert!(plan.modules()[0].metadata().symbols().len() > 1);
+        let report = LinkageReport::new(&plan, Default::default()).unwrap();
+        let bindings = BindingPlan::strict_diagnostic(&report).unwrap();
+        let first = plan.modules()[0].metadata().symbols().len();
+        assert_eq!(bindings.resolutions()[first + 1], Resolution::AbsentWeak);
+        assert_eq!(patches::check_absent_weak_uses(&bindings), expected);
+    }
+}
+
+/// Links `a` (main) and `b` (companion) and returns the word written at the
+/// first relocation target of `module`, which starts as a sentinel.
+fn written(a: &Spec, b: &Spec, module: usize) -> u64 {
+    let buffers = vec![
+        bytes_with_addends(a, Role::Main, &[], SENTINEL),
+        bytes_with_addends(b, Role::Shared, &[], SENTINEL),
+    ];
+    let plan = checked(&buffers);
+    let m = &plan.modules()[module];
+    let target = m.layout().placement().bias + m.metadata().relocations()[0].target;
+    let image = plan.link_diagnostic(Limits::default()).unwrap();
+    let mut word = [0; 8];
+    image
+        .memory()
+        .read_exact(GuestVa(target), &mut word)
+        .unwrap();
+    image.close().unwrap();
+    u64::from_le_bytes(word)
+}
+
+#[test]
+fn bound_weak_rows_write_their_definition_address() {
+    let provider_address = |b: &Spec| {
+        let buffers = pair(&importer(1, 2, vec![]), b);
+        let plan = checked(&buffers);
+        plan.modules()[1].layout().placement().bias + b.symbols[0].value
+    };
+    // A strong or weak reference bound to a global or weak protected candidate
+    // writes the candidate's biased address through GLOB_DAT and JUMP_SLOT.
+    for reference in [1u8, 2] {
+        for (binding, visibility) in [(1u8, 0u8), (2, 3)] {
+            for kind in [6u32, 7] {
+                let a = importer(reference, 2, vec![(kind, 1)]);
+                let mut b = Spec::provider();
+                b.symbols[0].binding = binding;
+                b.symbols[0].visibility = visibility;
+                assert_eq!(
+                    written(&a, &b, 0),
+                    provider_address(&b),
+                    "{reference} {binding} {visibility} {kind}"
+                );
+            }
+        }
+    }
+    // A module's own reference to its protected weak definition binds to it.
+    let a = importer(1, 2, vec![]);
+    let mut b = Spec::provider();
+    b.symbols[0].binding = 2;
+    b.symbols[0].visibility = 3;
+    b.relocs = vec![(1, 1)];
+    assert_eq!(written(&a, &b, 1), provider_address(&b));
+}

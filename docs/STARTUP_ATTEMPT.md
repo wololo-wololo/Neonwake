@@ -65,10 +65,15 @@ reported by the link as `services-refused`.
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
 112-byte `NWSTART3` record with checked codes, a provider flag matching the request,
-an attribute gate code and bounded, mutually consistent counts (for example,
+an attribute gate code in byte 11, a weak gate code in byte 15 (previously
+reserved zero) and bounded, mutually consistent counts (for example,
 uncovered records never exceed missing ones, preflight weak rows never exceed the
-unresolved, catalog-bound and proven-absent rows together, and admitted attribute
-records equal raw ones exactly when the gate is `admitted`). It never echoes arbitrary worker
+unresolved, catalog-bound and proven-absent rows together, admitted attribute
+records equal raw ones exactly when the gate is `admitted`, and weak bound and
+blocked counts are zero unless the strict plan was evaluated, that is, unless the
+weak gate is `classified` or `absent-weak-use`). The record
+passes only from the worker to its own parent, which is the same executable, so
+the weak gate keeps the 112-byte `NWSTART3` size and version. It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
 aggregate counts, provider mode (`none` or `manifest`), cleanup result and
 explicit zero guest instructions. Names,
@@ -88,11 +93,21 @@ symbol is catalog-bound. Counts stay zero for a phase that was not reached.
 The [attribute and weak policy](ATTRIBUTE_WEAK_POLICY.md) is reported from the
 link's own classifiers, independently of the dependency gate: `attribute_gate`
 (`admitted`, `not-evaluated` or the first refusal code), `admitted_attribute_records`,
-`weak_bound_records` (weak definitions, weak-involved exact candidates and
-catalog-bound weak references), `weak_absent_records` (proven-absent weak
-functions resolving to zero) and `weak_blocked_records` (weak rows still refused).
-A link that passes the dependency gate and then refuses an attribute reports
-reason `attributes-refused`.
+`weak_gate`, `weak_bound_records` (weak definitions, weak-involved exact
+candidates and catalog-bound weak references), `weak_absent_records`
+(proven-absent weak functions resolving to zero) and `weak_blocked_records` (weak
+rows still refused). `weak_gate` is `classified` when the strict binding plan
+classified every row and every relocation use of a proven-absent weak symbol is
+one the link admits; `absent-weak-use` when such a use would be refused (the
+counts are kept); `weak-binding-limit` or `weak-binding-allocation` when the
+strict plan itself refused, with bound and blocked counts unknown and reported as
+zero; and `not-evaluated` when an earlier phase stopped. A refused weak
+classification is therefore never read as "no weak rows". The worker refuses
+with `linkage-invariant` if the strict plan and the coverage summary disagree on
+proven-absent rows; the proven-absent count itself comes from the coverage
+summary and is reported with every gate, so that record still decodes. A link that passes the dependency gate and then refuses an
+attribute reports reason `attributes-refused`; one that refuses an absent-weak
+use reports `patches-refused`.
 
 ## Work and memory bounds
 
