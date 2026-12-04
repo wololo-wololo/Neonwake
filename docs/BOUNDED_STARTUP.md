@@ -101,8 +101,10 @@ a console would stop:
 1. Catalog from the manifest, or an empty catalog. Runtime data objects use
    host-generated stack-guard entropy and the same neutral `argv[0] = "main"`
    supplied to the guest entry for the process-name object.
-2. Inputs read with the existing bounds; diagnostic 4 GiB placements; 64 MiB
-   explicit memory headroom for the pool.
+2. Inputs read with the existing bounds; diagnostic 4 GiB placements; 1,728 MiB
+   explicit runtime headroom: the 1,536 MiB direct budget, the 64 MiB flexible
+   budget at its held factor of 2, and 64 MiB for the pool's stacks and TLS
+   blocks ([startup ownership](STARTUP_OWNERSHIP.md)).
 3. Dependency edges for the initializer graph: only `DT_NEEDED` and newer
    module-import declarations with exactly one supplied candidate module other
    than the declaring one. Deferred dependencies have no module and no edge.

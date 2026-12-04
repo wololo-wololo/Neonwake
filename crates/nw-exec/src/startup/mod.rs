@@ -426,10 +426,6 @@ impl<'a> StartupOwner<'a> {
             return Err(crate::Error::Range);
         }
         let address = GuestVa(parameter.range().start().0 + offset);
-        let mapping_error = |error| match error {
-            nw_memory::Error::StaleMapping => crate::Error::StaleCapability,
-            error => error.into(),
-        };
         let Some(coordinator) = &self.coordinator else {
             // The mapping read lease excludes replacements through all aliases.
             let lease = self
@@ -611,4 +607,13 @@ fn release(pool: Option<Arc<Mutex<ThreadPool>>>, image: LinkedImage<'_>) -> Clea
     }
     cleanup.storage = image.close().err();
     cleanup
+}
+
+/// A capability's mapping lookup: a replaced or unmapped view is a stale
+/// capability; every other memory error keeps its own meaning.
+pub(crate) fn mapping_error(error: nw_memory::Error) -> crate::Error {
+    match error {
+        nw_memory::Error::StaleMapping => crate::Error::StaleCapability,
+        error => error.into(),
+    }
 }

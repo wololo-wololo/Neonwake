@@ -42,6 +42,14 @@ const STOP_BASE: u64 = 0x2000_0000;
 /// Catalog data storage, above the entire 64 MiB deferred-stop range and
 /// below the thread pool. Kept separate from startup-check's object layout.
 const OBJECT_BASE: u64 = 0x3000_0000;
+// The largest deferred-stop region ends at or below the object region, and
+// the largest object region ends at or below the pool, for every input.
+const _: () = assert!(
+    STOP_BASE + MAX_DEFERRED_ENTRIES * nw_loader::container::binding::DEFERRED_STRIDE
+        <= OBJECT_BASE
+        && OBJECT_BASE + nw_loader::container::sparse::linked::services::MAX_OBJECT_BYTES
+            <= POOL_BASE
+);
 /// Persistent runtime state, outside the pool and all module slots.
 const RUNTIME_BASE: u64 = 0x5000_0000;
 /// Explicit virtual-memory arena; linking rejects any image overlap.
@@ -57,7 +65,8 @@ const POOL_RESERVED: u64 = 256 << 20;
 const POOL_SLOTS: usize = 4;
 const STACK_BYTES: u64 = 1 << 20;
 const GUARD_BYTES: u64 = LAYOUT_PAGE;
-/// Explicit later-allocation capacity for the pool's stacks and TLS blocks.
+/// Explicit later-allocation capacity: the VM direct budget, the flexible
+/// budget at its held factor, and 64 MiB for the pool's stacks and TLS blocks.
 const HEADROOM: usize = (VM_DIRECT_BYTES
     + VM_FLEXIBLE_BYTES * nw_exec::services::vm::FLEXIBLE_HELD_FACTOR
     + (64 << 20)) as usize;

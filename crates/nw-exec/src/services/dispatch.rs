@@ -2414,6 +2414,14 @@ impl Dispatcher {
         self.arguments = block;
     }
 
+    /// The start of the process parameter envelope the getter answers, for
+    /// inspection. O(1).
+    pub fn process_parameters(&self) -> Option<GuestVa> {
+        self.process_parameters
+            .as_ref()
+            .map(|(_, _, range)| range.start())
+    }
+
     /// The session binds resolver authority from the exact GuestThread it just
     /// attached/adopted, before launching it. External drivers do not gain it
     /// merely by supplying a participant id and an errno address.
@@ -2914,10 +2922,7 @@ impl Dispatcher {
             Service::HeapTraceInfo => {
                 let (memory, mapping) = self.heap_trace.as_ref().ok_or(Error::UnsupportedProfile)?;
                 access.check_memory(memory)?;
-                memory.protection(*mapping).map_err(|error| match error {
-                    nw_memory::Error::StaleMapping => Error::StaleCapability,
-                    error => error.into(),
-                })?;
+                memory.protection(*mapping).map_err(crate::startup::mapping_error)?;
                 let base = mapping.range().start();
                 access.check(base, 8 + 64 * 8, true)?;
                 let out = (int(&args, 0)? as u64).checked_add(12).ok_or(Error::Range)?;
@@ -2939,10 +2944,7 @@ impl Dispatcher {
             Service::ProcessParameters => {
                 let (memory, mapping, range) = self.process_parameters.as_ref().ok_or(Error::UnsupportedProfile)?;
                 access.check_memory(memory)?;
-                memory.protection(*mapping).map_err(|error| match error {
-                    nw_memory::Error::StaleMapping => Error::StaleCapability,
-                    error => error.into(),
-                })?;
+                memory.protection(*mapping).map_err(crate::startup::mapping_error)?;
                 access.check(range.start(), range.len() as usize, false)?;
                 Ok(Ok(range.start().0))
             }

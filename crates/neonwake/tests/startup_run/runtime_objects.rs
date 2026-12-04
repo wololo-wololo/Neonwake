@@ -119,10 +119,11 @@ fn process_parameter_getter_returns_the_admitted_envelope_and_refuses_absence() 
             manifest.0.as_os_str(),
             input.0.as_os_str(),
         ]);
+        // Absent, the getter stops the session instead of answering null.
         let expected = if present {
-            r#""class":"entry-returned""#
+            r#""stage":"run","class":"entry-returned""#
         } else {
-            r#""reason":"unsupported-profile""#
+            r#""stage":"run","class":"execution-stop","reason":"unsupported-profile""#
         };
         assert!(text.contains(expected), "{text}");
         assert!(
@@ -203,6 +204,71 @@ fn heap_trace_state_is_persistent_writable_and_cleaned_up() {
         input.0.as_os_str(),
     ]);
     assert!(text.contains(r#""class":"entry-returned""#), "{text}");
+    assert!(
+        text.contains(r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#),
+        "{text}"
+    );
+}
+
+/// The process envelope's prefix after its size word: raw magic, revision
+/// and SDK words, never interpreted by the run.
+const ENVELOPE_HEAD: [u8; 16] = [0xa5; 16];
+
+/// A process parameter envelope of 24 bytes (size word and prefix), placed
+/// immediately before the relocation targets by the shared fixture builder.
+fn envelope_extras(code: Vec<u8>) -> Extras {
+    Extras {
+        code,
+        envelope: Some(nw_loader::container::test_fixtures::Envelope {
+            kind: 0x6100_0001,
+            head: ENVELOPE_HEAD.to_vec(),
+            fields: 0,
+            extra: 0,
+            repeat: 0,
+        }),
+        ..Default::default()
+    }
+}
+
+/// `sub rsp,8; mov rcx,slot; mov rax,[rcx]; call rax; add rsp,8;
+/// mov rcx,expected; cmp rax,rcx; je ret; ud2; ret`: returns only when the
+/// function through `slot` answers `expected`.
+fn call_expecting(slot: u64, expected: u64) -> Vec<u8> {
+    let mut c = call(slot);
+    c.pop();
+    c.extend_from_slice(&[0x48, 0xb9]);
+    c.extend_from_slice(&expected.to_le_bytes());
+    c.extend_from_slice(&[0x48, 0x39, 0xc8, 0x74, 0x02, 0x0f, 0x0b, 0xc3]);
+    c
+}
+
+const GETTER: &[u8] = b"service ProcessParameters module 0x102 library 0x7 ABCDEFGHIJK
+module module 0x102
+";
+
+#[test]
+fn guest_code_reads_the_admitted_process_envelope_through_the_run() {
+    // The code length is fixed, so a probe locates the slot and envelope.
+    let slot = import_slots(&spec(), &envelope_extras(call_expecting(0, 0)))[0];
+    let envelope = slot - 8 - ENVELOPE_HEAD.len() as u64;
+    let input = Temp::new(&bytes_with(
+        &spec(),
+        Role::Main,
+        &[],
+        &envelope_extras(call_expecting(slot, envelope)),
+    ));
+    let manifest = Temp::new(GETTER);
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--providers".as_ref(),
+        manifest.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    assert!(
+        text.contains(r#""stage":"run","class":"entry-returned""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""catalog_services":1,"#), "{text}");
     assert!(
         text.contains(r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#),
         "{text}"
