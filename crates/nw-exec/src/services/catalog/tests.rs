@@ -436,8 +436,8 @@ fn gpu_services_form_display_submission_and_command_families() {
         members(GpuSubmitDraw),
         [GpuSubmitDraw, GpuSubmitCompute, GpuDebugRegister]
     );
-    // The command-buffer builders are a library of their own; the other
-    // builder calls, the compute ones among them, have no service yet.
+    // The command-buffer builders, draw and compute, are a library of their
+    // own; the other builder calls have no service yet.
     assert_eq!(
         members(GpuCommandFlip),
         [
@@ -446,7 +446,9 @@ fn gpu_services_form_display_submission_and_command_families() {
             GpuCommandEvent,
             GpuCommandNop,
             GpuCommandStall,
-            GpuCommandSetNop
+            GpuCommandSetNop,
+            GpuCommandComputeEvent,
+            GpuCommandComputeAcquire
         ]
     );
 }

@@ -18,6 +18,9 @@
 //!   event index the hardware requires for it, in AMD's public layout.
 //! - **Stall**: a `PFP_SYNC_ME`, which holds the prefetch parser until the
 //!   micro engine catches up.
+//! - **Acquire**: an `ACQUIRE_MEM` in its RDNA form ([`acquire`]) whose
+//!   `GCR_CNTL` is the call's cache actions ([`ACQUIRE_CACHE`]) and whose
+//!   coherence range is the call's, or all of memory.
 //! - **Padding**: type-3 `NOP`s ([`nops`]), at most [`MAX_NOP_DWORDS`] each,
 //!   or the one-dword NOP for a single dword.
 
@@ -110,6 +113,85 @@ pub fn event(event: u32) -> Option<[u32; EVENT_DWORDS]> {
 /// The `PFP_SYNC_ME` packet: its one payload dword is reserved (0).
 pub const STALL: [u32; 2] = [pm4::make_unchecked(2, op::PFP_SYNC_ME, 0), 0];
 
+/// GFX10 `GCR_CNTL` field values (AMD's public register layout, Mesa's
+/// `S_586_*`): the cache actions an acquire may carry.
+pub mod gcr {
+    /// `GL1_RANGE` = 2: act on the coherence range only.
+    pub const GL1_RANGE: u32 = 2 << 2;
+    pub const GLM_INV: u32 = 1 << 5;
+    pub const GLK_INV: u32 = 1 << 7;
+    pub const GLV_INV: u32 = 1 << 8;
+    pub const GL1_INV: u32 = 1 << 9;
+    /// `GL2_RANGE` = 2: act on the coherence range only.
+    pub const GL2_RANGE: u32 = 2 << 11;
+    pub const GL2_INV: u32 = 1 << 14;
+    pub const GL2_WB: u32 = 1 << 15;
+    /// `SEQ` = 2: the actions in reverse order.
+    pub const SEQ_REVERSE: u32 = 2 << 16;
+}
+
+/// The `GCR_CNTL` bits an acquire may set: invalidations and write-backs
+/// of the shader caches, their range-only forms and their reverse order.
+/// The executor honours each as part of one full memory barrier in command
+/// order, a superset of any of them; every other bit (discards, unsequenced
+/// or physical-address forms, reserved bits) is refused.
+pub const ACQUIRE_CACHE: u32 = gcr::GL1_RANGE
+    | gcr::GLM_INV
+    | gcr::GLK_INV
+    | gcr::GLV_INV
+    | gcr::GL1_INV
+    | gcr::GL2_RANGE
+    | gcr::GL2_INV
+    | gcr::GL2_WB
+    | gcr::SEQ_REVERSE;
+/// The poll interval an acquire call passes, written unchanged. It only
+/// paces the command processor's coherence polling.
+pub const ACQUIRE_POLL: u32 = 0x190;
+/// Dwords of an `ACQUIRE_MEM` packet, header included.
+pub const ACQUIRE_DWORDS: usize = 8;
+/// The coherence range that covers all of memory (size, size high, base,
+/// base high, in 256-byte units), as Mesa's gfx10 barriers write it.
+pub const WHOLE_MEMORY: [u32; 4] = [u32::MAX, 0xFF_FFFF, 0, 0];
+/// Exclusive end of the 48-bit packet address space, in 256-byte units.
+pub const ADDRESS_END_256: u64 = 1 << 40;
+
+/// The `ACQUIRE_MEM` packet for cache actions `cache` over `size` bytes at
+/// `base`, or over all of memory when both are 0; `None` for an action
+/// outside [`ACQUIRE_CACHE`], an empty range at a non-zero base, or a range
+/// past the 48-bit address space. A range is widened to whole 256-byte
+/// units, the packet's granularity. Payload: coherence control (0), size
+/// (2), base (2), [`ACQUIRE_POLL`] and `GCR_CNTL`. O(1).
+pub fn acquire(cache: u32, base: u64, size: u64) -> Option<[u32; ACQUIRE_DWORDS]> {
+    if cache & !ACQUIRE_CACHE != 0 {
+        return None;
+    }
+    let [size_lo, size_hi, base_lo, base_hi] = if (base, size) == (0, 0) {
+        WHOLE_MEMORY
+    } else {
+        let end = base.checked_add(size).filter(|_| size != 0)?.div_ceil(256);
+        if end > ADDRESS_END_256 {
+            return None;
+        }
+        let (start, units) = (base / 256, end - base / 256);
+        [
+            units as u32,
+            (units >> 32) as u32,
+            start as u32,
+            (start >> 32) as u32,
+        ]
+    };
+    Some([
+        pm4::make_unchecked(ACQUIRE_DWORDS as u32, op::ACQUIRE_MEM, 0),
+        0,
+        size_lo,
+        size_hi,
+        base_lo,
+        base_hi,
+        ACQUIRE_POLL,
+        cache,
+    ])
+}
+
 /// The NOPs that fill exactly `dwords` dwords, as `(dword offset, NOP
 /// header)`: [`MAX_NOP_DWORDS`]-dword NOPs, then one for the rest (the
 /// one-dword NOP for a single dword). Nothing for 0. O(dwords /
@@ -169,6 +251,44 @@ mod tests {
     fn the_stall_is_a_pfp_sync_me() {
         let header = type3_header(2, op::PFP_SYNC_ME, 0, false, false).unwrap();
         assert_eq!(STALL, [header, 0]);
+    }
+
+    #[test]
+    fn acquires_carry_their_cache_actions_and_range() {
+        // Written out, not derived from the constants.
+        let header = type3_header(8, op::ACQUIRE_MEM, 0, false, false).unwrap();
+        assert_eq!(header, 0xC006_5800);
+        let whole = |cache| [header, 0, u32::MAX, 0xFF_FFFF, 0, 0, 0x190, cache];
+        for cache in [0, 0x200, 0x280, 0x300, 0x380, 0x2_0380 | 0x20, 0x2_D3A8] {
+            assert_eq!(acquire(cache, 0, 0), Some(whole(cache)), "{cache:#x}");
+        }
+        // A range widens to whole 256-byte units.
+        assert_eq!(
+            acquire(0x2_D388, 0x1234_5680, 0x100),
+            Some([header, 0, 2, 0, 0x12_3456, 0, 0x190, 0x2_D388])
+        );
+        assert_eq!(
+            acquire(0x200, 0x100, 0x100),
+            Some([header, 0, 1, 0, 1, 0, 0x190, 0x200])
+        );
+        // A range from 0, and one ending exactly at the 48-bit end.
+        assert_eq!(
+            acquire(0x200, 0, 1),
+            Some([header, 0, 1, 0, 0, 0, 0x190, 0x200])
+        );
+        let top = (1u64 << 48) - 0x200;
+        assert_eq!(
+            acquire(0x200, top, 0x200),
+            Some([header, 0, 2, 0, 0xFFFF_FFFE, 0xFF, 0x190, 0x200])
+        );
+        // Every bit outside the set, an empty range at a non-zero base, a
+        // range past the address space, and one that wraps.
+        for bit in (0..32).map(|b| 1u32 << b).filter(|b| b & 0x2_D3A8 == 0) {
+            assert_eq!(acquire(0x200 | bit, 0, 0), None, "{bit:#x}");
+        }
+        assert_eq!(acquire(0x200, 0x100, 0), None);
+        assert_eq!(acquire(0x200, top, 0x201), None);
+        assert_eq!(acquire(0x200, u64::MAX, 2), None);
     }
 
     #[test]

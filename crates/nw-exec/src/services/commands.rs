@@ -35,7 +35,10 @@ use super::marshal::checked;
 use super::{Signature, decode};
 use crate::Error;
 use crate::coordinator::{MemoryPort, Request, ServiceAccess};
-use nw_gpu::builder::{EVENT_DWORDS, FLIP_DWORDS, Flip, NOP_FIRST, STALL, event, nops};
+use nw_gpu::builder::{
+    ACQUIRE_DWORDS, ACQUIRE_POLL, CS_PARTIAL_FLUSH, EVENT_DWORDS, FLIP_DWORDS, Flip, NOP_FIRST,
+    STALL, acquire, event, nops,
+};
 use nw_memory::GuestVa;
 
 /// Byte offset of the cursor in the command-buffer object, the only field
@@ -47,12 +50,14 @@ const FIELDS: usize = COMMAND_BUFFER_LEN as usize / 8;
 const _: () = assert!(FIELDS * 8 == COMMAND_BUFFER_LEN as usize && FIELDS == 7);
 
 /// Dwords of the longest fixed packet a builder appends.
-const MAX_DWORDS: usize = if FLIP_DWORDS > EVENT_DWORDS {
-    FLIP_DWORDS
-} else {
-    EVENT_DWORDS
-};
-const _: () = assert!(STALL.len() <= MAX_DWORDS);
+const MAX_DWORDS: usize = max(
+    max(FLIP_DWORDS, EVENT_DWORDS),
+    max(ACQUIRE_DWORDS, STALL.len()),
+);
+
+const fn max(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
 
 /// What a builder writes.
 enum Packet {
@@ -135,6 +140,24 @@ pub(super) fn serve<P: MemoryPort>(
                 return Err(Error::UnsupportedProfile);
             }
             Packet::words(&event(int(&args, 1)? as u32).ok_or(Error::UnsupportedProfile)?)
+        }
+        // The compute command buffer has the same object; its event is the
+        // compute partial flush, and its acquire carries the call's cache
+        // actions and range (`nw_gpu::builder::acquire`).
+        Service::GpuCommandComputeEvent => {
+            if (int(&args, 1)?, int(&args, 2)?) != (i64::from(CS_PARTIAL_FLUSH), 0) {
+                return Err(Error::UnsupportedProfile);
+            }
+            Packet::words(&event(CS_PARTIAL_FLUSH).ok_or(Error::Host)?)
+        }
+        Service::GpuCommandComputeAcquire => {
+            if int(&args, 4)? != i64::from(ACQUIRE_POLL) {
+                return Err(Error::UnsupportedProfile);
+            }
+            let (cache, base, size) = (int(&args, 1)? as u32, int(&args, 2)?, int(&args, 3)?);
+            Packet::words(
+                &acquire(cache, base as u64, size as u64).ok_or(Error::UnsupportedProfile)?,
+            )
         }
         Service::GpuCommandStall => Packet::words(&STALL),
         Service::GpuCommandNop => Packet::Nops(int(&args, 1)? as u32),

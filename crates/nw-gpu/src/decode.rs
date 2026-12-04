@@ -277,7 +277,9 @@ pub enum Op {
     Event {
         event: u32,
     },
-    /// Cache acquire; ordering only.
+    /// Cache acquire: one full memory barrier in command order. The
+    /// packet's range and cache actions ([`builder::ACQUIRE_CACHE`]) are a
+    /// subset of it, so they are not kept.
     Acquire,
     /// A display flip the command-buffer builder wrote
     /// ([`builder`](crate::builder)): it shows what every earlier command
@@ -1026,10 +1028,29 @@ impl Decoder<'_> {
             }
             op::ACQUIRE_MEM => {
                 // The RDNA form: coherence control, size (2), base (2), poll
-                // interval and GCR_CNTL.
-                exact(7)?;
-                if p.iter().any(|&value| value != 0) {
-                    return Err(unsupported("acquire range or cache control"));
+                // interval and GCR_CNTL. Its cache actions over its range are
+                // one full memory barrier in command order, a superset of
+                // them; anything else it could ask is refused.
+                let &[control, size, size_hi, base, base_hi, poll, cache] = p else {
+                    return Err(malformed);
+                };
+                if control != 0 {
+                    return Err(unsupported("coherence control"));
+                }
+                if poll >> 16 != 0 {
+                    return Err(unsupported("poll interval"));
+                }
+                if cache & !builder::ACQUIRE_CACHE != 0 {
+                    return Err(unsupported("cache control"));
+                }
+                // All of memory, or a range inside the 48-bit address space
+                // (256-byte units; an empty range acts on nothing).
+                if [size, size_hi, base, base_hi] != builder::WHOLE_MEMORY {
+                    let units = |lo, hi| u64::from(lo) | u64::from(hi) << 32;
+                    let end = units(base, base_hi).checked_add(units(size, size_hi));
+                    if end.is_none_or(|end| end > builder::ADDRESS_END_256) {
+                        return Err(Reason::AddressOverflow);
+                    }
                 }
                 Op::Acquire
             }

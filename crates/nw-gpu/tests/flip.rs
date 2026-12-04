@@ -3,8 +3,8 @@
 
 use nw_gpu::authoring::{packet, write_data};
 use nw_gpu::builder::{
-    CS_PARTIAL_FLUSH, EVENTS, FLIP_DWORDS, FLIP_SIGNATURE, Flip, MAX_NOP_DWORDS, NOP_FIRST, STALL,
-    event, nops,
+    ACQUIRE_CACHE, CS_PARTIAL_FLUSH, EVENTS, FLIP_DWORDS, FLIP_SIGNATURE, Flip, MAX_NOP_DWORDS,
+    NOP_FIRST, STALL, acquire, event, nops,
 };
 use nw_gpu::decode::{Op, Queue, Reason, decode};
 use nw_gpu::pm4::op;
@@ -139,6 +139,34 @@ fn every_builder_packet_decodes_as_its_command() {
             opcode: op::PFP_SYNC_ME
         })
     );
+    // The compute barrier, a partial flush then an acquire over all of
+    // memory or a range, runs on either queue; the acquire is one command.
+    let barrier = |cache, base, size| {
+        [
+            &event(CS_PARTIAL_FLUSH).unwrap()[..],
+            &acquire(cache, base, size).unwrap(),
+        ]
+        .concat()
+    };
+    for queue in [Queue::Graphics, Queue::Compute] {
+        for words in [
+            barrier(ACQUIRE_CACHE, 0, 0),
+            barrier(0x200, 0, 0),
+            barrier(0x2_D388, TARGET + 3, 0x1001),
+            barrier(0x380, (1 << 48) - 1, 1),
+        ] {
+            assert_eq!(
+                run(&m, queue, &words).unwrap(),
+                [
+                    Op::Event {
+                        event: CS_PARTIAL_FLUSH
+                    },
+                    Op::Acquire
+                ],
+                "{words:x?}"
+            );
+        }
+    }
     // Padding of any length is skipped and ends exactly where it should:
     // a write after it still decodes. A stale flip under the padding is
     // not revived, because its first payload dword is written.

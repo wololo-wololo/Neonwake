@@ -333,7 +333,10 @@ impl Executor {
             Op::SetRegisters { .. } | Op::ClearState => {}
             // Every operation already waits for the earlier accesses it
             // conflicts with, and batches publish in order: these only
-            // order and flush caches the host does not have.
+            // order and flush caches the host does not have. Every access
+            // run here is tracked, so an acquire is already one full memory
+            // barrier in command order, a superset of its range and cache
+            // actions (docs/GPU_SCHEDULING.md).
             Op::Event { .. } | Op::Acquire => {}
             Op::WriteData { dst, values } => {
                 let words = decoded.data[values.clone()].to_vec();

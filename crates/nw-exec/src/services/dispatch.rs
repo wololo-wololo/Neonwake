@@ -144,6 +144,13 @@ pub enum Service {
     /// `(address, dwords) -> address`: writes NOPs filling exactly `dwords`
     /// dwords at `address`, with no command buffer.
     GpuCommandSetNop,
+    /// `(compute command buffer, event, 0) -> packet`: appends the compute
+    /// partial flush, the only event served on a compute command buffer.
+    GpuCommandComputeEvent,
+    /// `(compute command buffer, cache actions, base, size, poll interval)
+    /// -> packet`: appends an `ACQUIRE_MEM` over `size` bytes at `base`, or
+    /// over all of memory for 0 and 0.
+    GpuCommandComputeAcquire,
 }
 
 /// Bytes of the display buffer attribute record.
@@ -231,7 +238,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 49] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -279,6 +286,8 @@ impl Service {
         Self::GpuCommandNop,
         Self::GpuCommandStall,
         Self::GpuCommandSetNop,
+        Self::GpuCommandComputeEvent,
+        Self::GpuCommandComputeAcquire,
     ];
 
     /// Whether this is a GPU submission or display service, run over the
@@ -310,6 +319,8 @@ impl Service {
                 | Self::GpuCommandNop
                 | Self::GpuCommandStall
                 | Self::GpuCommandSetNop
+                | Self::GpuCommandComputeEvent
+                | Self::GpuCommandComputeAcquire
         )
     }
 
@@ -415,6 +426,10 @@ impl Service {
             Self::GpuCommandStall => signature(&[COMMAND_BUFFER], WORD),
             // The address is checked by the service, for the NOPs' length.
             Self::GpuCommandSetNop => signature(&[U64, U32], WORD),
+            Self::GpuCommandComputeEvent => signature(&[COMMAND_BUFFER, U32, U32], WORD),
+            Self::GpuCommandComputeAcquire => {
+                signature(&[COMMAND_BUFFER, U32, U64, U64, U32], WORD)
+            }
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -1282,7 +1297,9 @@ impl Dispatcher {
             | Service::GpuCommandEvent
             | Service::GpuCommandNop
             | Service::GpuCommandStall
-            | Service::GpuCommandSetNop => Err(Error::Host),
+            | Service::GpuCommandSetNop
+            | Service::GpuCommandComputeEvent
+            | Service::GpuCommandComputeAcquire => Err(Error::Host),
             // A debug registration has no effect and reads no argument; the
             // title checks none of its answers (docs/GPU_PROVIDERS.md).
             Service::GpuDebugRegister => Ok(Ok(0)),

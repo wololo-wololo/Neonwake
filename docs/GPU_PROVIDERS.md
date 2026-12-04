@@ -243,8 +243,8 @@ The first frame also depends on work outside these services:
 - Per-frame flips come from the GPU command stream: the decoded flip-submit
   call sites are at shutdown only (a blank flip). The flip builder appends
   them to the draw command buffer and the executor performs them in order
-  ([Command-buffer builders](#command-buffer-builders)); the compute
-  builders and the other library calls have no service yet.
+  ([Command-buffer builders](#command-buffer-builders)); the other
+  library calls have no service yet.
 - Draw packets are refused by the executor (#163).
 - The present loop waits on a flip event through the kernel event queue;
   flip events have no service yet.
@@ -261,10 +261,11 @@ Also not done:
 The draw command buffer is built by a library whose calls are host
 imports, so what a builder appends is the repository's encoding, read only
 by the decoder and the executor. Where a hardware packet means what the
-call asks, that packet is written. Six builder services
-(`nw_exec::services::commands`) form their own catalog family, led by
-`GpuCommandFlip`. They write guest memory only, so they need no provider
-and run without the `gpu` feature.
+call asks, that packet is written. Eight builder services
+(`nw_exec::services::commands`), six on the draw command buffer and two on
+the compute one, form their own catalog family, led by `GpuCommandFlip`.
+They write guest memory only, so they need no provider and run without the
+`gpu` feature.
 
 | Service | Signature | Work |
 | --- | --- | --- |
@@ -274,6 +275,8 @@ and run without the `gpu` feature.
 | `GpuCommandStall` | `(command buffer) -> packet` | Appends a `PFP_SYNC_ME` (2 dwords) |
 | `GpuCommandNop` | `(command buffer, u32 dwords) -> packet` | Appends NOPs filling exactly `dwords` dwords (none for 0) |
 | `GpuCommandSetNop` | `(u64 address, u32 dwords) -> address` | Writes NOPs filling exactly `dwords` dwords at a dword-aligned address; no command buffer |
+| `GpuCommandComputeEvent` | `(compute command buffer, u32 event, u32 0) -> packet` | Appends the `EVENT_WRITE` of `CS_PARTIAL_FLUSH` (7, index 4; 2 dwords), the only event taken |
+| `GpuCommandComputeAcquire` | `(compute command buffer, u32 cache actions, u64 base, u64 size, u32 poll interval) -> packet` | Appends an `ACQUIRE_MEM` (8 dwords) whose `GCR_CNTL` is the cache actions, over all of memory for base = size = 0, else over `size` bytes at `base` widened to 256-byte units |
 
 - Command buffer: the guest allocates and initialises its own
   `COMMAND_BUFFER_LEN` (0x38) byte object, little-endian: begin (`u64` at
@@ -310,17 +313,29 @@ and run without the `gpu` feature.
   flip.
 - Submission: `GpuSubmitDraw` reads the commands' address and dwords from
   the guest's submission record, so a built buffer is submitted unchanged.
+  `GpuSubmitCompute` does the same for a compute command buffer, on the
+  provider's one queue in submission order.
+- Compute barrier: the guest calls the compute event, then the acquire, on
+  the same compute command buffer, whose object has the draw buffer's
+  layout. The acquire's cache actions are written unchanged as `GCR_CNTL`
+  (`nw_gpu::builder::acquire`): each accepted bit is a GFX10 `GCR_CNTL`
+  field (Mesa's public `S_586_*`), and the range-only forms act on the
+  call's range. Whole memory is Mesa's full coherence range
+  (`WHOLE_MEMORY`); a range is widened to whole 256-byte units, the
+  packet's granularity. The poll interval must be 0x190 and is written
+  unchanged.
 
 A builder answers an address or stops the session (`UnsupportedProfile`)
 with guest memory unchanged: a null, unmapped or read-only object or packet
 range, a misaligned cursor or NOP address, a non-empty packet past the chunk end less
 the reserved dwords (or a reserve larger than the address below the chunk
 end), a packet that would overwrite its own object, an event outside the
-set or a non-zero last event argument.
+set or a non-zero last event argument, a compute event other than
+`CS_PARTIAL_FLUSH`, or an acquire with a cache action outside
+`ACQUIRE_CACHE`, another poll interval, an empty range at a non-zero base,
+or a range that wraps or ends past the 48-bit address space.
 
-Not served, so a call is a first-stop refusal: the compute command-buffer
-builders (event write and acquire memory on an asynchronous compute
-buffer with the same object layout) and the other library calls.
+Not served, so a call is a first-stop refusal: the other library calls.
 
 ### Builder decisions
 
@@ -344,7 +359,8 @@ buffer with the same object layout) and the other library calls.
   inside the reserve: the guest clamps its padding at 0 and asks for none
   there (enforced by
   `builders_fill_up_to_the_reserve_and_around_their_object` and
-  `builder_refusals_stop_the_session_with_nothing_written`, 30 cases).
+  `builder_refusals_stop_the_session_with_nothing_written`, 44 cases on
+  each memory backend).
 - Decision: a builder never answers an error; every refusal stops the
   session, because the guest checks no builder answer as an error, and an
   error would drop the command from the submission unseen (enforced by
@@ -377,14 +393,46 @@ buffer with the same object layout) and the other library calls.
   `addressless_flushes_require_their_engine_and_hardware_index` and
   `builder_refusals_stop_the_session_with_nothing_written`). When draws
   render to compressed targets, the metadata events must be revisited.
-- Decision: the compute command-buffer builders stay unserved, because the
-  acquire-memory call's two control words are not decoded and the decoder
-  runs only an all-zero `ACQUIRE_MEM`: writing that would silently drop the
-  requested range and cache actions. The compute event's types are not
-  decoded either, and on its own it does not advance the decoded sequence,
-  which calls both (enforced by
-  `gpu_services_form_display_submission_and_command_families`, which pins
-  the family to the six graphics builders).
+- Decision: the two compute builders join the builder family, because they
+  are calls of the same library over the same object layout, and a binding
+  that supplies the draw builders supplies them too (enforced by
+  `gpu_services_form_display_submission_and_command_families`).
+- Decision: the compute event takes only `CS_PARTIAL_FLUSH` with a zero
+  last argument, because that is the event a compute barrier starts with
+  and the only one the compute queue decodes; the vertex and pixel flushes
+  and the metadata events are graphics work (enforced by
+  `compute_builders_append_the_compute_barrier` and the compute cases of
+  `builder_refusals_stop_the_session_with_nothing_written`).
+- Decision: the acquire is a real `ACQUIRE_MEM` carrying the call's cache
+  actions as `GCR_CNTL` and its range, and the executor runs it as one full
+  memory barrier in command order, because on the host that barrier is a
+  superset of any range or cache-action subset (the host has no GPU caches
+  to flush, and every executed access is tracked and ordered), so honouring
+  it whole loses nothing. Writing the real fields keeps the packet
+  meaningful to any reader. Only the actions in `ACQUIRE_CACHE` are taken:
+  a discard, the unsequenced or forward order, physical addressing, the
+  instruction-cache invalidation and the metadata and scalar write-backs
+  would ask for something a barrier is not, or something not modelled, so
+  they stop the session (enforced by
+  `acquires_carry_their_cache_actions_and_range`,
+  `acquire_ranges_and_cache_actions_are_a_full_barrier_or_refused` and
+  `compute_builders_append_the_compute_barrier`).
+- Decision: base = size = 0 means all of memory, written as Mesa's full
+  coherence range, and any other range is widened outward to 256-byte
+  units and must end inside the 48-bit address space; an empty range at a
+  non-zero base is refused, because it names no memory and cannot be told
+  apart from a bad size (enforced by
+  `acquires_carry_their_cache_actions_and_range` and the refusal cases).
+- Decision: the poll interval must be 0x190 and is written unchanged,
+  because it only paces the command processor's polling and it is the only
+  value modelled; another value is unmodelled input and stops the session. The decoder takes any 16-bit poll interval, since none
+  changes what memory is touched (enforced by the refusal cases and
+  `acquire_ranges_and_cache_actions_are_a_full_barrier_or_refused`).
+- Decision: compute submissions need no new wiring: `GpuSubmitCompute`
+  already decodes on the compute queue and runs on the provider's one
+  ordered executor, so a compute write, its barrier and a later draw
+  submission's flip execute in submission and command order (enforced by
+  `a_compute_write_is_seen_after_the_compute_barrier_in_command_order`).
 - Decision: the flip is a signed `NOP` packet in the command buffer,
   performed by the executor in command order, because the per-frame present
   writes its flip into the draw command buffer rather than calling the flip

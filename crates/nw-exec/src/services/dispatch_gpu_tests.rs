@@ -15,7 +15,7 @@ use nw_gpu::authoring::{copy, fill, packet, release, write_data};
 use nw_gpu::pm4::op;
 use nw_kernel::Kernel;
 use nw_loader::container::linkage::Outcome as Linkage;
-use nw_memory::{ByteRange, Memory, Protection};
+use nw_memory::{Backend, ByteRange, Memory, Protection};
 #[cfg(feature = "gpu")]
 use nw_vulkan::provider::{MAX_BUFFERS, MAX_DISPLAYS, PixelFormat, Provider};
 #[cfg(feature = "gpu")]
@@ -54,6 +54,8 @@ const FLAG: u64 = 0x20_0030_0000;
 const PIXELS: usize = 128;
 /// Room for padding longer than one maximal NOP.
 const PADDING: u64 = 0x20_0040_0000;
+/// The compute program of the compute-barrier test.
+const CODE: u64 = 0x20_0050_0000;
 const PADDING_BYTES: u64 = 0x28000;
 /// Authored pixel-format words.
 const RGBA: u64 = 0xA0A0_0000_0000_0001;
@@ -61,7 +63,7 @@ const BGRA: u64 = 0xB0B0_0000_0000_0002;
 const SYSTEM: u64 = 0xff;
 const LONG: Duration = Duration::from_secs(30);
 /// The services, in import order: import i is `GPU[i]`.
-const GPU: [Service; 17] = [
+const GPU: [Service; 19] = [
     Service::DisplayOpen,
     Service::DisplayClose,
     Service::DisplayOutputStatus,
@@ -79,8 +81,10 @@ const GPU: [Service; 17] = [
     Service::GpuCommandNop,
     Service::GpuCommandStall,
     Service::GpuCommandSetNop,
+    Service::GpuCommandComputeEvent,
+    Service::GpuCommandComputeAcquire,
 ];
-const NIDS: [&[u8]; 17] = [
+const NIDS: [&[u8]; 19] = [
     b"nid-dopen--",
     b"nid-dclose-",
     b"nid-doutput",
@@ -98,6 +102,8 @@ const NIDS: [&[u8]; 17] = [
     b"nid-cnop---",
     b"nid-cstall-",
     b"nid-csetnop",
+    b"nid-aevent-",
+    b"nid-aacq---",
 ];
 
 fn words(words: &[u32]) -> Vec<u8> {
@@ -120,7 +126,11 @@ fn object(begin: u64, cursor: u64, end: u64, reserved: u32) -> [u8; COMMAND_BUFF
 }
 
 fn memory() -> Memory {
-    let m = Memory::new(8 << 20);
+    memory_on(Backend::Host)
+}
+
+fn memory_on(backend: Backend) -> Memory {
+    let m = Memory::with_backend(8 << 20, backend);
     for (base, protection) in [
         (DATA, Protection::ReadWrite),
         (ROM, Protection::Read),
@@ -128,6 +138,7 @@ fn memory() -> Memory {
         (FRAME, Protection::ReadWrite),
         (SOURCE, Protection::ReadWrite),
         (FLAG, Protection::ReadWrite),
+        (CODE, Protection::ReadWrite),
     ] {
         let b = m.allocate(4096).unwrap();
         m.map(
@@ -151,12 +162,16 @@ fn memory() -> Memory {
 /// over it: a session's end closes its memory.
 fn each_device(mut test: impl FnMut(Memory, Provider)) {
     let mut devices = 0;
-    for i in 0..nw_vulkan::discover().unwrap().len() {
+    for (i, profile) in nw_vulkan::discover().unwrap().iter().enumerate() {
         let m = memory();
         let Ok(scheduler) = Scheduler::new(m.clone(), i, 8, 64 << 20) else {
             continue;
         };
         devices += 1;
+        eprintln!(
+            "device {i}: vendor {:#06x} device {:#06x}",
+            profile.vendor, profile.device
+        );
         test(m, Provider::new(scheduler));
     }
     assert!(devices > 0, "no supported Vulkan device");
@@ -281,13 +296,29 @@ impl Guest {
     /// Submits the command buffer as the guest does: a submission record
     /// naming the object's begin and the dwords up to its cursor.
     fn submit_built(&mut self) -> Result<i64, Error> {
+        self.built_record();
+        self.call(Service::GpuSubmitDraw, &[SUBMIT])
+    }
+    /// [`Guest::submit_built`] on compute queue 0.
+    fn submit_built_compute(&mut self) -> Result<i64, Error> {
+        self.built_record();
+        self.call(Service::GpuSubmitCompute, &[0x20, SUBMIT])
+    }
+    fn built_record(&mut self) {
         let begin = self.field(0);
         let dwords = (self.cursor() - begin) / 4;
         let mut record = [0; SUBMISSION_LEN as usize];
         record[..8].copy_from_slice(&begin.to_le_bytes());
         record[8..12].copy_from_slice(&(dwords as u32).to_le_bytes());
         self.write(SUBMIT, &record);
-        self.call(Service::GpuSubmitDraw, &[SUBMIT])
+    }
+    /// Writes `commands` at the cursor as the guest's own and advances the
+    /// cursor past them.
+    fn append(&mut self, commands: &[u32]) {
+        let cursor = self.cursor();
+        self.write(cursor, &words(commands));
+        let next = cursor + commands.len() as u64 * 4;
+        self.write(CB + 0x10, &next.to_le_bytes());
     }
     /// Pads the current chunk as the guest does: the dwords from the cursor
     /// to the chunk end less the reserved ones, clamped at 0.
@@ -296,6 +327,12 @@ impl Guest {
         let reserved = self.field(0x30) as u32;
         let dwords = room.saturating_sub(u64::from(reserved));
         self.call(Service::GpuCommandNop, &[CB, dwords])
+    }
+    /// Appends a compute acquire of `cache` over `size` bytes at `base` to
+    /// the object at `CB`, with the poll interval the call passes.
+    fn acquire(&mut self, cache: u64, base: u64, size: u64) -> Result<i64, Error> {
+        let args = [CB, cache, base, size, 0x190];
+        self.call(Service::GpuCommandComputeAcquire, &args)
     }
     fn set_flip(&mut self, d: i64, index: i64, mode: u64, argument: i64) -> Result<i64, Error> {
         let args = [CB, d as u64, index as u64, mode, argument as u64];
@@ -565,7 +602,7 @@ fn the_gpu_signatures_are_pinned() {
         null: Null::Rejected,
         write: true,
     };
-    let expected: [(Service, &[Arg]); 17] = [
+    let expected: [(Service, &[Arg]); 19] = [
         (Service::DisplayOpen, &[i32_, i32_, i32_, u64_]),
         (Service::DisplayClose, &[i32_]),
         (Service::DisplayOutputStatus, &[i32_, u64_]),
@@ -589,6 +626,11 @@ fn the_gpu_signatures_are_pinned() {
         (Service::GpuCommandNop, &[cb, u32_]),
         (Service::GpuCommandStall, &[cb]),
         (Service::GpuCommandSetNop, &[u64_, u32_]),
+        (Service::GpuCommandComputeEvent, &[cb, u32_, u32_]),
+        (
+            Service::GpuCommandComputeAcquire,
+            &[cb, u32_, u64_, u64_, u32_],
+        ),
     ];
     // A builder answers a guest address.
     let address = Ret::Int {
@@ -599,9 +641,9 @@ fn the_gpu_signatures_are_pinned() {
     assert!(!Service::GpuDebugRegister.is_gpu(), "needs no provider");
     assert_eq!(Service::ALL.iter().filter(|s| s.is_gpu()).count(), 10);
     // The builders need no provider either, and are the only commands.
-    assert_eq!(GPU.map(Service::is_command)[11..], [true; 6]);
+    assert_eq!(GPU.map(Service::is_command)[11..], [true; 8]);
     assert!(GPU[11..].iter().all(|s| !s.is_gpu()));
-    assert_eq!(Service::ALL.iter().filter(|s| s.is_command()).count(), 6);
+    assert_eq!(Service::ALL.iter().filter(|s| s.is_command()).count(), 8);
     assert_eq!(COMMAND_BUFFER_LEN, 0x38);
     for (service, args) in expected {
         let signature = service.signature();
@@ -1030,7 +1072,15 @@ const STALE_WORD: u32 = u32::from_ne_bytes([STALE; 4]);
 fn without_device<T: Send + 'static>(
     body: impl FnOnce(&mut Guest) -> Result<T, Error> + Send + 'static,
 ) -> (Result<(), Error>, Result<T, Error>, Memory) {
-    let m = memory();
+    without_device_on(Backend::Host, body)
+}
+
+/// [`without_device`] over memory of `backend`.
+fn without_device_on<T: Send + 'static>(
+    backend: Backend,
+    body: impl FnOnce(&mut Guest) -> Result<T, Error> + Send + 'static,
+) -> (Result<(), Error>, Result<T, Error>, Memory) {
+    let m = memory_on(backend);
     m.write_exact(GuestVa(COMMANDS), &[STALE; 4096]).unwrap();
     let mut s = Session::new(&m);
     let worker = s.spawn(body);
@@ -1287,6 +1337,82 @@ fn a_built_command_buffer_decodes_from_its_submission_record() {
     assert_eq!(ops, [Op::Event { event: 0x10 }, Op::Flip(flip)]);
 }
 
+/// The `ACQUIRE_MEM` header (7 payload dwords).
+const ACQUIRE_HEADER: u32 = 0xC006_5800;
+
+/// The compute builders over the same object, on both memory backends:
+/// the compute partial flush, then acquires over all of memory and over a
+/// range, each at the cursor, answered with its address, with only the
+/// cursor moved. The built buffer decodes on the compute queue as the
+/// barrier it stands for.
+#[test]
+fn compute_builders_append_the_compute_barrier() {
+    use Service::*;
+    use nw_gpu::decode::{Op, Queue};
+    let start = COMMANDS + 0x40;
+    for backend in [Backend::Model, Backend::Host] {
+        let (run, result, _) = without_device_on(backend, move |g| {
+            g.write(CB, &object(COMMANDS, start, COMMANDS + 0x200, 0));
+            let mut r = vec![g.call(GpuCommandComputeEvent, &[CB, 7, 0])?];
+            r.push(g.acquire(0x380, 0, 0)?);
+            // A 32-bit argument's upper bits are not part of it.
+            let args = [CB, 0x2_0380 | 0x20 | 0xFF << 32, 0, 0, 0x190 | 0xFF << 32];
+            r.push(g.call(GpuCommandComputeAcquire, &args)?);
+            r.push(g.call(GpuCommandComputeEvent, &[CB, 7 | 0xFF << 32, 0xFF << 32])?);
+            // A range that widens to whole 256-byte units.
+            r.push(g.acquire(0x2_D388, 0x20_0001_2345, 0x1000)?);
+            let object = g.read(CB, COMMAND_BUFFER_LEN as usize);
+            Ok((r, object, g.read(COMMANDS, 0x200)))
+        });
+        run.unwrap();
+        let (r, after, buffer) = result.unwrap();
+        let lens = [0u64, 8, 32, 32, 8];
+        let answers: Vec<i64> = lens
+            .iter()
+            .scan(start, |at, len| {
+                *at += len;
+                Some(*at as i64)
+            })
+            .collect();
+        assert_eq!(r, answers, "{backend:?}");
+        assert_eq!(
+            after,
+            object(COMMANDS, start + 112, COMMANDS + 0x200, 0),
+            "{backend:?}: only the cursor moved"
+        );
+        let whole = |cache| [ACQUIRE_HEADER, 0, u32::MAX, 0xFF_FFFF, 0, 0, 0x190, cache];
+        let expected = [
+            &[EVENT_HEADER, 0x407][..],
+            &whole(0x380),
+            &whole(0x2_03A0),
+            &[EVENT_HEADER, 0x407],
+            // 0x20_0001_2300 to 0x20_0001_3400: 0x11 units.
+            &[ACQUIRE_HEADER, 0, 0x11, 0, 0x2000_0123, 0, 0x190, 0x2_D388],
+        ]
+        .concat();
+        assert_eq!(buffer[0x40..0x40 + 112], words(&expected), "{backend:?}");
+        assert!(
+            buffer[..0x40]
+                .iter()
+                .chain(&buffer[0x40 + 112..])
+                .all(|&b| b == STALE),
+            "{backend:?}: nothing else written"
+        );
+        // A session's end closes its memory: decode a copy of what the
+        // guest would submit.
+        let m = memory_on(backend);
+        m.write_exact(GuestVa(start), &buffer[0x40..0x40 + 112])
+            .unwrap();
+        let decoded = nw_gpu::decode::decode(&m, Queue::Compute, GuestVa(start), 28).unwrap();
+        let ops: Vec<_> = decoded.commands.into_iter().map(|c| c.op).collect();
+        let event = Op::Event { event: 7 };
+        assert_eq!(
+            ops,
+            [event.clone(), Op::Acquire, Op::Acquire, event, Op::Acquire]
+        );
+    }
+}
+
 /// A builder that cannot append exactly what was asked stops the session
 /// with nothing written: the title reads no builder answer as an error, so
 /// an error would drop the command from the submission, and a full chunk
@@ -1299,7 +1425,36 @@ fn builder_refusals_stop_the_session_with_nothing_written() {
     let event: Call = |g| g.call(GpuCommandEvent, &[CB, 0x2e, 0]);
     let nop: Call = |g| g.call(GpuCommandNop, &[CB, 0]);
     let room = |cursor, end| Some(object(COMMANDS, cursor, end, 0));
-    let cases: [(Option<[u8; COMMAND_BUFFER_LEN as usize]>, Call); 30] = [
+    let some = room(COMMANDS, COMMANDS + 0x100);
+    let cases: [(Option<[u8; COMMAND_BUFFER_LEN as usize]>, Call); 44] = [
+        // A compute event other than the compute partial flush, or with a
+        // non-zero last argument.
+        (some, |g| g.call(GpuCommandComputeEvent, &[CB, 0x0f, 0])),
+        (some, |g| g.call(GpuCommandComputeEvent, &[CB, 0x2e, 0])),
+        (some, |g| g.call(GpuCommandComputeEvent, &[CB, 0x07, 1])),
+        // An acquire with a cache action outside the set (an L0 instruction
+        // invalidation, a discard, the forward order), another poll
+        // interval, an empty range at a non-zero base, a range past the
+        // 48-bit address space or one that wraps.
+        (some, |g| g.acquire(0x201, 0, 0)),
+        (some, |g| g.acquire(0x2200, 0, 0)),
+        (some, |g| g.acquire(0x1_0200, 0, 0)),
+        (some, |g| {
+            g.call(GpuCommandComputeAcquire, &[CB, 0x200, 0, 0, 0x191])
+        }),
+        (some, |g| {
+            g.call(GpuCommandComputeAcquire, &[CB, 0x200, 0, 0, 0])
+        }),
+        (some, |g| g.acquire(0x200, 0x1000, 0)),
+        (some, |g| g.acquire(0x200, (1 << 48) - 0x100, 0x101)),
+        (some, |g| g.acquire(0x200, u64::MAX, 2)),
+        // An acquire one dword longer than the room, and a null or
+        // read-only object.
+        (room(COMMANDS, COMMANDS + 28), |g| g.acquire(0x200, 0, 0)),
+        (None, |g| g.call(GpuCommandComputeEvent, &[0, 7, 0])),
+        (None, |g| {
+            g.call(GpuCommandComputeAcquire, &[ROM, 0x200, 0, 0, 0x190])
+        }),
         // A flip one dword short of the chunk, or of the reserve.
         (room(COMMANDS, COMMANDS + 24), flip),
         (Some(object(COMMANDS, COMMANDS, COMMANDS + 28, 1)), flip),
@@ -1358,25 +1513,28 @@ fn builder_refusals_stop_the_session_with_nothing_written() {
         (None, |g| g.call(GpuCommandSetNop, &[HOLE, 1])),
         (None, |g| g.call(GpuCommandSetNop, &[ROM, 2])),
     ];
-    for (i, (object, call)) in cases.into_iter().enumerate() {
-        let (run, result, m) = without_device(move |g| {
-            if let Some(object) = object {
-                g.write(CB, &object);
-            }
-            call(g)
-        });
-        assert_eq!(run, Err(Error::UnsupportedProfile), "case {i}");
-        assert_eq!(result, Err(Error::Closed), "case {i}");
-        let read = |at: u64, len: usize| {
-            let mut b = vec![0; len];
-            m.read_exact(GuestVa(at), &mut b).unwrap();
-            b
-        };
-        let before = object.map_or(vec![0; COMMAND_BUFFER_LEN as usize], Vec::from);
-        assert_eq!(read(CB, before.len()), before, "case {i}: the object stays");
-        assert_eq!(read(COMMANDS, 4096), [STALE; 4096], "case {i}");
-        assert_eq!(read(CB + 0x38, 0x100), [0; 0x100], "case {i}");
-        assert_eq!(read(CB - 0x10, 0x10), [0; 0x10], "case {i}");
+    for backend in [Backend::Model, Backend::Host] {
+        for (i, (object, call)) in cases.into_iter().enumerate() {
+            let (run, result, m) = without_device_on(backend, move |g| {
+                if let Some(object) = object {
+                    g.write(CB, &object);
+                }
+                call(g)
+            });
+            let case = format!("case {i} on {backend:?}");
+            assert_eq!(run, Err(Error::UnsupportedProfile), "{case}");
+            assert_eq!(result, Err(Error::Closed), "{case}");
+            let read = |at: u64, len: usize| {
+                let mut b = vec![0; len];
+                m.read_exact(GuestVa(at), &mut b).unwrap();
+                b
+            };
+            let before = object.map_or(vec![0; COMMAND_BUFFER_LEN as usize], Vec::from);
+            assert_eq!(read(CB, before.len()), before, "{case}: the object stays");
+            assert_eq!(read(COMMANDS, 4096), [STALE; 4096], "{case}");
+            assert_eq!(read(CB + 0x38, 0x100), [0; 0x100], "{case}");
+            assert_eq!(read(CB - 0x10, 0x10), [0; 0x10], "{case}");
+        }
     }
 }
 
@@ -1431,4 +1589,94 @@ fn built_flips_present_each_frame_in_command_order() {
 fn a_built_flip_the_display_refuses_stops_the_session_after_earlier_commands() {
     // No display is open, so the flip's handle is invalid.
     stops(|g| g.draw(&marked(&flip_words(1, 0, 8, 0))), true);
+}
+
+/// Threads per group and groups of the compute-barrier program: one thread
+/// per pixel.
+#[cfg(feature = "gpu")]
+const THREADS: u32 = 64;
+#[cfg(feature = "gpu")]
+const GROUPS: u32 = PIXELS as u32 / THREADS;
+
+/// `out[g * 64 + t] = in[g * 64 + t] + s8`, with V#s in s0..s7, the addend
+/// in s8 and the workgroup ID X in s9.
+#[cfg(feature = "gpu")]
+fn add_program() -> Vec<u32> {
+    use nw_shader::testing::asm::*;
+    let mut code = vop3(0x143, 0, 9, inline_u32(THREADS), vgpr(0)); // v_mad_u32_u24 v0, s9, 64, v0
+    // v1 through the V# at s[4 * resource]..
+    let mubuf = |op, resource| mubuf(op, 1, 0, resource, inline_u32(0), 0, true, false, false);
+    code.extend(mubuf(OP_BUFFER_LOAD_DWORD, 0));
+    code.push(sopp(0x0C, 0)); // s_waitcnt 0
+    code.push(vop2(0x25, 1, 8, 1)); // v_add_nc_u32 v1, s8, v1
+    code.extend(mubuf(OP_BUFFER_STORE_DWORD, 1));
+    code.push(S_ENDPGM);
+    code
+}
+
+/// The guest's own compute commands: the program at `CODE`, then a dispatch
+/// writing `SOURCE + addend` into the buffer at `out`.
+#[cfg(feature = "gpu")]
+fn add_dispatch(out: u64, addend: u32) -> Vec<u32> {
+    use nw_gpu::authoring::{compute_program, dispatch, rsrc2, user_data};
+    use nw_shader::testing::buffer_descriptor;
+    let v = |base| buffer_descriptor(base, 4, PIXELS as u32, 0x1101_6FAC);
+    [
+        // User SGPRs 0..9, the group ID X only, one thread-ID VGPR.
+        compute_program(
+            CODE,
+            [THREADS, 1, 1],
+            0,
+            rsrc2(9, [true, false, false], 1, 0),
+        ),
+        user_data(&[&v(SOURCE)[..], &v(out)[..], &[addend]].concat()),
+        dispatch([GROUPS, 1, 1], true),
+    ]
+    .concat()
+}
+
+/// The compute barrier through the builders: the guest's dispatch writes a
+/// buffer, the compute event and an acquire over all of memory follow it,
+/// the guest's copy reads that buffer into the second one, and an event
+/// and a range acquire over the copy close the compute command buffer.
+/// A flip built on the draw command buffer then shows the copy. Each read
+/// sees the write before it in command order, across both queues.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn a_compute_write_is_seen_after_the_compute_barrier_in_command_order() {
+    each_device(|m, provider| {
+        m.write_exact(GuestVa(CODE), &words(&add_program()))
+            .unwrap();
+        // Stale pixels, so only the dispatch and the copy can produce the
+        // expected ones.
+        m.write_exact(GuestVa(FRAME), &[0x5A; 2 * FRAME_BYTES as usize])
+            .unwrap();
+        let mut s = Session::with(&m, provider);
+        let worker = s.spawn(|g| {
+            use Service::*;
+            let d = g.open()?;
+            assert_eq!(g.attribute(RGBA, 0)?, 0);
+            assert_eq!(g.register(d, 0, &[FRAME, FRAME + FRAME_BYTES])?, 0);
+            g.begin(COMMANDS, COMMANDS + 2048);
+            g.append(&add_dispatch(FRAME, 5));
+            g.call(GpuCommandComputeEvent, &[CB, 7, 0])?;
+            g.acquire(0x380, 0, 0)?;
+            g.append(&copy(FRAME, FRAME + FRAME_BYTES, FRAME_BYTES as u32));
+            g.call(GpuCommandComputeEvent, &[CB, 7, 0])?;
+            g.acquire(0x2_D388, FRAME + FRAME_BYTES, FRAME_BYTES)?;
+            assert_eq!(g.submit_built_compute()?, 0);
+            g.begin(COMMANDS + 2048, COMMANDS + 4096);
+            g.set_flip(d, 1, 8, 0x77)?;
+            assert_eq!(g.submit_built()?, 0);
+            Ok::<_, Error>((g.pixels(FRAME), g.pixels(FRAME + FRAME_BYTES), g.status(d)?))
+        });
+        s.run(|| worker.is_finished()).unwrap();
+        let (written, copied, status) = worker.join().unwrap().unwrap();
+        let expected: Vec<u32> = (0..PIXELS as u32).map(|i| (0xFF00_0000 | i) + 5).collect();
+        assert_eq!(written, expected, "the dispatch wrote its buffer");
+        assert_eq!(copied, expected, "the copy read it after the barrier");
+        assert_eq!(status, (1, 0x77, 0, 1), "the flip showed the copy");
+        s.finish();
+    });
 }
