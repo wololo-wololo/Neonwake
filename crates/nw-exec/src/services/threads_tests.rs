@@ -81,6 +81,7 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-32-",
     b"nid-svc-33-",
     b"nid-svc-34-",
+    b"nid-svc-35-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -1733,4 +1734,71 @@ fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_tok
         .map_err(|(_, e)| e)
         .unwrap();
     driver.pool.lock().unwrap().close().unwrap();
+}
+
+#[test]
+fn a_registered_hook_arms_only_threads_that_can_still_run_it() {
+    let mut waits: Waits<u32> = Waits::new(Limits::DEFAULT);
+    let mut threads = Threads::new();
+    let slot = |i| ParticipantId::for_test(i);
+    let attach = |threads: &mut Threads, waits: &mut Waits<u32>, i| {
+        threads
+            .attach(waits, slot(i), GuestVa(0x80), true, false)
+            .unwrap()
+    };
+    let gone = attach(&mut threads, &mut waits, 0);
+    let live = attach(&mut threads, &mut waits, 1);
+    let exiting = attach(&mut threads, &mut waits, 2);
+    assert_eq!(
+        threads.begin_exit(slot(2), 7),
+        Ok(Reply::Exit { value: 7 }),
+        "no hook yet: its exit calls none"
+    );
+    threads.hook = Some(GuestVa(0x4000));
+    let mut asked = Vec::new();
+    // Slot 0's end is already posted: the coordinator refuses its exit call
+    // with OutOfOrder, which leaves it unarmed rather than failing.
+    let mut call_at_exit = |p: ParticipantId| {
+        asked.push(p.index());
+        if p.index() == 0 {
+            Err(Error::OutOfOrder)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    // Arming again asks only the unarmed live slot: an armed thread keeps
+    // the coordinator's mark it already has.
+    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    assert_eq!(asked, [0, 1, 0], "an exit that began is not armed again");
+    // The posted end ended before the hook existed: no refusal, no call.
+    assert_eq!(threads.exited(&mut waits, gone.raw(), Ok(1)), Ok(0));
+    assert_eq!(threads.exited(&mut waits, exiting.raw(), Ok(7)), Ok(0));
+    // An armed thread whose end skipped its exit protocol is refused and
+    // stays live; its exit protocol calls the hook first, once.
+    assert_eq!(
+        threads.exited(&mut waits, live.raw(), Ok(2)),
+        Err(Error::UnsupportedProfile)
+    );
+    assert_eq!(threads.caller(slot(1)), Ok(live));
+    assert_eq!(
+        threads.begin_exit(slot(1), 2),
+        Ok(Reply::Callback {
+            entry: GuestVa(0x4000),
+            args: [0; 6]
+        })
+    );
+    assert_eq!(threads.unwind(slot(1)), Ok(Reply::Exit { value: 2 }));
+    assert_eq!(threads.exited(&mut waits, live.raw(), Ok(2)), Ok(0));
+    // A thread attached after registration (no exit call possible) is
+    // armed: an end without the protocol is refused, never silently hookless.
+    let late = attach(&mut threads, &mut waits, 3);
+    assert_eq!(
+        threads.exited(&mut waits, late.raw(), Ok(3)),
+        Err(Error::UnsupportedProfile)
+    );
+    // The arming callback's errors are returned.
+    let mut fresh = Threads::new();
+    attach(&mut fresh, &mut waits, 4);
+    assert_eq!(fresh.arm(|_| Err(Error::Closed)), Err(Error::Closed));
 }

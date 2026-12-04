@@ -51,6 +51,7 @@ const fn family(service: Service) -> Service {
         StaticTlsGetAddr => StaticTlsGetAddr,
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         PosixOpen | PosixClose | PosixRead | PosixPread | PosixLseek => PosixOpen,
+        ThreadExitHookSet => ThreadExitHookSet,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

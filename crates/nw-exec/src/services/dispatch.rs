@@ -108,6 +108,10 @@ pub enum Service {
     /// FreeBSD `lseek(int, off_t, int) -> off_t`: [`Self::FileSeek`],
     /// POSIX convention.
     PosixLseek,
+    /// `(hook) -> 0`: the process-wide thread teardown hook, called with no
+    /// arguments on each later exiting thread before its key destructors.
+    /// One non-null registration only; see `docs/THREAD_EXIT_HOOK.md`.
+    ThreadExitHookSet,
 }
 
 const I32: Arg = Arg::Int {
@@ -172,7 +176,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -208,6 +212,7 @@ impl Service {
         Self::PosixRead,
         Self::PosixPread,
         Self::PosixLseek,
+        Self::ThreadExitHookSet,
     ];
 
     /// The authored file service a POSIX-convention file service runs, or
@@ -267,6 +272,7 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
+            Self::ThreadExitHookSet => signature(&[U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -560,6 +566,10 @@ impl Dispatcher {
                         started.errno,
                         spawn.joinable,
                     );
+                    // A hook is registered: this thread's end must run it.
+                    if self.sync.threads.hook.is_some() {
+                        coordinator.call_at_exit(sealed, started.participant)?;
+                    }
                     Ok(spawn.handle.raw())
                 }
                 Err(error) => {
@@ -711,6 +721,27 @@ impl Dispatcher {
         machine: Option<&Machine>,
     ) -> Result<(), Error> {
         coordinator.check_service(sealed, &self.owner)?;
+        match call {
+            Call::Import(request)
+                if self.service(request.import) == Some(Service::ThreadExitHookSet) =>
+            {
+                let machine = machine.ok_or(Error::UnsupportedProfile)?;
+                machine.check_session(coordinator)?;
+                return self.set_thread_hook(
+                    coordinator,
+                    sealed,
+                    participant,
+                    machine,
+                    GuestVa(request.args[0]),
+                );
+            }
+            // Whether process exit runs the hook for the main thread is
+            // unproven: refuse before any process callback runs.
+            Call::Exiting { .. } if self.sync.threads.hooked_main(participant)? => {
+                return Err(Error::UnsupportedProfile);
+            }
+            _ => {}
+        }
         if let Some(process) = &mut self.process_exit
             && process.main.is_some()
         {
@@ -774,6 +805,35 @@ impl Dispatcher {
             Call::Returned { .. } => self.sync.threads.unwind(participant)?,
         };
         coordinator.respond(sealed, participant, step)
+    }
+
+    /// Records the thread teardown hook. Only one non-null registration of
+    /// admitted guest code is supported: a null hook and any second
+    /// registration (replacement, clearing or the same value) are
+    /// `UnsupportedProfile`, because those rules are unproven. Every live
+    /// thread still in the roster gets an exit call, so the hook runs on
+    /// its later end (and the main thread's return is refused before any
+    /// process callback runs); a thread whose end is already on its way
+    /// ended before the hook existed. O(P log T) for P participant slots.
+    fn set_thread_hook<P: MemoryPort>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        participant: ParticipantId,
+        machine: &Machine,
+        hook: GuestVa,
+    ) -> Result<(), Error> {
+        let threads = &mut self.sync.threads;
+        threads.caller(participant)?;
+        if hook.0 == 0 || threads.hook.is_some() {
+            return Err(Error::UnsupportedProfile);
+        }
+        machine.check_entry(hook)?;
+        threads.arm(|slot| coordinator.call_at_exit(sealed, slot))?;
+        let reply = Service::ThreadExitHookSet.signature().ret.reply(0);
+        coordinator.respond(sealed, participant, reply)?;
+        threads.hook = Some(hook);
+        Ok(())
     }
 
     /// Only the dedicated Machine session chooses the process main thread.
@@ -1075,7 +1135,9 @@ impl Dispatcher {
             | Service::PosixRead
             | Service::PosixPread
             | Service::PosixLseek => Err(Error::Host),
-            Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
+            Service::CxaExitRegister | Service::CxaExitFinalize | Service::ThreadExitHookSet => {
+                Err(Error::UnsupportedProfile)
+            }
         }
     }
 

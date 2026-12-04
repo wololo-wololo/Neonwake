@@ -22,7 +22,7 @@ fn finalize(code: &mut Code, dso: u64) {
 }
 
 /// Append the supplied RDI value to the canonical guest log at `data`.
-fn record(code: &mut Code, data: u64) {
+pub(super) fn record(code: &mut Code, data: u64) {
     code.imm(1, data);
     code.emit(&[
         0x48, 0x8b, 0x01, // mov rax,[rcx]
@@ -32,7 +32,7 @@ fn record(code: &mut Code, data: u64) {
     ]);
 }
 
-fn load_tp(code: &mut Code) {
+pub(super) fn load_tp(code: &mut Code) {
     code.emit(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]); // mov rax,fs:[0]
 }
 
@@ -47,7 +47,7 @@ fn routine(code: &mut Code, data: u64) {
     code.emit(&[0xc3]); // ret with a nonzero scratch RAX
 }
 
-fn assert_log(setup: &Setup, expected: &[u64]) {
+pub(super) fn assert_log(setup: &Setup, expected: &[u64]) {
     assert_eq!(setup.word(0), expected.len() as u64);
     for (index, &value) in expected.iter().enumerate() {
         assert_eq!(setup.word((index + 1) as u64 * 8), value, "entry {index}");
