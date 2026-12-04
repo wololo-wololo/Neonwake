@@ -1,6 +1,8 @@
 //! Authored `startup-run` command checks (docs/BOUNDED_STARTUP.md). Every
 //! container is built by `test_fixtures`; no private input.
 #![cfg(all(windows, target_arch = "x86_64"))]
+#[path = "startup_run/host_services.rs"]
+mod host_services;
 #[path = "startup_run/memory.rs"]
 mod memory;
 #[path = "startup_run/runtime_objects.rs"]

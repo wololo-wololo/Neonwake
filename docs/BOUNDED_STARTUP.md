@@ -122,7 +122,14 @@ a console would stop:
    that does not read every slot (`init:preinit-unconsumed`).
    `--companion-preinit reject` keeps the strict refusal.
 7. A dispatcher with an empty kernel namespace (no host files), a 1 GHz guest
-   clock and default wait limits.
+   clock and default wait limits. The explicit `host-wall-monotonic-entropy`
+   runtime profile anchors wall time to host Unix time once, then advances it
+   with the kernel's monotonic clock. Later host wall-clock adjustments are not
+   mirrored. A pre-epoch or overflowing anchor is refused as `clock-unavailable`.
+   `RandomBytes` uses the existing host entropy provider through the checked
+   dispatcher and its 64-byte request cap; an entropy failure never supplies
+   fabricated bytes. The public JSON records the selected `runtime_profile`,
+   which does not imply that either service was reached by this run.
 8. One `run_initialized` call: all-zero constructor registers, the FreeBSD
    amd64 process entry with `argv = ["main"]`, no environment or auxiliary
    vector and a zero exit procedure. The step budget applies per thread; the

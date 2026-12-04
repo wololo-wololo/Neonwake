@@ -25,13 +25,13 @@ use nw_exec::{
     startup::{self, AdmissionError, CleanupError, Profile, SessionError, StartupOwner},
     tls::{ArgBlock, EntryRequest, PoolConfig, TlsCaps, TlsLayout},
 };
-use nw_kernel::{GuestClock, Kernel};
+use nw_kernel::Kernel;
 use nw_loader::container::{
     linkage::{DeclarationKind, LinkageReport, Outcome},
     sparse::{SparseProcessPlan, linked::services::Layout},
 };
 use nw_memory::{ByteRange, GuestVa};
-use std::{ffi::OsString, io::Write, num::NonZeroU64, process::ExitCode, time::Instant};
+use std::{ffi::OsString, io::Write, process::ExitCode, time::Instant};
 
 pub(crate) fn worker(args: &[OsString]) -> ExitCode {
     if nw_host::worker::require_current_worker_limits(WORKER_MEMORY).is_err() {
@@ -390,13 +390,12 @@ fn run_owned(
     )
     .map_err(|error| (Stage::Dispatcher, ExecError::from(error).code().to_owned()))?;
     let kernel = Kernel::new(false);
-    let dispatcher = owner
+    let clock = super::host_services::clock(kernel.services())
+        .map_err(|code| (Stage::Dispatcher, code.to_owned()))?;
+    let mut dispatcher = owner
         .dispatcher(
             kernel.services(),
-            GuestClock::new(
-                kernel.services(),
-                NonZeroU64::new(1_000_000_000).expect("nonzero"),
-            ),
+            clock,
             waits::Limits::DEFAULT,
             ReadLimits {
                 sync_max: 0,
@@ -415,6 +414,9 @@ fn run_owned(
             )
         })?
         .with_memory(vm);
+    dispatcher
+        .install_entropy(Box::new(super::host_services::HostEntropy))
+        .map_err(|error| (Stage::Dispatcher, error.code().to_owned()))?;
     let argv: [&[u8]; 1] = [PROGRAM.as_bytes()];
     let entry = EntryRequest::freebsd_amd64_process(
         owner.entry(),
