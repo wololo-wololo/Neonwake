@@ -785,3 +785,8 @@ mod module_lifecycle;
 mod thread_hook;
 #[path = "machine_services/crt_profile.rs"]
 mod crt_profile;
+#[path = "machine_services/queued_reads.rs"]
+mod queued_reads;
+
+#[path = "machine_services/sleep_equeue.rs"]
+mod sleep_equeue;

@@ -40,8 +40,8 @@ impl Limits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Handle(NonZeroU64);
 impl Handle {
-    const MIN: Self = Self(NonZeroU64::MIN);
-    const MAX: Self = Self(NonZeroU64::MAX);
+    pub(super) const MIN: Self = Self(NonZeroU64::MIN);
+    pub(super) const MAX: Self = Self(NonZeroU64::MAX);
     /// The guest-visible value.
     pub fn raw(self) -> u64 {
         self.0.get()
@@ -58,12 +58,16 @@ pub enum Kind {
     Event,
     Mutex,
     Thread,
+    /// An event queue: one pending event at most, which a wait consumes.
+    Queue,
 }
 
 /// What a wait is for. `caller` (a thread handle) is passed separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
-    /// Ready while signalled; an auto-reset event consumes the signal.
+    /// Ready while signalled; an auto-reset event consumes the signal. An
+    /// event queue is waited on the same way: it is ready while an event is
+    /// pending, which the wait consumes.
     Event(Handle),
     /// Acquire a mutex; recursive locking is refused (`Deadlock`).
     Lock(Handle),
@@ -148,6 +152,11 @@ enum Object {
         /// Another thread is joining it.
         joined: bool,
     },
+    /// An event queue: signalled like an auto-reset event, but its own kind,
+    /// so no event service reaches it.
+    Queue {
+        pending: bool,
+    },
 }
 struct Waiter<T> {
     thread: Handle,
@@ -206,6 +215,10 @@ impl<T> Waits<T> {
             abandoned: false,
         })
     }
+    /// An event queue with no pending event. O(log N).
+    pub fn queue(&mut self) -> Result<Handle, WaitError> {
+        self.insert(Object::Queue { pending: false })
+    }
     /// A guest thread: the caller identity of waits and mutex ownership, and
     /// a join target.
     pub fn thread(&mut self) -> Result<Handle, WaitError> {
@@ -233,14 +246,19 @@ impl<T> Waits<T> {
     /// Signals an event and returns how many waiters it woke, in FIFO order:
     /// a manual event wakes all and stays signalled; an auto event wakes one
     /// and stays unsignalled, or stores the signal if nobody waits (repeated
-    /// signals coalesce). O(log N + k log W) for k woken.
+    /// signals coalesce). An event queue is signalled as an auto event.
+    /// O(log N + k log W) for k woken.
     pub fn signal(&mut self, event: Handle) -> Result<usize, WaitError> {
-        let Object::Event { reset, signaled } = &mut *self.entry(event)? else {
-            return Err(WaitError::WrongKind);
-        };
-        if *reset == Reset::Manual {
-            *signaled = true;
-            return Ok(self.wake_all(event, Outcome::Signaled));
+        match &mut *self.entry(event)? {
+            Object::Event {
+                reset: Reset::Manual,
+                signaled,
+            } => {
+                *signaled = true;
+                return Ok(self.wake_all(event, Outcome::Signaled));
+            }
+            Object::Event { .. } | Object::Queue { .. } => {}
+            _ => return Err(WaitError::WrongKind),
         }
         match self.first(event) {
             Some(id) => {
@@ -248,18 +266,20 @@ impl<T> Waits<T> {
                 Ok(1)
             }
             None => {
-                if let Object::Event { signaled, .. } = &mut *self.entry(event)? {
-                    *signaled = true;
+                if let Object::Event { signaled: set, .. } | Object::Queue { pending: set } =
+                    &mut *self.entry(event)?
+                {
+                    *set = true;
                 }
                 Ok(0)
             }
         }
     }
-    /// O(log N).
+    /// Clears an event's signal or a queue's pending event. O(log N).
     pub fn reset(&mut self, event: Handle) -> Result<(), WaitError> {
         match &mut *self.entry(event)? {
-            Object::Event { signaled, .. } => {
-                *signaled = false;
+            Object::Event { signaled: set, .. } | Object::Queue { pending: set } => {
+                *set = false;
                 Ok(())
             }
             _ => Err(WaitError::WrongKind),
@@ -339,13 +359,13 @@ impl<T> Waits<T> {
         self.objects.remove(&thread);
         Ok(())
     }
-    /// Deletes an object. Waiters on an event wake with `Deleted`. An owned
-    /// mutex and a running thread are `Busy` (detach is unsupported); an
-    /// exited thread that was never joined is reaped. Returns the waiters
-    /// woken. O(log N + k log W).
+    /// Deletes an object. Waiters on an event or a queue wake with
+    /// `Deleted`. An owned mutex and a running thread are `Busy` (detach is
+    /// unsupported); an exited thread that was never joined is reaped.
+    /// Returns the waiters woken. O(log N + k log W).
     pub fn close(&mut self, handle: Handle) -> Result<usize, WaitError> {
         match *self.entry(handle)? {
-            Object::Event { .. } => {}
+            Object::Event { .. } | Object::Queue { .. } => {}
             Object::Mutex { owner: Some(_), .. } | Object::Thread { exit: None, .. } => {
                 return Err(WaitError::Busy);
             }
@@ -443,6 +463,9 @@ impl<T> Waits<T> {
                 *signaled = *reset == Reset::Manual;
                 Ok(Some(Outcome::Signaled))
             }
+            (Wait::Event(_), Object::Queue { pending }) => {
+                Ok(std::mem::take(pending).then_some(Outcome::Signaled))
+            }
             (
                 Wait::Lock(_),
                 Object::Mutex {
@@ -510,6 +533,7 @@ impl<T> Waits<T> {
             Object::Event { .. } => Kind::Event,
             Object::Mutex { .. } => Kind::Mutex,
             Object::Thread { .. } => Kind::Thread,
+            Object::Queue { .. } => Kind::Queue,
         })
     }
     /// Whether another thread is joining `thread`; false for any other

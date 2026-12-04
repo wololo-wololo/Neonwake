@@ -142,6 +142,25 @@ const fn family(service: Service) -> Service {
         NpAuthRequestCreate | NpAuthCodeGet | NpAuthIdTokenGet | NpAuthRequestPoll
         | NpAuthRequestAbort | NpAuthRequestDelete => NpAuthRequestCreate,
         ProcessArgc | ProcessArgv => ProcessArgc,
+        KernelOpen | KernelClose | KernelRead | KernelPread | KernelLseek => KernelOpen,
+        QueuedResolve | QueuedResolveEach | QueuedStat | QueuedSubmit | QueuedSubmitResult
+        | QueuedWait => QueuedResolve,
+        CommandsCreate | CommandsDestroy | CommandsReset | CommandsSetBuffer
+        | CommandsWriteLabel | ReadCommandsCreate | ReadCommandsDestroy | ReadCommandsFile => {
+            CommandsCreate
+        }
+        DisplayOpen
+        | DisplayClose
+        | DisplayOutputStatus
+        | DisplaySetBufferAttribute
+        | DisplayRegisterBuffers
+        | DisplayUnregisterBuffers
+        | DisplaySubmitFlip
+        | DisplayFlipStatus
+        | DisplayAddFlipEvent => DisplayOpen,
+        GpuSubmitDraw | GpuSubmitCompute | GpuDebugRegister => GpuSubmitDraw,
+        SleepMicros => SleepMicros,
+        EventQueueCreate | EventQueueDelete | EventQueueWait => EventQueueCreate,
     }
 }
 const TOTAL_SERVICES: usize = Service::ALL.len() + Service::NETWORK.len();

@@ -6,9 +6,12 @@ pub mod audio_out;
 pub mod catalog;
 mod clock;
 mod dispatch;
+mod equeue;
 mod errno;
 pub(crate) mod files;
 pub mod input;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod keys;
 pub mod manifest;
 mod marshal;
@@ -16,6 +19,7 @@ pub mod modules;
 pub mod network;
 mod preflight;
 mod process_exit;
+mod queued;
 mod reads;
 mod session;
 mod signature;
@@ -29,8 +33,13 @@ pub mod waits;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
-pub use dispatch::{DispatchError, Dispatcher, Service};
+pub use dispatch::{
+    ATTRIBUTE_LEN, BUFFER_ENTRY_LEN, DispatchError, Dispatcher, FLIP_STATUS_LEN, SUBMISSION_LEN,
+    Service,
+};
 pub use errno::Errno;
+#[cfg(feature = "gpu")]
+pub use gpu::MAX_FORMATS;
 pub use keys::{DESTRUCTOR_ITERATIONS, KEYS_MAX};
 pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{

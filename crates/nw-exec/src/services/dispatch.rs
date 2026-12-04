@@ -8,18 +8,18 @@
 //! before the provider's own work.
 use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sample, Sink};
 use super::clock;
-use super::errno::{self, Errno};
+use super::equeue::{self, Flips};
+use super::errno::{self, Bridge, Convention, Errno};
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::input::{Local, Profile, STATE_LEN, USER_LIST_LEN};
 use super::marshal::checked;
 use super::modules::{Image, SystemModules};
 use super::network::Network;
 use super::process_exit::ProcessExit;
-use super::reads::{ReadPath, Reads};
-use super::sync::{Objects, Step, finished};
-use super::threads::{
-    ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started, TeardownHook,
-};
+use super::queued::Queued;
+use super::reads::{Owner, ReadPath, Reads};
+use super::sync::{self, Objects, Step, finished};
+use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started, TeardownHook};
 use super::vm::Vm;
 use super::vm_calls;
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
@@ -103,7 +103,7 @@ pub enum Service {
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
     /// FreeBSD amd64 `open(path, int flags, ...) -> int`: [`Self::FileOpen`]
-    /// under the POSIX error convention (see [`Self::posix_file`]).
+    /// under the POSIX error convention (see [`Self::file_bridge`]).
     PosixOpen,
     /// FreeBSD `close(int) -> int`: [`Self::FileClose`], POSIX convention.
     PosixClose,
@@ -232,7 +232,110 @@ pub enum Service {
     /// `() -> argv`: the root entry block's inline vector, the same
     /// writable words the entry received.
     ProcessArgv,
+    /// Kernel `open(path, int flags, mode) -> int`: [`Self::FileOpen`] under
+    /// the SCE status convention (see [`Self::file_bridge`]).
+    KernelOpen,
+    /// Kernel `close(int) -> int`: [`Self::FileClose`], SCE status.
+    KernelClose,
+    /// Kernel `read(int, void *, size_t) -> ssize_t`: [`Self::FileRead`],
+    /// SCE status.
+    KernelRead,
+    /// Kernel `pread(int, void *, size_t, off_t) -> ssize_t`:
+    /// [`Self::FilePread`], SCE status.
+    KernelPread,
+    /// Kernel `lseek(int, off_t, int) -> off_t`: [`Self::FileSeek`], SCE
+    /// status.
+    KernelLseek,
+    /// Queued reads (`queued`), kernel side, POSIX convention:
+    /// `(prefix, paths, count, ids out, sizes out, word) -> int`, one read
+    /// id and file size per `prefix + path`. The last word is never touched.
+    QueuedResolve,
+    /// [`Self::QueuedResolve`] for an array of paths answered one by one.
+    QueuedResolveEach,
+    /// `(id, record) -> int`: always refused (EOPNOTSUPP or EBADF).
+    QueuedStat,
+    /// `(commands, priority) -> int`: runs a command buffer's records.
+    QueuedSubmit,
+    /// `(commands, priority, result out, submission out) -> int`.
+    QueuedSubmitResult,
+    /// `(submission) -> int`, blocking until that submission has run.
+    QueuedWait,
+    /// Queued reads, command library: `(commands) -> int`, a new command
+    /// buffer object. Its errors end the session (no status is known).
+    CommandsCreate,
+    /// `(commands) -> int`.
+    CommandsDestroy,
+    /// `(commands) -> int`: drops every record.
+    CommandsReset,
+    /// `(commands, base, size) -> int`: where records are written.
+    CommandsSetBuffer,
+    /// `(commands, label, value, flags) -> int`: a record that writes the
+    /// 32-bit `value` at `label` once every earlier record has run.
+    CommandsWriteLabel,
+    /// `(commands, word, word) -> int`: lets the buffer take read records.
+    ReadCommandsCreate,
+    /// `(commands, word, word) -> int`.
+    ReadCommandsDestroy,
+    /// `(commands, word, word, id, destination, len, offset) -> int`: a
+    /// record that reads `len` bytes of file `id` at `offset`.
+    ReadCommandsFile,
+    /// `(user, bus type, index, parameter) -> display handle`, over the
+    /// installed GPU provider (docs/GPU_PROVIDERS.md). Only the main output
+    /// opens; the auxiliary one is `ENODEV`.
+    DisplayOpen,
+    /// `(display) -> 0`; the display's registrations are dropped.
+    DisplayClose,
+    /// `(display, record) -> EOPNOTSUPP` for an open display: no output
+    /// state is reported, and the record is never touched.
+    DisplayOutputStatus,
+    /// `(record out, pixel format, tiling, width, height, option, 0, 0) ->
+    /// 0`, filling the [`ATTRIBUTE_LEN`]-byte attribute record.
+    DisplaySetBufferAttribute,
+    /// `(display, set, start index, entries, count, attribute record, 0, 0)
+    /// -> 0`: registers `count` buffers whose addresses lead each
+    /// [`BUFFER_ENTRY_LEN`]-byte entry, all or none.
+    DisplayRegisterBuffers,
+    /// `(display, set) -> 0`, unregistering every buffer of the set.
+    DisplayUnregisterBuffers,
+    /// `(display, buffer index or -1 for blank, flip mode, argument) -> 0`,
+    /// after every earlier submission.
+    DisplaySubmitFlip,
+    /// `(display, status record out) -> 0`, writing the
+    /// [`FLIP_STATUS_LEN`]-byte record.
+    DisplayFlipStatus,
+    /// `(submission record) -> 0` on the graphics queue; the submission is
+    /// complete when it returns, and every refusal stops the session.
+    GpuSubmitDraw,
+    /// `(compute queue, submission record) -> 0`, as `GpuSubmitDraw`.
+    GpuSubmitCompute,
+    /// `(...) -> 0`: a debug registration, which no output follows.
+    GpuDebugRegister,
+    /// Kernel `(microseconds) -> int`: sleeps the calling thread on the
+    /// guest monotonic clock; POSIX convention (see [`Self::posix`]).
+    SleepMicros,
+    /// Kernel `(queue out, name) -> int`: a new event queue. The name is a
+    /// label that is never read. POSIX convention.
+    EventQueueCreate,
+    /// Kernel `(queue) -> int`; a waiter answers ECANCELED. POSIX convention.
+    EventQueueDelete,
+    /// Kernel `(queue, events, max, count out, timeout or null) -> int`:
+    /// waits up to the `u32` microseconds the timeout points at (null never
+    /// expires) for one event, writes the count (1, or 0 with an error) and
+    /// no event record. POSIX convention; a timeout is ETIMEDOUT.
+    EventQueueWait,
+    /// `(queue, display, user data) -> 0`: the queue gets an event for
+    /// every flip the display accepts. Display family and convention.
+    DisplayAddFlipEvent,
 }
+
+/// Bytes of the display buffer attribute record.
+pub const ATTRIBUTE_LEN: u32 = 24;
+/// Bytes of one buffer registration entry; its first 8 are the address.
+pub const BUFFER_ENTRY_LEN: u32 = 0x20;
+/// Bytes of the display flip status record.
+pub const FLIP_STATUS_LEN: u32 = 0x40;
+/// Bytes of a submission record.
+pub const SUBMISSION_LEN: u32 = 16;
 
 const I32: Arg = Arg::Int {
     width: Width::W32,
@@ -276,10 +379,20 @@ const ATTRS: Arg = Arg::In {
     len: Len::Fixed(ATTR_LEN),
     null: Null::Allowed,
 };
+/// A 32-bit result word.
+const WORD32_OUT: Arg = Arg::Out {
+    len: Len::Fixed(4),
+    null: Null::Rejected,
+};
 /// A join's value destination; null means the value is not wanted.
 const VALUE_OUT: Arg = Arg::Out {
     len: Len::Fixed(8),
     null: Null::Allowed,
+};
+/// A GPU submission record: commands address, dwords and flags.
+const SUBMISSION: Arg = Arg::In {
+    len: Len::Fixed(SUBMISSION_LEN),
+    null: Null::Rejected,
 };
 /// A full 64-bit value: a handle, a key value or an address.
 const WORD: Ret = Ret::Int {
@@ -311,7 +424,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 102] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -379,6 +492,41 @@ impl Service {
         Self::ModuleCleanupNoticeHookSet,
         Self::ProcessArgc,
         Self::ProcessArgv,
+        Self::KernelOpen,
+        Self::KernelClose,
+        Self::KernelRead,
+        Self::KernelPread,
+        Self::KernelLseek,
+        Self::QueuedResolve,
+        Self::QueuedResolveEach,
+        Self::QueuedStat,
+        Self::QueuedSubmit,
+        Self::QueuedSubmitResult,
+        Self::QueuedWait,
+        Self::CommandsCreate,
+        Self::CommandsDestroy,
+        Self::CommandsReset,
+        Self::CommandsSetBuffer,
+        Self::CommandsWriteLabel,
+        Self::ReadCommandsCreate,
+        Self::ReadCommandsDestroy,
+        Self::ReadCommandsFile,
+        Self::DisplayOpen,
+        Self::DisplayClose,
+        Self::DisplayOutputStatus,
+        Self::DisplaySetBufferAttribute,
+        Self::DisplayRegisterBuffers,
+        Self::DisplayUnregisterBuffers,
+        Self::DisplaySubmitFlip,
+        Self::DisplayFlipStatus,
+        Self::GpuSubmitDraw,
+        Self::GpuSubmitCompute,
+        Self::GpuDebugRegister,
+        Self::SleepMicros,
+        Self::EventQueueCreate,
+        Self::EventQueueDelete,
+        Self::EventQueueWait,
+        Self::DisplayAddFlipEvent,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -410,19 +558,51 @@ impl Service {
         Self::ALL.into_iter().chain(Self::NETWORK)
     }
 
-    /// The authored file service a POSIX-convention file service runs, or
-    /// `None`. Both share one provider: descriptors, cursors, read-only
-    /// capabilities and canonical copy-out are the same. Only the error
-    /// answer differs: `-1` in the declared result width, with the code in
-    /// the calling thread's errno word (FreeBSD libc `__error()`), instead
-    /// of the negated code. Success never touches errno. O(1).
-    pub fn posix_file(self) -> Option<Self> {
+    /// Whether `queued` serves this service. O(1).
+    pub(crate) fn queued(self) -> bool {
+        matches!(
+            self,
+            Self::QueuedResolve
+                | Self::QueuedResolveEach
+                | Self::QueuedStat
+                | Self::QueuedSubmit
+                | Self::QueuedSubmitResult
+                | Self::QueuedWait
+                | Self::CommandsCreate
+                | Self::CommandsDestroy
+                | Self::CommandsReset
+                | Self::CommandsSetBuffer
+                | Self::CommandsWriteLabel
+                | Self::ReadCommandsCreate
+                | Self::ReadCommandsDestroy
+                | Self::ReadCommandsFile
+        )
+    }
+
+    /// The authored file service a bridged file service runs, and how the
+    /// bridge answers errors, or `None`. Both share one provider:
+    /// descriptors, cursors, read-only capabilities and canonical copy-out
+    /// are the same, and so is a success value. Only the error answer
+    /// differs from the authored negated code:
+    /// - [`Bridge::Posix`]: `-1` in the declared result width, with the code
+    ///   in the calling thread's errno word (FreeBSD libc `__error()`);
+    /// - [`Bridge::Status`]: the code's SCE status ([`Errno::status`]), with
+    ///   no errno write.
+    ///
+    /// O(1).
+    pub(crate) fn file_bridge(self) -> Option<(Self, Bridge)> {
+        use Bridge::{Posix, Status};
         Some(match self {
-            Self::PosixOpen => Self::FileOpen,
-            Self::PosixClose => Self::FileClose,
-            Self::PosixRead => Self::FileRead,
-            Self::PosixPread => Self::FilePread,
-            Self::PosixLseek => Self::FileSeek,
+            Self::PosixOpen => (Self::FileOpen, Posix),
+            Self::PosixClose => (Self::FileClose, Posix),
+            Self::PosixRead => (Self::FileRead, Posix),
+            Self::PosixPread => (Self::FilePread, Posix),
+            Self::PosixLseek => (Self::FileSeek, Posix),
+            Self::KernelOpen => (Self::FileOpen, Status),
+            Self::KernelClose => (Self::FileClose, Status),
+            Self::KernelRead => (Self::FileRead, Status),
+            Self::KernelPread => (Self::FilePread, Status),
+            Self::KernelLseek => (Self::FileSeek, Status),
             _ => return None,
         })
     }
@@ -532,10 +712,44 @@ impl Service {
         }
     }
 
+    /// Whether a service that is not a file bridge answers errors in the
+    /// POSIX convention ([`Bridge::Posix`]): the kernel sleep and event
+    /// queue calls, like the queued-read kernel calls. O(1).
+    pub(crate) fn posix(self) -> bool {
+        matches!(
+            self,
+            Self::SleepMicros
+                | Self::EventQueueCreate
+                | Self::EventQueueDelete
+                | Self::EventQueueWait
+        )
+    }
+
+    /// Whether this is a GPU submission or display service, run over the
+    /// installed GPU provider. O(1). The debug registration needs none.
+    pub const fn is_gpu(self) -> bool {
+        matches!(
+            self,
+            Self::DisplayOpen
+                | Self::DisplayClose
+                | Self::DisplayOutputStatus
+                | Self::DisplaySetBufferAttribute
+                | Self::DisplayRegisterBuffers
+                | Self::DisplayUnregisterBuffers
+                | Self::DisplaySubmitFlip
+                | Self::DisplayFlipStatus
+                | Self::GpuSubmitDraw
+                | Self::GpuSubmitCompute
+        )
+    }
+
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
-    fn path_arg(self, i: usize) -> bool {
-        matches!(self, Self::FileOpen | Self::PathStat) && i == 0
+    pub(super) fn path_arg(self, i: usize) -> bool {
+        matches!(
+            self,
+            Self::FileOpen | Self::PathStat | Self::QueuedResolve | Self::QueuedResolveEach
+        ) && i == 0
     }
 
     /// The declared System V signature. O(1).
@@ -544,11 +758,17 @@ impl Service {
             Self::FileOpen => signature(&[PATH, U32], STATUS),
             // C `int` flags; a mode in the variadic third register is never
             // consumed, since creation is EROFS on the read-only mounts.
-            Self::PosixOpen => signature(&[PATH, I32], STATUS),
-            Self::FileClose | Self::PosixClose => signature(&[I32], STATUS),
-            Self::FileRead | Self::PosixRead => signature(&[I32, DESTINATION, U64], SIZE),
-            Self::FilePread | Self::PosixPread => signature(&[I32, DESTINATION, U64, I64], SIZE),
-            Self::FileSeek | Self::PosixLseek => signature(&[I32, I64, I32], SIZE),
+            Self::PosixOpen | Self::KernelOpen => signature(&[PATH, I32], STATUS),
+            Self::FileClose | Self::PosixClose | Self::KernelClose => signature(&[I32], STATUS),
+            Self::FileRead | Self::PosixRead | Self::KernelRead => {
+                signature(&[I32, DESTINATION, U64], SIZE)
+            }
+            Self::FilePread | Self::PosixPread | Self::KernelPread => {
+                signature(&[I32, DESTINATION, U64, I64], SIZE)
+            }
+            Self::FileSeek | Self::PosixLseek | Self::KernelLseek => {
+                signature(&[I32, I64, I32], SIZE)
+            }
             Self::FileStat => signature(&[I32, RECORD], STATUS),
             Self::PathStat => signature(&[PATH, RECORD], STATUS),
             Self::EventCreate => signature(&[HANDLE_OUT, U32, U32], STATUS),
@@ -630,6 +850,82 @@ impl Service {
             Self::NpAccountAgeGet => signature(&[I32, I32, U64], STATUS),
             Self::NpAuthCodeGet => signature(&[I32, U64, U64, U64], STATUS),
             Self::NpAuthIdTokenGet => signature(&[I32, U64, U64], STATUS),
+            // The parameter must be null and is never dereferenced.
+            Self::DisplayOpen => signature(&[I32, I32, I32, U64], STATUS),
+            Self::DisplayClose => signature(&[I32], STATUS),
+            // The output status record's layout is not decoded, so its
+            // address is a number that is never dereferenced.
+            Self::DisplayOutputStatus => signature(&[I32, U64], STATUS),
+            Self::DisplaySetBufferAttribute => signature(
+                &[
+                    Arg::Out {
+                        len: Len::Fixed(ATTRIBUTE_LEN),
+                        null: Null::Rejected,
+                    },
+                    U64,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                ],
+                STATUS,
+            ),
+            // The entries are read by the service once the count is checked.
+            Self::DisplayRegisterBuffers => signature(
+                &[
+                    I32,
+                    I32,
+                    I32,
+                    U64,
+                    I32,
+                    Arg::In {
+                        len: Len::Fixed(ATTRIBUTE_LEN),
+                        null: Null::Rejected,
+                    },
+                    U32,
+                    U32,
+                ],
+                STATUS,
+            ),
+            Self::DisplayUnregisterBuffers => signature(&[I32, I32], STATUS),
+            Self::DisplaySubmitFlip => signature(&[I32, I32, I32, I64], STATUS),
+            Self::DisplayFlipStatus => signature(
+                &[
+                    I32,
+                    Arg::Out {
+                        len: Len::Fixed(FLIP_STATUS_LEN),
+                        null: Null::Rejected,
+                    },
+                ],
+                STATUS,
+            ),
+            // The commands the record names are decoded from canonical
+            // memory by the provider, not marshalled.
+            Self::GpuSubmitDraw => signature(&[SUBMISSION], STATUS),
+            Self::GpuSubmitCompute => signature(&[U32, SUBMISSION], STATUS),
+            // No argument is read: the registration has no effect.
+            Self::GpuDebugRegister => signature(&[], STATUS),
+            Self::SleepMicros => signature(&[U32], STATUS),
+            // The name is a label, never dereferenced.
+            Self::EventQueueCreate => signature(&[HANDLE_OUT, U64], STATUS),
+            Self::EventQueueDelete => signature(&[U64], STATUS),
+            // No event record is written, so the events address is a number.
+            Self::EventQueueWait => signature(
+                &[
+                    U64,
+                    U64,
+                    I32,
+                    WORD32_OUT,
+                    Arg::In {
+                        len: Len::Fixed(4),
+                        null: Null::Allowed,
+                    },
+                ],
+                STATUS,
+            ),
+            Self::DisplayAddFlipEvent => signature(&[U64, I32, U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -637,6 +933,24 @@ impl Service {
                 }],
                 WORD,
             ),
+            // Counted arrays are copied by `queued`; the last word is opaque.
+            Self::QueuedResolve | Self::QueuedResolveEach => {
+                signature(&[PATH, U64, U32, U64, U64, U64], STATUS)
+            }
+            Self::QueuedStat => signature(&[U32, U64], STATUS),
+            Self::QueuedSubmit => signature(&[U64, U32], STATUS),
+            Self::QueuedSubmitResult => signature(&[U64, U32, WORD32_OUT, WORD32_OUT], STATUS),
+            Self::QueuedWait => signature(&[U32], STATUS),
+            // A command buffer object is a key, never dereferenced.
+            Self::CommandsCreate | Self::CommandsDestroy | Self::CommandsReset => {
+                signature(&[U64], STATUS)
+            }
+            Self::CommandsSetBuffer => signature(&[U64, U64, U64], STATUS),
+            Self::CommandsWriteLabel => signature(&[U64, U64, U64, U32], STATUS),
+            Self::ReadCommandsCreate | Self::ReadCommandsDestroy => {
+                signature(&[U64, U64, U64], STATUS)
+            }
+            Self::ReadCommandsFile => signature(&[U64, U64, U64, U32, U64, U64, U64], STATUS),
         }
     }
     /// An implemented provider of this service under `key`.
@@ -704,7 +1018,10 @@ pub struct Dispatcher {
     // Stop reader threads before dropping the handles their jobs use.
     reads: Reads,
     files: Files,
+    queued: Queued,
     sync: Objects,
+    /// The event queues each display's flips trigger.
+    flips: Flips,
     process_exit: Option<ProcessExit>,
     /// System-module activations; qualifies nothing until a table is attached.
     modules: SystemModules,
@@ -720,6 +1037,9 @@ pub struct Dispatcher {
     /// the argument getters answer from. `None` without one: a getter call
     /// then stops the session rather than invent arguments.
     arguments: Option<GuestVa>,
+    /// The GPU submission and display provider, once installed.
+    #[cfg(feature = "gpu")]
+    gpu: Option<Box<super::gpu::Gpu>>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -820,7 +1140,9 @@ impl Dispatcher {
             reads: Reads::new(reads.limits, &files, reads.notifier)
                 .map_err(|_| DispatchError::Thread)?,
             files: Files::new(files),
+            queued: Queued::default(),
             sync: Objects::new(clock, limits),
+            flips: Flips::default(),
             process_exit,
             modules: SystemModules::unissued(),
             local: Local::new(Profile::default(), None),
@@ -828,6 +1150,8 @@ impl Dispatcher {
             vm: None,
             network: Network::new(),
             arguments: None,
+            #[cfg(feature = "gpu")]
+            gpu: None,
         })
     }
 
@@ -882,6 +1206,65 @@ impl Dispatcher {
     /// The memory services' state, for inspection.
     pub fn memory_services(&self) -> Option<&Vm> {
         self.vm.as_ref()
+    }
+
+    /// Installs the GPU provider the GPU submission and display services
+    /// run on, with the binding's pixel-format words: each guest format
+    /// word the attribute service accepts and the provider format it names.
+    /// Without a provider, such a call stops the session
+    /// (`UnsupportedProfile`); it never succeeds silently. Each call checks
+    /// that the provider's canonical memory is the session's. A second
+    /// install replaces nothing and is `Duplicate(0)`; a repeated format
+    /// word is `Duplicate(i)` for its entry, and more than
+    /// [`super::MAX_FORMATS`] words or a zero word is `Limits`.
+    #[cfg(feature = "gpu")]
+    pub fn install_gpu(
+        &mut self,
+        provider: nw_vulkan::provider::Provider,
+        formats: &[(u64, nw_vulkan::provider::PixelFormat)],
+    ) -> Result<(), DispatchError> {
+        if self.gpu.is_some() {
+            return Err(DispatchError::Duplicate(0));
+        }
+        self.gpu = Some(Box::new(super::gpu::Gpu::new(provider, formats)?));
+        Ok(())
+    }
+
+    /// Runs a GPU submission or display service over the installed
+    /// provider (`super::gpu`).
+    #[cfg(feature = "gpu")]
+    fn gpu<P: MemoryPort>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        service: Service,
+        request: &Request,
+    ) -> Result<Result<u64, Errno>, Error> {
+        let gpu = self.gpu.as_deref_mut().ok_or(Error::UnsupportedProfile)?;
+        super::gpu::serve(gpu, coordinator, sealed, service, request)
+    }
+    /// Whether `display` is open on the installed provider; without one the
+    /// call stops the session, as every display service does. O(1).
+    #[cfg(feature = "gpu")]
+    fn display_open(&self, display: u32) -> Result<bool, Error> {
+        let gpu = self.gpu.as_deref().ok_or(Error::UnsupportedProfile)?;
+        Ok(gpu.provider.is_open(display))
+    }
+    /// Without the `gpu` feature no display can be open.
+    #[cfg(not(feature = "gpu"))]
+    fn display_open(&self, _: u32) -> Result<bool, Error> {
+        Err(Error::UnsupportedProfile)
+    }
+    /// Without the `gpu` feature no provider can be installed.
+    #[cfg(not(feature = "gpu"))]
+    fn gpu<P: MemoryPort>(
+        &mut self,
+        _: &Coordinator<P>,
+        _: &mut Sealed,
+        _: Service,
+        _: &Request,
+    ) -> Result<Result<u64, Errno>, Error> {
+        Err(Error::UnsupportedProfile)
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -1059,6 +1442,11 @@ impl Dispatcher {
     pub(super) fn hold_reads(&mut self, held: bool) {
         self.reads.hooks.held = held;
     }
+    /// Calls blocked until a queued submission has run.
+    #[cfg(test)]
+    pub(super) fn queued_waits(&self) -> usize {
+        self.queued.waits()
+    }
     /// Seeks blocked behind a read at their descriptor offset.
     #[cfg(test)]
     pub(super) fn seeks_waiting(&self) -> usize {
@@ -1107,7 +1495,7 @@ impl Dispatcher {
     pub fn has_ready(&self) -> bool {
         self.sync.waits.has_ready()
             || self.reads.has_ready()
-            || self.audio.as_ref().is_some_and(Audio::has_ready)
+            || self.audio.as_ref().is_some_and(Audio::has_ready) || self.queued.has_ready()
     }
     /// Removes every blocked wait and read and returns their tokens. For
     /// after `Coordinator::cancel`, `close` or `abort` only (see
@@ -1120,6 +1508,7 @@ impl Dispatcher {
         if let Some(audio) = &mut self.audio {
             tokens.extend(audio.drain());
         }
+        tokens.extend(self.queued.drain());
         Ok(tokens)
     }
 
@@ -1344,11 +1733,33 @@ impl Dispatcher {
             let rax = vm_calls::serve(vm, coordinator, sealed, service, &request)?;
             return coordinator.respond(sealed, participant, signature.ret.reply(rax));
         }
-        // A POSIX file service runs its authored provider and answers errors
-        // through the caller's errno word, which outlives a blocked call.
-        let (service, posix) = match service.posix_file() {
-            Some(file) => (file, Some(GuestVa(self.sync.threads.errno(participant)?))),
-            None => (service, None),
+        if service.queued() {
+            let errno = GuestVa(self.sync.threads.errno(participant)?);
+            let call = super::queued::Call {
+                participant,
+                service,
+                request: &request,
+                errno,
+            };
+            return self
+                .queued
+                .serve(&mut self.files, coordinator, sealed, call);
+        }
+        // A bridged file service runs its authored provider and answers
+        // errors in its own convention; a POSIX caller's errno word outlives
+        // a blocked call. The kernel sleep and queue calls answer in the POSIX
+        // convention too.
+        let (service, convention) = match service.file_bridge() {
+            Some((file, Bridge::Posix)) => (
+                file,
+                Convention::Posix(GuestVa(self.sync.threads.errno(participant)?)),
+            ),
+            Some((file, Bridge::Status)) => (file, Convention::Status),
+            None if service.posix() => (
+                service,
+                Convention::Posix(GuestVa(self.sync.threads.errno(participant)?)),
+            ),
+            None => (service, Convention::Negated),
         };
         let answer = match service {
             // Refused without entering guest access: no argument is read.
@@ -1454,7 +1865,8 @@ impl Dispatcher {
                     Plan::Answer(answer) => answer,
                     Plan::Later(call) => {
                         let token = coordinator.block(sealed, participant)?;
-                        return self.reads.start(&mut self.files, call, token, posix);
+                        let owner = Owner::Call { token, convention };
+                        return self.reads.start(&mut self.files, call, owner);
                     }
                     Plan::Now(_) => return Err(Error::Host),
                 }
@@ -1480,7 +1892,7 @@ impl Dispatcher {
                             offset,
                             whence,
                             token,
-                            posix,
+                            convention,
                         );
                     }
                 }
@@ -1551,11 +1963,100 @@ impl Dispatcher {
                     }
                 }
             }
+            Service::SleepMicros => {
+                // A 32-bit integer argument cannot fault.
+                let args = coordinator
+                    .service(sealed, |access| decode(access, &signature, &request))?
+                    .map_err(|_| Error::Host)?;
+                let micros = int(&args, 0)? as u32;
+                let cookie = service as u64;
+                match self.sync.sleep(participant, micros, cookie, || {
+                    coordinator.block(sealed, participant)
+                })? {
+                    Step::Blocked => return Ok(()),
+                    Step::Answer(answer) => answer,
+                }
+            }
+            Service::EventQueueWait => {
+                match coordinator.service(sealed, |access| decode(access, &signature, &request))? {
+                    Err(fault) => Err(Errno::of_fault(fault, false)),
+                    Ok(args) => {
+                        let (raw, events, max) = (int(&args, 0)?, int(&args, 1)?, int(&args, 2)?);
+                        // Only a non-null events array and a positive count
+                        // are proven; any other shape stops the session.
+                        if events == 0 || max < 1 {
+                            return Err(Error::UnsupportedProfile);
+                        }
+                        let Some(Value::Pointer(Some(count))) = args.value(3) else {
+                            return Err(Error::Host);
+                        };
+                        let timeout = match args.input(4) {
+                            None => sync::INFINITE,
+                            Some(word) => {
+                                let word = word.try_into().map_err(|_| Error::Host)?;
+                                u64::from(u32::from_le_bytes(word)) * 1_000
+                            }
+                        };
+                        let cookie = equeue::cookie(service, count)?;
+                        let step = self.sync.wait(
+                            participant,
+                            Kind::Queue,
+                            raw as u64,
+                            Some(timeout),
+                            cookie,
+                            || coordinator.block(sealed, participant),
+                        )?;
+                        match step {
+                            Step::Blocked => return Ok(()),
+                            Step::Answer(answer) => coordinator.service(sealed, |access| {
+                                equeue::delivered(access, count, answer)
+                            })?,
+                        }
+                    }
+                }
+            }
+            Service::DisplayAddFlipEvent => {
+                // Three integer arguments cannot fault.
+                let args = coordinator
+                    .service(sealed, |access| decode(access, &signature, &request))?
+                    .map_err(|_| Error::Host)?;
+                let (raw, display) = (int(&args, 0)? as u64, int(&args, 1)? as u32);
+                // No event record is written, so user data could never come
+                // back: only the proven 0 is accepted.
+                if int(&args, 2)? != 0 {
+                    return Err(Error::UnsupportedProfile);
+                }
+                // Without a provider it stops the session before any guest
+                // error, as every display service does.
+                let open = self.display_open(display)?;
+                match self.sync.queue_handle(raw) {
+                    Err(errno) => Err(errno),
+                    Ok(_) if !open => Err(Errno::EBADF),
+                    Ok(queue) if self.flips.add(queue, display) => Ok(0),
+                    // A second source on one queue is not proven.
+                    Ok(_) => return Err(Error::UnsupportedProfile),
+                }
+            }
+            service if service.is_gpu() => {
+                let answer = self.gpu(coordinator, sealed, service, &request)?;
+                // The display handle, as the provider decoded it.
+                let display = request.args[0] as u32;
+                match service {
+                    Service::DisplaySubmitFlip if answer.is_ok() => {
+                        self.flips.flipped(display, &mut self.sync.waits)?;
+                    }
+                    Service::DisplayClose if answer.is_ok() => {
+                        self.flips.remove_display(display, &mut self.sync.waits)?;
+                    }
+                    _ => {}
+                }
+                answer
+            }
             _ => coordinator.service(sealed, |access| {
                 self.call(access, service, &signature, &request, participant)
             })?,
         };
-        let rax = errno::answer(coordinator, sealed, posix, answer)?;
+        let rax = errno::answer(coordinator, sealed, convention, answer)?;
         coordinator.respond(sealed, participant, signature.ret.reply(rax))
     }
 
@@ -1597,6 +2098,18 @@ impl Dispatcher {
             Service::EventSignal => self.sync.signal(int(&args, 0)? as u64),
             Service::EventClose => self.sync.close(int(&args, 0)? as u64, Kind::Event),
             Service::MutexClose => self.sync.close(int(&args, 0)? as u64, Kind::Mutex),
+            Service::EventQueueCreate => {
+                let created = self.sync.queue()?;
+                self.created(access, &args, created)
+            }
+            Service::EventQueueDelete => {
+                let raw = int(&args, 0)? as u64;
+                let deleted = self.sync.close(raw, Kind::Queue)?;
+                if let (Ok(_), Some(queue)) = (deleted, Handle::from_raw(raw)) {
+                    self.flips.remove_queue(queue);
+                }
+                Ok(deleted)
+            }
             Service::MutexUnlock => self.sync.unlock(participant, int(&args, 0)? as u64),
             Service::ThreadDetach => {
                 let sync = &mut self.sync;
@@ -1650,7 +2163,45 @@ impl Dispatcher {
             | Service::PosixClose
             | Service::PosixRead
             | Service::PosixPread
-            | Service::PosixLseek => Err(Error::Host),
+            | Service::PosixLseek
+            | Service::KernelOpen
+            | Service::KernelClose
+            | Service::KernelRead
+            | Service::KernelPread
+            | Service::KernelLseek
+            // `serve` hands these to `queued`.
+            | Service::QueuedResolve
+            | Service::QueuedResolveEach
+            | Service::QueuedStat
+            | Service::QueuedSubmit
+            | Service::QueuedSubmitResult
+            | Service::QueuedWait
+            | Service::CommandsCreate
+            | Service::CommandsDestroy
+            | Service::CommandsReset
+            | Service::CommandsSetBuffer
+            | Service::CommandsWriteLabel
+            | Service::ReadCommandsCreate
+            | Service::ReadCommandsDestroy
+            | Service::ReadCommandsFile
+            // `serve` runs these over the GPU provider.
+            | Service::DisplayOpen
+            | Service::DisplayClose
+            | Service::DisplayOutputStatus
+            | Service::DisplaySetBufferAttribute
+            | Service::DisplayRegisterBuffers
+            | Service::DisplayUnregisterBuffers
+            | Service::DisplaySubmitFlip
+            | Service::DisplayFlipStatus
+            | Service::GpuSubmitDraw
+            | Service::GpuSubmitCompute
+            // `serve` runs these over the wait table.
+            | Service::SleepMicros
+            | Service::EventQueueWait
+            | Service::DisplayAddFlipEvent => Err(Error::Host),
+            // A debug registration has no effect and reads no argument; the
+            // title checks none of its answers (docs/GPU_PROVIDERS.md).
+            Service::GpuDebugRegister => Ok(Ok(0)),
             Service::CxaExitRegister | Service::CxaExitFinalize | Service::ThreadExitHookSet | Service::ModuleCleanupQueryHookSet | Service::ModuleCleanupNoticeHookSet => {
                 Err(Error::UnsupportedProfile)
             }
@@ -1828,35 +2379,55 @@ impl Dispatcher {
         coordinator
             .check_service(sealed, &self.owner)
             .map_err(|error| (0, error))?;
-        let waits = self
-            .sync
-            .waits
-            .complete_ready(coordinator, sealed, |access, completion| {
-                // Only a join ends with `Joined`; its cookie is the value
-                // destination (0 for none), revalidated here.
-                if let Outcome::Joined(value) = completion.outcome {
-                    let rax = joined(access, completion.cookie, value)?.unwrap_or_else(Errno::ret);
-                    return Ok(Service::ThreadJoin.signature().ret.reply(rax));
+        let Objects { waits, threads, .. } = &mut self.sync;
+        let waits = waits.complete_ready(coordinator, sealed, |access, completion| {
+            // Only a join ends with `Joined`; its cookie is the value
+            // destination (0 for none), revalidated here.
+            if let Outcome::Joined(value) = completion.outcome {
+                let rax = joined(access, completion.cookie, value)?.unwrap_or_else(Errno::ret);
+                return Ok(Service::ThreadJoin.signature().ret.reply(rax));
+            }
+            // Other cookies name the service (`equeue::cookie`); a queue
+            // wait's also holds its count destination.
+            let service = equeue::service(completion.cookie).ok_or(Error::Host)?;
+            let mut answer = finished(completion.outcome)?;
+            if service == Service::EventQueueWait {
+                answer = equeue::delivered(access, equeue::count(completion.cookie), answer)?;
+            }
+            let rax = match answer {
+                Ok(value) => value,
+                // The waiting thread is alive: it is blocked here.
+                Err(errno) if service.posix() => {
+                    errno::posix(access, threads.errno_of(completion.thread)?, errno)?
                 }
-                let rax = finished(completion.outcome)?.unwrap_or_else(Errno::ret);
-                let service = Service::ALL
-                    .get(completion.cookie as usize)
-                    .ok_or(Error::Host)?;
-                Ok(service.signature().ret.reply(rax))
-            })?;
+                Err(errno) => errno.ret(),
+            };
+            Ok(service.signature().ret.reply(rax))
+        })?;
         let audio = match &mut self.audio {
             Some(audio) => audio
                 .complete(coordinator, sealed, |rax| {
                     Service::AudioOutOutput.signature().ret.reply(rax)
                 })
-                .map_err(|(n, error)| (waits + n, error))?,
+                .map_err(|(n, error)| (done + n, error))?,
             None => 0,
         };
         let done = waits + audio;
-        self.reads
+        let reads = self
+            .reads
             .pump(&mut self.files, coordinator, sealed)
             .map(|n| done + n)
-            .map_err(|(n, error)| (done + n, error))
+            .map_err(|(n, error)| (done + n, error))?;
+        self.queued
+            .pump(
+                &mut self.files,
+                &mut self.reads,
+                coordinator,
+                sealed,
+                &self.owner,
+            )
+            .map(|n| reads + n)
+            .map_err(|(n, error)| (reads + n, error))
     }
 }
 
@@ -1879,7 +2450,7 @@ fn joined<P: MemoryPort>(
 }
 
 /// Writes one staged output, all or nothing; a fault is EFAULT.
-fn deliver<P: MemoryPort>(
+pub(super) fn deliver<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     args: &Args,
     bytes: &[u8],
@@ -1890,6 +2461,9 @@ fn deliver<P: MemoryPort>(
         .map_err(|fault| Errno::of_fault(fault, false)))
 }
 
+#[cfg(test)]
+#[path = "dispatch_gpu_tests.rs"]
+mod gpu_tests;
 #[cfg(test)]
 #[path = "dispatch_tests.rs"]
 mod tests;

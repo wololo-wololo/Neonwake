@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::errno::Bridge;
 use nw_loader::container::{
     binding::Resolution,
     sparse::{
@@ -505,6 +506,45 @@ fn leaders() -> impl Iterator<Item = Service> {
 }
 
 #[test]
+fn display_submission_sleep_and_event_queue_services_form_their_families() {
+    use Service::*;
+    let members = |leader| {
+        Service::ALL
+            .into_iter()
+            .filter(|s| family(*s) == leader)
+            .collect::<Vec<_>>()
+    };
+    // Each group is exactly the services its provider group performs; the
+    // unqualified calls (ring setup, flip rate, attribute changes) have no
+    // service to be admitted as. The flip event registration is the display
+    // library's, so it joins the display family.
+    assert_eq!(
+        members(DisplayOpen),
+        [
+            DisplayOpen,
+            DisplayClose,
+            DisplayOutputStatus,
+            DisplaySetBufferAttribute,
+            DisplayRegisterBuffers,
+            DisplayUnregisterBuffers,
+            DisplaySubmitFlip,
+            DisplayFlipStatus,
+            DisplayAddFlipEvent,
+        ]
+    );
+    assert_eq!(
+        members(GpuSubmitDraw),
+        [GpuSubmitDraw, GpuSubmitCompute, GpuDebugRegister]
+    );
+    // The kernel sleep stands alone; the event queue calls are one family.
+    assert_eq!(members(SleepMicros), [SleepMicros]);
+    assert_eq!(
+        members(EventQueueCreate),
+        [EventQueueCreate, EventQueueDelete, EventQueueWait]
+    );
+}
+
+#[test]
 fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
     // The pre-#132 runtime fold, in the mask's width, is the oracle of the
     // const table: each leader's entry is exactly its family, every other
@@ -614,6 +654,34 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
         build(&Service::ALL[..10], false),
         Err(Error::Ownership)
     ));
+    // The POSIX and kernel file bridges are separate families: a library
+    // that supplies only one convention is complete.
+    for bridge in [Bridge::Posix, Bridge::Status] {
+        let members: Vec<_> = Service::ALL
+            .into_iter()
+            .filter(|s| s.file_bridge().is_some_and(|(_, b)| b == bridge))
+            .collect();
+        assert_eq!(members.len(), 5);
+        assert!(build(&members, false).is_ok(), "{bridge:?} alone");
+    }
+    // Queued reads are two families, the kernel calls and the command
+    // library, each complete in its own library.
+    let queued = |leader| {
+        Service::ALL
+            .into_iter()
+            .filter(move |s| s.queued() && family(*s) == leader)
+            .collect::<Vec<_>>()
+    };
+    let (kernel, library) = (
+        queued(Service::QueuedResolve),
+        queued(Service::CommandsCreate),
+    );
+    assert_eq!((kernel.len(), library.len()), (6, 8));
+    let all = Service::ALL.into_iter().filter(|s| s.queued()).count();
+    assert_eq!(kernel.len() + library.len(), all);
+    for members in [kernel, library] {
+        assert!(build(&members, false).is_ok(), "{members:?} alone");
+    }
 }
 
 #[test]

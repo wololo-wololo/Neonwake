@@ -587,7 +587,7 @@ The abstract services listed above return the negated guest error number in RAX,
 sign-extended from
 the declared result width. The stat record is the file size (u64 LE), the mode
 `S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
-variables, sleeps and directories have no service.
+variables and directories have no service (the microsecond sleep and event queues are in Sleep and event queues below).
 Their imports stay `Unsupported` until the matrix shows a need for them.
 Module lifecycle requests are classified in [module lifecycle](MODULE_LIFECYCLE.md).
 Directories are typed unsupported: a directory path is ENOENT (no directory
@@ -602,7 +602,7 @@ fabricated offset is not.
 `PosixOpen`, `PosixClose`, `PosixRead`, `PosixPread` and `PosixLseek` have
 the FreeBSD amd64 libc signatures of `open`, `close`, `read`, `pread` and
 `lseek`. `open` flags are a C `int`, and its variadic mode is never consumed
-because creation is EROFS. `Service::posix_file` maps each one to its authored
+because creation is EROFS. `Service::file_bridge` maps each one to its authored
 service, so descriptors, cursors, the offset lock, read-only capabilities,
 prefix copy-out and error order are shared, not duplicated. Only the error
 answer differs, as in the FreeBSD `read(2)`/`open(2)` RETURN VALUES: `-1` in
@@ -615,6 +615,249 @@ catalog family. Stat has no POSIX form: FreeBSD `struct stat` is not the
 authored 16-byte record, and no layout is invented. Binding a console import
 to these services is still the private requirement matrix's decision; this
 admits no import by name.
+
+#### SCE status convention for files (#132)
+
+`KernelOpen`, `KernelClose`, `KernelRead`, `KernelPread` and `KernelLseek`
+are the kernel file API: the same signatures as the POSIX services (`int`
+results for open and close, `ssize_t`/`off_t` for read, pread and seek).
+`Service::file_bridge` maps them onto the same authored services, so only the
+error answer differs again: the error's SCE kernel status, `0x8002_0000 |
+code` as a negative 32-bit `int`, sign-extended to 64 bits (`Errno::status`).
+No errno word is written, and a blocked read or seek carries the convention to
+its completion like the POSIX one. Success values are unchanged (a descriptor,
+`0` for close, a count or an offset).
+
+- Decision: one status per FreeBSD code, `0x8002_0000 | code`, for codes
+  `1..=94` only, because the public SCE kernel error table and FreeBSD
+  `errno.h` give each of those numbers the same name and diverge from 95
+  (FreeBSD `ENOTRECOVERABLE`) (enforced by
+  `errno_status_follows_the_public_kernel_table_through_ecapmode_only`).
+- Decision: an error without a confirmed status refuses the call with
+  `UnsupportedProfile` instead of inventing a status, because a wrong status
+  is a silent wrong answer (enforced by
+  `a_status_answer_refuses_an_error_without_a_confirmed_status`). The file
+  services produce no such code.
+- Decision: the status is sign-extended in every result width, because
+  callers test an `int` result by its sign and use a 64-bit read or seek
+  result whole, so the same negative value must reach both (enforced by
+  `kernel_file_services_answer_the_sce_status_and_never_touch_errno`).
+- Decision: no kernel stat, because the console stat record is not the
+  authored 16-byte record, and call-site evidence covers only a few of its
+  fields, not the whole layout. Those imports stay first-stop refusals.
+
+The five form one catalog family, apart from the POSIX one. As with the POSIX
+services, binding an import to them is the private requirement matrix's
+decision.
+
+#### Queued reads (#132)
+
+A second read path names files by a read id and reads them through command
+buffers: the caller encodes read and label records into a guest buffer, submits
+it, and either polls a label in guest memory or waits for the submission.
+`services::queued` serves both halves, and both are host imports, so the record
+encoding is ours. It reuses the authored file services: lookups go through
+`Files` (normalization, the read-only manifest, capability refusals) and every
+read runs on the existing read pool (`Reads`, owned by a submission instead of
+a blocked call), so slicing, per-epoch copy caps and cancellation are shared.
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `QueuedResolve`, `QueuedResolveEach` | prefix (`Str`), path pointer array, count (u32), ids out (u32 each), sizes out (u64 each), an opaque word | 0 |
+| `QueuedStat` | id (u32), record | always `-1` |
+| `QueuedSubmit` | command buffer object, priority (u32) | 0 |
+| `QueuedSubmitResult` | object, priority, result (`Out`, 4 bytes), submission id (`Out`, 4 bytes) | 0 |
+| `QueuedWait` | submission id (u32) | 0, once it ran |
+| `CommandsCreate`, `CommandsDestroy`, `CommandsReset` | object | 0 |
+| `CommandsSetBuffer` | object, base, size | 0 |
+| `CommandsWriteLabel` | object, label address, value, flags | 0 |
+| `ReadCommandsCreate`, `ReadCommandsDestroy` | object, two opaque words | 0 |
+| `ReadCommandsFile` | object, two opaque words, id, destination, length, offset (stack) | 0 |
+
+A record is 32 bytes: a kind (u32, 1 read, 2 label), then for a read its id
+(u32), destination, length and file offset (u64 each), and for a label its
+value (u32), address (u64) and two zero words. A submission reads the records
+back from the guest buffer, checks all of them, then runs them in order. A read
+runs to its end on the read pool. A label is written in a sealed epoch once
+every earlier record has run, so its bytes are in guest memory first. Read ids
+start at 1, one per normalized path for the session. The file stays pinned in
+`Files` with no descriptor and closes at session end. Submission ids start at
+1, are shared by both submit forms and are never reused.
+
+- Decision: the kernel half answers `-1` with the code in the caller's errno
+  word, not an SCE status, because private call-site evidence shows the
+  caller's own wrapper turns `-1` and errno into a status (enforced by
+  `queued_resolve_names_each_path_once_and_answers_posix_errors`).
+- Decision: fixed 32-byte records written into the guest's buffer and read
+  back at submit, because encoder and consumer are both ours and a read with
+  its label (64 bytes) fits well inside the smallest buffer the private
+  evidence shows; the guest may rewrite its buffer, so submit checks every
+  record (enforced by
+  `records_fit_the_guest_buffer_and_are_this_module_s_own_encoding` and
+  `submitted_records_are_checked_before_any_of_them_runs`).
+- Decision: a command buffer object is a key for host state, never
+  dereferenced, because its guest layout is not ours to define (enforced by
+  the unit tests, whose object address is unmapped).
+- Decision: a submit with a bad record runs none of them: an unknown id is
+  EBADF, an unwritable destination or label EFAULT, an unknown kind or a
+  nonzero reserved word EINVAL, as the authored services use those codes
+  (enforced by `submitted_records_are_checked_before_any_of_them_runs`).
+- Decision: a label is written only after the reads before it are whole,
+  driven by read completion and never by a timer (enforced by
+  `a_queued_read_writes_its_label_only_after_every_byte_landed`, which holds
+  the reads across epochs and a long clock advance, and by
+  `queued_reads_from_guest_code_land_before_their_labels_on_both_backends`).
+- Decision: a label is a 32-bit write and a value above 32 bits or nonzero
+  flags is refused, because the proven caller clears the label before it
+  submits and compares it with a small value, which a 32-bit write satisfies
+  for either compare width without touching bytes it may not own (enforced by
+  `queued_calls_without_a_proven_answer_end_the_session`).
+- Decision: `QueuedWait` blocks on the coordinator until its submission has
+  run, answers 0 at once for one that already ran, and refuses an id never
+  issued with EINVAL; a failed submit issues no id. A wait blocked in the
+  epoch its submission ends completes in the next one (enforced by
+  `queued_submissions_have_unique_ids_and_a_wait_blocks_until_its_submission_ran`
+  and `a_wait_blocked_in_the_epoch_its_submission_ends_completes_in_the_next`).
+- Decision: the result word is 0 when the submission is accepted, because a
+  submission either runs whole or ends the session, so no other result is
+  observable (enforced by the same test).
+- Decision: priority is accepted and ignored. Each submission runs its records
+  in order, and no order between submissions is promised (enforced by the same
+  test, which submits with two priorities).
+- Decision: stat is refused with EOPNOTSUPP for a known id (EBADF for an
+  unknown one) and writes nothing, because the record layout is not proven
+  and the manifest keeps no modification time, so even the one field the
+  evidence shows would be an invented value. The private evidence shows the
+  caller tolerates a failed stat (enforced by
+  `queued_resolve_names_each_path_once_and_answers_posix_errors`).
+- Decision: the opaque last resolve word is never written. A failed one-path
+  resolve is its guest error, with nothing written. Any failure of a
+  many-path or per-path resolve ends the session, since that word may carry
+  meaning in such an answer (enforced by both resolve tests).
+- Decision: a resolve joins prefix and path only when the readings with and
+  without a separator name the same path; otherwise the session ends, because
+  which reading is meant is not proven. A count of 0 ends it too; more than
+  `MAX_RESOLVE` is `Limit` (enforced by
+  `queued_calls_without_a_proven_answer_end_the_session`).
+- Decision: a read past the end of its file ends the session at submit,
+  because neither a short read nor an error is proven (same test).
+- Decision: every command library refusal ends the session (unknown, null or
+  doubly created object, a record before its buffer or read object, a full or
+  unwritable buffer), because no status of that library is known (same test).
+- Decision: cancellation drops queued submissions and returns the blocked
+  waits' tokens; nothing is written after it (enforced by
+  `a_cancelled_session_drops_its_queued_waits_and_writes_no_label`).
+- Decision: the counter-write and counter-wait records, the buffer base and
+  offset getters, and the library's memory-mapping half stay unbound
+  first-stop refusals. No sequence proven so far needs them; the
+  memory-mapping half is next.
+
+Costs: a resolve is O(count (L + log F)) for paths of L bytes over F files; a
+submit is O(R + log S) for R records and S submissions, plus one range check
+per record; running a submission is O(1) per record plus its reads. Caps:
+`MAX_RESOLVE` paths per call, `MAX_COMMAND_BUFFERS` objects and
+`MAX_SUBMISSIONS` unrun submissions (`Limit` past each). The two halves are
+separate catalog families. Binding an import to them is still the private
+requirement matrix's decision.
+
+#### Sleep and event queues (#132)
+
+A poll loop sleeps a few microseconds between polls of a label, a shutdown
+loop sleeps longer, and the display loop waits on an event queue for its
+flips with a timeout. All of them run on the existing wait table and guest
+clock: a sleep is the table's `Wait::Sleep`, and a queue is a new
+`Kind::Queue` object, waited on like an auto-reset event that no event
+service can reach (`services::equeue`).
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `SleepMicros` | microseconds (u32) | 0 |
+| `EventQueueCreate` | handle (`Out`, 8 bytes), name (u64, not read) | 0 |
+| `EventQueueDelete` | handle (u64) | 0 |
+| `EventQueueWait` | handle, event array (u64, never written), count asked (i32), count (`Out`, 4 bytes), timeout (`In`, 4 bytes of microseconds, or null) | 0 |
+| `DisplayAddFlipEvent` | queue handle, display (i32), user data (u64) | 0 |
+
+The four kernel services answer like the POSIX file services: `-1`, with the
+code in the calling thread's errno word. A blocked sleep or wait writes errno
+in the epoch that completes it. `DisplayAddFlipEvent` is a display library
+call: it answers a negated code, as the other display services do, and joins
+their catalog family. The sleep is a family of its own and the three queue
+calls are another.
+
+- Decision: the kernel services use the POSIX convention, not the SCE
+  status of the kernel file services, because the private call-site evidence
+  shows each caller either ignores the answer or tests it only against zero,
+  and the poll loop's wrapper is the same `-1`-and-errno wrapper as the
+  queued reads' (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero` and
+  `guest_sleeps_and_a_queue_wait_advance_the_guest_clock_on_both_backends`).
+- Decision: a sleep parks on the guest clock until `now + micros`, and the
+  driver's host wait sleeps until that deadline, because the wait table
+  already expires deadlines in sealed epochs and the driver never spins; a
+  sleep of 0 answers at once (enforced by
+  `a_sleep_parks_on_the_guest_clock_until_its_deadline_and_zero_returns_at_once`
+  and, on both backends from guest code, by
+  `guest_sleeps_and_a_queue_wait_advance_the_guest_clock_on_both_backends`,
+  which reads the guest clock around the sleeps).
+- Decision: a queue holds at most one pending event, a wait consumes it, and
+  waiters wake one per event in FIFO order, because the only proven source is
+  a display flip, and the caller handles a flip by reading the flip status, so
+  several flips before one wait need to wake it only once (enforced by
+  `a_queue_holds_one_pending_event_that_one_wait_consumes_in_fifo_order`).
+- Decision: no event record is written; a wait reports only its count, 1
+  after an event and 0 after any error, because the proven caller reads the
+  count and then the flip status through the display service and never the
+  record. User data must be 0, since a record would have carried it; any other
+  value ends the session (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`, which
+  checks the event array is untouched, and by
+  `flip_events_outside_the_proven_shapes_stop_the_session`).
+- Decision: the timeout is a 4-byte microsecond count read at the call, and a
+  null timeout never expires; a timeout answers `-1` with ETIMEDOUT and count
+  0, because that is the kernel's timed-out wait (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`, which
+  advances the manual clock one microsecond short of the deadline and then to
+  it).
+- Decision: the count is checked when the wait is called (EFAULT, nothing
+  consumed) and again when it completes, where an unwritable count is EFAULT
+  with nothing written, because guest memory may change between the epochs
+  (enforced by
+  `a_queue_wait_without_a_writable_count_is_efault_and_consumes_nothing`). Only
+  a non-null event array and a positive count asked are proven; anything else
+  ends the session (enforced by
+  `queue_calls_outside_the_proven_shapes_end_the_session`).
+- Decision: deleting a queue wakes its waiters with ECANCELED and count 0, as
+  closing an event does, and an unknown or deleted handle is EINVAL; an event
+  service given a queue handle is EINVAL too (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`).
+- Decision: each flip the provider accepts, a blank one included, triggers
+  every queue registered for that display once, and a refused flip triggers
+  nothing, because an accepted flip is a completed flip in the provider
+  (enforced by `each_accepted_flip_wakes_one_queue_wait_with_one_event`).
+- Decision: a queue hears one display; registering it again for the same
+  display is a no-op, and for another display ends the session, because one
+  source per queue is all the evidence shows. A display that is not open is
+  EBADF. Closing a display drops its queues' registrations and pending events,
+  so a reused display handle never reaches them, and deleting a queue drops
+  its registration (enforced by
+  `each_accepted_flip_wakes_one_queue_wait_with_one_event`,
+  `flip_events_outside_the_proven_shapes_stop_the_session` and
+  `flips_trigger_only_the_queues_registered_for_their_display`).
+- Decision: a queue wait's completion cookie carries the count address above
+  the service index, so completion writes the count without a side table
+  (enforced by
+  `queue_wait_cookies_carry_their_count_and_plain_cookies_are_unchanged`).
+- Decision: without a GPU provider, `DisplayAddFlipEvent` ends the session
+  before any guest error, like every display service (enforced by
+  `a_flip_event_without_a_provider_stops_the_session`).
+
+Costs: a sleep, create, delete or wait is O(log N) in the wait table's N
+objects, plus O(W) for a delete's W waiters; registration is O(log Q) for Q
+registered queues; a flip adds O(k (log Q + log N)) for the display's k
+queues; closing a display is the same. Caps: queues share the wait table's
+object cap and sleeps its waiter cap (`Limit` past each, answered as EAGAIN).
+Binding an import to these services is still the private requirement matrix's
+decision.
 
 ### Contract
 
