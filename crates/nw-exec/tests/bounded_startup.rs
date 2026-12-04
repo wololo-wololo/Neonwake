@@ -226,3 +226,54 @@ fn a_jump_to_a_deferred_object_entry_is_refused_at_the_jump() {
     assert_eq!(failure.steps, 2);
     owner.close().unwrap();
 }
+
+#[test]
+fn callable_deferred_entries_above_the_machine_import_cap_refuse_admission() {
+    // One more distinct missing function than the Machine's import table
+    // holds; none is referenced, so linking itself succeeds.
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+    let mut spec = spec();
+    spec.relocs.clear();
+    spec.symbols.clear();
+    for i in 0..=nw_exec::machine::MAX_CODE_RANGES {
+        let mut name = *b"ZZZZZZZZZZZ#B#C";
+        let mut n = i;
+        for digit in name[..4].iter_mut().rev() {
+            *digit = DIGITS[n % 64];
+            n /= 64;
+        }
+        let mut function = Sym::import();
+        function.name = name.to_vec();
+        spec.symbols.push(function);
+    }
+    let inputs = vec![bytes_with(&spec, Role::Main, &[], &Extras::default())];
+    let image = plan(&inputs)
+        .link_diagnostic_with_services(
+            Default::default(),
+            StaticTls::new(
+                TlsLayout::FREEBSD_AMD64,
+                TlsCaps::MAX,
+                TlsProfile::CommonSubset,
+            ),
+            catalog(),
+            layout(),
+        )
+        .unwrap();
+    assert_eq!(
+        image.usage().deferred_entries,
+        nw_exec::machine::MAX_CODE_RANGES + 1
+    );
+    let error = StartupOwner::admit(
+        image,
+        Profile::new(PoolConfig {
+            base: GuestVa(POOL),
+            slots: 2,
+            stack_bytes: LAYOUT_PAGE,
+            guard_bytes: LAYOUT_PAGE,
+        }),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.cause, nw_exec::startup::Error::Imports);
+    assert_eq!(error.cleanup, None);
+}

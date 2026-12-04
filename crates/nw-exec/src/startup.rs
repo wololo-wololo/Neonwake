@@ -144,6 +144,9 @@ pub enum Error {
     Entry,
     /// A bound service entry's token was not issued by the retained catalog.
     Services,
+    /// Bound services plus callable deferred-stop entries exceed the
+    /// Machine's import table cap ([`crate::machine::MAX_CODE_RANGES`]).
+    Imports,
     Parameters(ParameterError),
     /// The pool window is not inside one link-time reserved region, or it
     /// intersects a module's owned pages.
@@ -570,6 +573,9 @@ impl<'a> StartupOwner<'a> {
                     .iter()
                     .filter(|&&row| callable(row))
                     .count();
+                if bound.saturating_add(count) > crate::machine::MAX_CODE_RANGES {
+                    return Err(Error::Imports);
+                }
                 charge(
                     workspace,
                     count * (2 * size_of::<(GuestVa, ImportId)>()),
