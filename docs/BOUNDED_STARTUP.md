@@ -106,7 +106,11 @@ a console would stop:
    than the declaring one. Deferred dependencies have no module and no edge.
 4. Link with the static TLS adapter (FreeBSD amd64 layout, common subset), the
    catalog and a layout with service base `0x1000_0000`, one 256 MiB pool
-   reservation at `0x4000_0000` and the stop base `0x2000_0000`.
+   reservation at `0x4000_0000`, the stop base `0x2000_0000` and the
+   resolver object region at `0x3000_0000`, so manifest `object` directives
+   ([runtime data imports](RUNTIME_DATA_IMPORTS.md)) bind and are readable
+   during the run. Object values are the same as `startup-check`'s: host
+   guard bytes and no program name.
 5. Admission through `StartupOwner` with 4 pool slots, 1 MiB stacks and one
    16 KiB guard each.
 6. Lifecycle from the retained plan. `--main-init` selects the main owner.

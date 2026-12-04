@@ -91,7 +91,13 @@ fn call(slot: u64) -> Vec<u8> {
 
 /// The function slot's address in the command's placement.
 fn slot() -> u64 {
-    let probe = build(call(0));
+    relocation_target(call(0), 0)
+}
+
+/// The address relocation `index` patches when `code` is placed like the
+/// command's first input. The code length never moves the data relocations.
+fn relocation_target(code: Vec<u8>, index: usize) -> u64 {
+    let probe = build(code);
     let plan = SparseProcessPlan::new(
         &[ModuleInput {
             bytes: &probe,
@@ -105,7 +111,7 @@ fn slot() -> u64 {
         Default::default(),
     )
     .unwrap();
-    BIAS + plan.modules()[0].metadata().relocations()[0].target
+    BIAS + plan.modules()[0].metadata().relocations()[index].target
 }
 
 #[test]
@@ -299,4 +305,33 @@ fn the_internal_worker_refuses_to_run_without_the_bounded_job() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+/// `mov rcx,slot; mov rax,[rcx]; mov rax,[rax]; ret`: one load through the
+/// object's GLOB_DAT slot.
+fn load(slot: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0xb9];
+    c.extend_from_slice(&slot.to_le_bytes());
+    c.extend_from_slice(&[0x48, 0x8b, 0x01, 0x48, 0x8b, 0x00, 0xc3]);
+    c
+}
+
+#[test]
+fn a_manifest_object_is_bound_and_readable_during_the_run() {
+    let input = Temp::new(&build(load(relocation_target(load(0), 1))));
+    // Unsupplied, the object is a never-mapped deferred entry: the load faults.
+    let text = report(&["--deferred-stops".as_ref(), input.0.as_os_str()]);
+    assert!(text.contains(r#""class":"guest-memory-fault""#), "{text}");
+    // Supplied by the catalog, it lives in the object region and the entry returns.
+    let manifest = Temp::new(b"object StackGuard module 0x102 library 0x7 BCDEFGHIJKL\n");
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--providers".as_ref(),
+        manifest.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    assert!(
+        text.contains(r#""stage":"run","class":"entry-returned""#),
+        "{text}"
+    );
 }

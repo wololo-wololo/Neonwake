@@ -4,8 +4,8 @@ use super::record::{
     POOL_CLEANUP, Record, STORAGE_CLEANUP, Stage, identity_ok, label_ok,
 };
 use super::{
-    BUDGET_DEFAULT_MAX, GUARD_BYTES, HEADROOM, POOL_BASE, POOL_RESERVED, POOL_SLOTS, PROGRAM,
-    QUIESCENCE, RUN_TIMEOUT, STACK_BYTES, STOP_BASE, WORKER_MEMORY,
+    BUDGET_DEFAULT_MAX, GUARD_BYTES, HEADROOM, OBJECT_BASE, POOL_BASE, POOL_RESERVED, POOL_SLOTS,
+    PROGRAM, QUIESCENCE, RUN_TIMEOUT, STACK_BYTES, STOP_BASE, WORKER_MEMORY,
 };
 use crate::startup::windows::{
     MAX_MODULES, PROVIDERS, Reason, SERVICE_BASE, plan_inputs, providers, read_inputs,
@@ -250,7 +250,9 @@ fn execute(
     let layout = match ByteRange::new(GuestVa(POOL_BASE), POOL_RESERVED)
         .ok()
         .and_then(|pool| {
-            Layout::with_deferred_stops(GuestVa(SERVICE_BASE), &[pool], GuestVa(STOP_BASE)).ok()
+            Layout::with_deferred_stops(GuestVa(SERVICE_BASE), &[pool], GuestVa(STOP_BASE))
+                .and_then(|layout| layout.with_objects(GuestVa(OBJECT_BASE)))
+                .ok()
         }) {
         Some(layout) => layout,
         None => return record.refuse(Stage::Link, "services-refused"),

@@ -38,6 +38,10 @@ const MAX_DEFERRED_ENTRIES: u64 = nw_loader::container::binding::MAX_DEFERRED as
 /// Never-mapped deferred-stop region, inside the first 4 GiB slot that holds
 /// no module and above the service entries. An explicit diagnostic choice.
 const STOP_BASE: u64 = 0x2000_0000;
+/// Resolver object region (`object` manifest directives), between the
+/// deferred-stop region (at most `MAX_DEFERRED` 4 KiB entries, 64 MiB) and the
+/// pool. The linker checks it overlaps no module page, entry or reservation.
+const OBJECT_BASE: u64 = 0x3000_0000;
 /// The thread pool's link-time reservation, also in the first slot.
 const POOL_BASE: u64 = 0x4000_0000;
 const POOL_RESERVED: u64 = 256 << 20;
