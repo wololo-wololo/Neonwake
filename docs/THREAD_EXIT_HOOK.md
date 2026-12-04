@@ -48,6 +48,7 @@ requirement matrix.
 | `ThreadExit` inside the hook | `ExitInDestructor`: the thread's exit already began |
 | Null or second module cleanup hook registration | `UnsupportedProfile`, per service |
 | Main thread's return with a module cleanup hook registered | `UnsupportedProfile` before any process exit callback runs |
+| Module cleanup hook registration while the main thread cannot be armed (its end is posted, its exit began, or it is gone) | `UnsupportedProfile` at the registration: the unproven process-exit call may already be under way |
 
 A root `ThreadExit` is already refused by the Machine session. So once the
 main thread registers a hook, every authored session that registers it ends in
@@ -72,12 +73,13 @@ maps console imports to them; their runtime purpose is module-scoped cleanup.
 - **Arming.** Registration arms only the main thread, so its return becomes
   an exit call that is refused before any process exit callback runs. Whether
   process teardown calls these hooks is unproven. Workers are not armed, and
-  their ends are unchanged.
+  their ends are unchanged. If the main thread cannot be armed, the
+  registration itself is refused.
 
 Decision: registration succeeds and has no other effect, because registering
 alone is unobservable: the runtime ignores the answer, and the hooks run only
 when the runtime calls them (enforced by
-`module_cleanup_hooks_register_once_and_no_thread_end_calls_them`).
+`module_cleanup_registrations_answer_zero_and_the_main_return_is_refused`).
 
 Decision: the refusal sits at the main thread's return, not at registration,
 because process exit is the only reachable point where the runtime might call
@@ -93,6 +95,12 @@ add an exit round trip and refuse authored protocol-less ends for a hook that
 no thread end calls (enforced by
 `a_module_cleanup_hook_arms_only_the_main_thread`).
 
+Decision: a module cleanup registration that cannot arm the main thread is
+refused, because the main thread's end (the one reachable call point) is then
+already under way and could not be refused any more. A thread hook keeps its
+rule: an end already posted ended before the hook existed (enforced by
+`a_module_cleanup_hook_is_refused_when_the_main_thread_cannot_be_armed`).
+
 ## Costs
 
 Registration is O(P log T) for P participant slots (at most 64) and T live
@@ -101,8 +109,8 @@ the epochs of one `Call::Exiting` and, if the hook is registered, one callback
 round trip. Without a registered hook, sessions behave as before: no thread is
 armed and no epoch is added. A module cleanup registration is
 O(P log T) as well and gives only the main thread an exit call. State is three
-words for the process plus two fields per thread record. There is no
-allocation.
+optional addresses for the process plus two fields per thread record. There is
+no allocation.
 
 ## Evidence
 

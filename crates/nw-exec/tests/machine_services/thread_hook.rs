@@ -305,7 +305,7 @@ fn thread_exit_hook_refusals_stop_before_guest_continuation() {
 /// the thread hook, when registered); the main thread's return is refused,
 /// because whether process exit calls them is unproven.
 #[test]
-fn module_cleanup_hooks_register_once_and_no_thread_end_calls_them() {
+fn module_cleanup_registrations_answer_zero_and_the_main_return_is_refused() {
     let services = [
         HOOK_SET,
         QUERY_SET,
@@ -366,8 +366,11 @@ fn module_cleanup_hooks_register_once_and_no_thread_end_calls_them() {
 /// while the registering worker's own return completes.
 #[test]
 fn module_cleanup_hook_registered_by_a_worker_arms_the_blocked_main() {
-    let services = [QUERY_SET, Service::ThreadCreate, Service::ThreadJoin];
-    for native in [false, true] {
+    for (native, hook_set) in [false, true]
+        .into_iter()
+        .flat_map(|native| [QUERY_SET, NOTICE_SET].map(|set| (native, set)))
+    {
+        let services = [hook_set, Service::ThreadCreate, Service::ThreadJoin];
         let s = Setup::new(native, 2, services.len(), &[], |base, data, _| {
             let mut code = Code::default();
             code.begin();
@@ -408,6 +411,7 @@ fn module_cleanup_hook_refusals_stop_before_guest_continuation() {
                 (0, Error::UnsupportedProfile),
                 (1, Error::UnsupportedProfile),
                 (2, Error::MissingFunction),
+                (3, Error::UnsupportedProfile),
             ] {
                 let s = Setup::new(native, 1, services.len(), &[], |base, data, _| {
                     let hook_at = base + QUERY as u64;
@@ -415,19 +419,26 @@ fn module_cleanup_hook_refusals_stop_before_guest_continuation() {
                     code.begin();
                     match variant {
                         0 => register(&mut code, import, 0),
-                        1 => {
+                        2 => register(&mut code, import, data),
+                        _ => {
+                            // The same hook again (1), or a replacement (3).
                             register(&mut code, import, hook_at);
                             code.save_rax(data + 0x300);
                             code.imm(0, 1);
                             code.save_rax(data + 0x2f8);
-                            register(&mut code, import, hook_at);
+                            let second = if variant == 1 {
+                                hook_at
+                            } else {
+                                base + NOTICE as u64
+                            };
+                            register(&mut code, import, second);
                         }
-                        _ => register(&mut code, import, data),
                     }
                     code.imm(0, MARK);
                     code.save_rax(data + 0x308);
                     code.end();
                     module_hook(&mut code, QUERY, base, data);
+                    module_hook(&mut code, NOTICE, base, data);
                     code
                 });
                 assert_eq!(s.run(s.dispatcher(&services, false), RUN), Err(failure));
@@ -436,8 +447,9 @@ fn module_cleanup_hook_refusals_stop_before_guest_continuation() {
                     0,
                     "import {import} variant {variant} continued"
                 );
-                // Only variant 1's first registration continued, answering 0.
-                assert_eq!(s.word(0x2f8), u64::from(variant == 1));
+                // Only variants 1 and 3 continued past a first registration,
+                // which answered 0.
+                assert_eq!(s.word(0x2f8), u64::from(variant % 2 == 1));
                 assert_eq!(s.word(0x300), 0);
                 assert_log(&s, &[]);
                 s.done(Some(failure));

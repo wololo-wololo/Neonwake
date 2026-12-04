@@ -14,7 +14,7 @@ use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
 use super::threads::{
-    ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started, Threads,
+    ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started, TeardownHook,
 };
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
 use super::{
@@ -207,6 +207,16 @@ impl Service {
         Self::ModuleCleanupNoticeHookSet,
     ];
 
+    /// The teardown hook this service registers, if it is one.
+    pub(super) const fn teardown_hook(self) -> Option<TeardownHook> {
+        match self {
+            Self::ThreadExitHookSet => Some(TeardownHook::Thread),
+            Self::ModuleCleanupQueryHookSet => Some(TeardownHook::Query),
+            Self::ModuleCleanupNoticeHookSet => Some(TeardownHook::Notice),
+            _ => None,
+        }
+    }
+
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
     fn path_arg(self, i: usize) -> bool {
@@ -348,17 +358,6 @@ pub(super) fn catalog_handlers(
         }
     }
     Ok(handlers)
-}
-
-/// The registration of teardown hook `service`; any other service is a
-/// driver bug.
-fn teardown_hook(threads: &mut Threads, service: Service) -> Result<&mut Option<GuestVa>, Error> {
-    match service {
-        Service::ThreadExitHookSet => Ok(&mut threads.hook),
-        Service::ModuleCleanupQueryHookSet => Ok(&mut threads.query_hook),
-        Service::ModuleCleanupNoticeHookSet => Ok(&mut threads.notice_hook),
-        _ => Err(Error::Host),
-    }
 }
 
 /// An unsigned or signed decoded integer as its 64-bit pattern.
@@ -555,7 +554,7 @@ impl Dispatcher {
                         spawn.joinable,
                     );
                     // A hook is registered: this thread's end must run it.
-                    if self.sync.threads.hook.is_some() {
+                    if self.sync.threads.thread_hook().is_some() {
                         coordinator.call_at_exit(sealed, started.participant)?;
                     }
                     Ok(spawn.handle.raw())
@@ -710,11 +709,9 @@ impl Dispatcher {
     ) -> Result<(), Error> {
         coordinator.check_service(sealed, &self.owner)?;
         if let Call::Import(request) = call
-            && let Some(
-                service @ (Service::ThreadExitHookSet
-                | Service::ModuleCleanupQueryHookSet
-                | Service::ModuleCleanupNoticeHookSet),
-            ) = self.service(request.import)
+            && let Some(kind) = self
+                .service(request.import)
+                .and_then(Service::teardown_hook)
         {
             let machine = machine.ok_or(Error::UnsupportedProfile)?;
             machine.check_session(coordinator)?;
@@ -723,7 +720,7 @@ impl Dispatcher {
                 sealed,
                 participant,
                 machine,
-                service,
+                kind,
                 GuestVa(request.args[0]),
             );
         }
@@ -800,37 +797,35 @@ impl Dispatcher {
         coordinator.respond(sealed, participant, step)
     }
 
-    /// Records a teardown hook for `service`. Only one non-null
-    /// registration of admitted guest code per service is supported: a null
+    /// Records the teardown hook `kind`. Only one non-null registration of
+    /// admitted guest code per kind is supported: a null
     /// hook and any second registration (replacement, clearing or the same
     /// value) are `UnsupportedProfile`, because those rules are unproven.
     ///
-    /// The thread hook arms every live thread still in the roster, so the
-    /// hook runs on its later end. A module cleanup hook is never called
-    /// here, so it arms only the main thread. Either way the main thread's
-    /// return is then refused before any process callback runs. A thread
-    /// whose end is already on its way ended before the hook existed.
-    /// O(P log T) for P participant slots.
+    /// Registration arms threads ([`Threads::arm`](super::threads::Threads::arm)):
+    /// the thread hook arms every live thread still in the roster, so the
+    /// hook runs on its later end; a module cleanup hook, never called here,
+    /// arms only the main thread. Either way the main thread's return is
+    /// then refused before any process callback runs. O(P log T) for P
+    /// participant slots.
     fn set_teardown_hook<P: MemoryPort>(
         &mut self,
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
         participant: ParticipantId,
         machine: &Machine,
-        service: Service,
+        kind: TeardownHook,
         hook: GuestVa,
     ) -> Result<(), Error> {
         let threads = &mut self.sync.threads;
         threads.caller(participant)?;
-        if hook.0 == 0 || teardown_hook(threads, service)?.is_some() {
+        if hook.0 == 0 || threads.hooks[kind as usize].is_some() {
             return Err(Error::UnsupportedProfile);
         }
         machine.check_entry(hook)?;
-        let main_only = service != Service::ThreadExitHookSet;
-        threads.arm(main_only, |slot| coordinator.call_at_exit(sealed, slot))?;
-        let reply = service.signature().ret.reply(0);
-        coordinator.respond(sealed, participant, reply)?;
-        *teardown_hook(threads, service)? = Some(hook);
+        threads.arm(kind, |slot| coordinator.call_at_exit(sealed, slot))?;
+        coordinator.respond(sealed, participant, STATUS.reply(0))?;
+        threads.hooks[kind as usize] = Some(hook);
         Ok(())
     }
 
