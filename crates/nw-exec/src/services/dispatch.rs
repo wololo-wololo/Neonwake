@@ -721,7 +721,7 @@ pub(super) fn int(args: &Args, i: usize) -> Result<i64, Error> {
 }
 
 impl Dispatcher {
-    pub(super) fn check_start<P: MemoryPort>(
+    pub(crate) fn check_start<P: MemoryPort>(
         &self,
         coordinator: &Coordinator<P>,
     ) -> Result<(), Error> {
@@ -767,6 +767,36 @@ impl Dispatcher {
                 (Status::DiagnosticTrap, _) => None,
                 (Status::Unsupported, _) => return Err(DispatchError::Binding(import)),
             };
+        }
+        Self::with_imports(by_import, files, clock, limits, reads)
+    }
+
+    /// The import table of an admitted startup owner (`crate::startup`): import
+    /// `i` is `services[i]`, each one resolved from its exact catalog token.
+    /// Every other part is as [`Self::new`]. O(I) for I imports.
+    pub(crate) fn linked(
+        services: &[Service],
+        files: Services,
+        clock: GuestClock,
+        limits: Limits,
+        reads: ReadPath,
+    ) -> Result<Self, DispatchError> {
+        let mut by_import = table(services.len(), None)?;
+        for (slot, &service) in by_import.iter_mut().zip(services) {
+            *slot = Some(service);
+        }
+        Self::with_imports(by_import, files, clock, limits, reads)
+    }
+
+    fn with_imports(
+        by_import: Box<[Option<Service>]>,
+        files: Services,
+        clock: GuestClock,
+        limits: Limits,
+        reads: ReadPath,
+    ) -> Result<Self, DispatchError> {
+        if !reads.limits.valid() {
+            return Err(DispatchError::Limits);
         }
         let process_exit = by_import
             .iter()

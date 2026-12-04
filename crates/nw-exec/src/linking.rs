@@ -22,6 +22,8 @@ pub struct StaticTls {
     profile: TlsProfile,
     plan: Option<StaticTlsPlan>,
     modules: Vec<Option<TlsModuleId>>,
+    /// The plan moved to a runtime owner; this adapter never prepares again.
+    retired: bool,
 }
 impl StaticTls {
     pub fn new(layout: TlsLayout, caps: TlsCaps, profile: TlsProfile) -> Self {
@@ -31,6 +33,7 @@ impl StaticTls {
             profile,
             plan: None,
             modules: Vec::new(),
+            retired: false,
         }
     }
     pub fn plan(&self) -> Option<&StaticTlsPlan> {
@@ -42,6 +45,15 @@ impl StaticTls {
     pub fn module_id(&self, module: usize) -> Option<TlsModuleId> {
         self.modules.get(module).copied().flatten()
     }
+    /// Moves the exact prepared plan out, once, so a thread pool can own the
+    /// generation that relocation wrote. Module identities stay readable. The
+    /// adapter then refuses further preparation and relocation values, so it
+    /// can never mint a second plan for the same image.
+    pub fn take_plan(&mut self) -> Option<StaticTlsPlan> {
+        let plan = self.plan.take()?;
+        self.retired = true;
+        Some(plan)
+    }
 }
 impl Resolver for StaticTls {
     fn prepare(
@@ -49,7 +61,7 @@ impl Resolver for StaticTls {
         process: &SparseProcessPlan<'_>,
         workspace: usize,
     ) -> Result<usize, Error> {
-        if self.plan.is_some() {
+        if self.plan.is_some() || self.retired {
             return Err(Error::Layout);
         }
         let count = process
@@ -234,6 +246,12 @@ mod tests {
         assert!(adapter.prepare(&plan, 0).is_err());
         adapter.prepare(&plan, 1 << 20).unwrap();
         assert_eq!(adapter.prepare(&plan, 1 << 20), Err(Error::Layout));
+        // A taken plan retires the adapter: it is never prepared again, so
+        // identities it minted cannot be reissued under a second generation.
+        let taken = adapter.take_plan().unwrap();
+        assert!(adapter.take_plan().is_none());
+        assert_eq!(adapter.prepare(&plan, 1 << 20), Err(Error::Layout));
+        drop(taken);
         let inputs = pair(&tls_import(), &tls_provider());
         assert_eq!(
             checked(&inputs)

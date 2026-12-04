@@ -100,6 +100,12 @@ impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
     pub fn tls_resolver(&self) -> &A {
         &self.adapter
     }
+    /// Lets the retained adapter hand its exact owned state (for example its
+    /// TLS plan) to a later runtime owner instead of rebuilding it. Relocation
+    /// is complete, so this grants no relocation or execution capability.
+    pub fn tls_resolver_mut(&mut self) -> &mut A {
+        &mut self.adapter
+    }
     pub fn tls_templates(&self) -> &[tls::Template] {
         &self.templates
     }

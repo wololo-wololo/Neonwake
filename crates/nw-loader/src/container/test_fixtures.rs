@@ -208,6 +208,37 @@ pub fn bytes(spec: &Spec, role: Role) -> Vec<u8> {
 }
 /// As `bytes`, with explicit addends for the first relocation records.
 pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64]) -> Vec<u8> {
+    bytes_with(spec, role, addends, &Extras::default())
+}
+/// An authored parameter envelope placed immediately before the relocation
+/// target slots: `[size word | head | the first `fields` target slots]`.
+/// The size word is written by the builder.
+#[derive(Clone)]
+pub struct Envelope {
+    /// Program header kind, for example `0x6100_0001`.
+    pub kind: u32,
+    /// Bytes after the size word; at least 16 for the authored prefix.
+    pub head: Vec<u8>,
+    /// How many of the first relocation target slots the envelope includes.
+    pub fields: usize,
+    /// Extra declared memory bytes beyond the envelope.
+    pub extra: u64,
+    /// Additional identical descriptors of the same envelope (normally 0).
+    pub repeat: usize,
+}
+/// Optional authored additions to `bytes_with_addends`.
+#[derive(Clone, Default)]
+pub struct Extras {
+    /// Executable LOAD contents (at least 16 bytes are always declared).
+    pub code: Vec<u8>,
+    /// Executable LOAD flags; 5 (read and execute) when `None`.
+    pub code_flags: Option<u32>,
+    pub envelope: Option<Envelope>,
+    /// RELRO extends from the data LOAD start through the envelope end.
+    pub seal_envelope: bool,
+}
+/// As `bytes_with_addends`, with authored code, flags and a parameter envelope.
+pub fn bytes_with(spec: &Spec, role: Role, addends: &[i64], extras: &Extras) -> Vec<u8> {
     let mut strings = vec![0];
     let mut tags = Vec::new();
     for (tag, id, version, name) in &spec.names {
@@ -233,6 +264,11 @@ pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64]) -> Vec<u8> {
     payload.extend_from_slice(&syms);
     let rel_at = payload.len();
     payload.resize(rel_at + spec.relocs.len() * 24, 0);
+    let envelope_at = payload.len();
+    if let Some(e) = &extras.envelope {
+        payload.resize(envelope_at + 8, 0);
+        payload.extend_from_slice(&e.head);
+    }
     let targets = payload.len();
     payload.resize(targets + spec.relocs.len() * 8, 0);
     for (i, &(kind, symbol)) in spec.relocs.iter().enumerate() {
@@ -273,8 +309,22 @@ pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64]) -> Vec<u8> {
         payload.extend_from_slice(&tag.to_le_bytes());
         payload.extend_from_slice(&value.to_le_bytes());
     }
+    let envelope_size = extras
+        .envelope
+        .as_ref()
+        .map(|e| targets - envelope_at + e.fields * 8);
+    if let Some(size) = envelope_size {
+        put64(&mut payload, envelope_at, size as u64);
+    }
+    let code = extras.code.len().max(16);
     let mut p = vec![
-        load(0x4000, 0x8000, 16, 16, 5),
+        load(
+            0x4000,
+            0x8000,
+            code,
+            code as u64,
+            extras.code_flags.unwrap_or(5),
+        ),
         load(0x8000, 0x18000, payload.len(), payload.len() as u64, 6),
         P {
             kind: 2,
@@ -295,6 +345,23 @@ pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64]) -> Vec<u8> {
             align: 1,
         },
     ];
+    if let (Some(e), Some(size)) = (&extras.envelope, envelope_size) {
+        if extras.seal_envelope {
+            p[3].size = envelope_at + size;
+            p[3].mem = p[3].size as u64;
+        }
+        for _ in 0..=e.repeat {
+            p.push(P {
+                kind: e.kind,
+                flags: 4,
+                file: 0x8000 + envelope_at as u64,
+                va: 0x18000 + envelope_at as u64,
+                size,
+                mem: size as u64 + e.extra,
+                align: 1,
+            });
+        }
+    }
     if spec.tls {
         p.push(P {
             kind: 7,
@@ -308,6 +375,9 @@ pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64]) -> Vec<u8> {
     }
     let mut b = input(&p, role, if role == Role::Main { 0x8000 } else { 0 });
     file_write(&mut b, &p, 0x8000, &payload);
+    if !extras.code.is_empty() {
+        file_write(&mut b, &p, 0x4000, &extras.code);
+    }
     b
 }
 pub fn checked(buffers: &[Vec<u8>]) -> SparseProcessPlan<'_> {

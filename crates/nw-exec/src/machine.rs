@@ -162,6 +162,18 @@ impl Machine {
         ranges: &[ByteRange],
         imports: &[(GuestVa, ImportId)],
     ) -> Result<Self, Error> {
+        Self::with_limit(memory, ranges, imports, MAX_IMAGE_BYTES)
+    }
+    /// As [`Self::from_ranges`] with an explicit aggregate byte cap, for extents
+    /// that an owner derived from final linked views and accounted itself
+    /// (`crate::startup`). Admission work is O(K log K) in K ranges and does not
+    /// grow with code bytes, so `max_bytes` bounds admitted storage, not work.
+    pub(crate) fn with_limit(
+        memory: &Memory,
+        ranges: &[ByteRange],
+        imports: &[(GuestVa, ImportId)],
+        max_bytes: u64,
+    ) -> Result<Self, Error> {
         if ranges.is_empty() || ranges.len() > MAX_CODE_RANGES || imports.len() > MAX_CODE_RANGES {
             return Err(Error::Limit);
         }
@@ -169,7 +181,7 @@ impl Machine {
             .iter()
             .try_fold(0u64, |sum, r| sum.checked_add(r.len()))
             .ok_or(Error::Limit)?;
-        if total > MAX_IMAGE_BYTES {
+        if total > max_bytes {
             return Err(Error::Limit);
         }
         let mut ranges = ranges.to_vec();
