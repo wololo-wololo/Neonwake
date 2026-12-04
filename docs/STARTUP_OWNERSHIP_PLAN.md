@@ -100,7 +100,8 @@ A view is code only if its LOAD declares PF_X. Its admitted range is the view
 intersected with the LOAD's initialized prefix; a zero-filled tail is not code.
 
 - A LOAD declaring both PF_W and PF_X refuses admission (writable code and
-  self-modifying code are unsupported, see `NATIVE_EXECUTION.md`).
+  self-modifying code are unsupported, see `NATIVE_EXECUTION.md`). (Planning
+  already refuses it; see "Changes during implementation".)
 - An executable view whose actual protection is not `Read` refuses. Final
   permissions come from the mapping table, not from declarations.
 - Service entries, pool stacks and TLS blocks, headroom allocations and
@@ -220,3 +221,22 @@ Compiled mutations of every new gate. A 100-process repetition sweep of the new
 tests. Independent source/cost/unsafe review. A private real `startup-check`
 run before and after, with input fingerprints checked. No title instructions
 run; admission and preview results are not startup or playability evidence.
+
+## Changes during implementation
+
+- Planning already refuses a LOAD declaring PF_W with PF_X, so admission has no
+  separate writable-code gate and the preview has no `writable-code` code.
+  Final-permission refusal is tested with a code view made writable after
+  linking, which the live mapping table reports.
+- A started coordinator's CPU epoch owns every frozen mapping, so plain storage
+  copies are `Busy` while it lives. Lifecycle planning reads init arrays with
+  plain copies. The owner therefore starts the coordinator when it builds the
+  session's dispatcher, not at admission. Before that, the caller plans the
+  lifecycle against the owner (`StartupOwner::lifecycle`); afterwards owner reads
+  go through one checked participant.
+- `NoCode` is unreachable from authored inputs because planning refuses a main
+  entry outside executable LOADs. It stays as a defensive refusal.
+- The preview is computed right after planning, so it is reported for every
+  later refusal, including the real run's `missing-dependency`.
+
+The implemented contract is [STARTUP_OWNERSHIP.md](STARTUP_OWNERSHIP.md).
