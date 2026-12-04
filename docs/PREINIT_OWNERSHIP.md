@@ -39,13 +39,19 @@ on it) arms a slot watch on the calling participant before calling a
 module, phase and target). Every *successful* scalar guest instruction load of
 exactly 8 bytes at a slot address marks that slot. The watch is disarmed on
 every path. If the call returns and any slot is unmarked, the call fails with
-`nw_exec::Error::PreinitUnconsumed` (`preinit-unconsumed`): the lifecycle
+`nw_exec::Error::PreinitUnconsumed` (`preinit-unconsumed`). The failure
+keeps the returned call's evidence: phase `EntryReturn` at the return
+sentinel, with the call's retired steps and budget. The lifecycle
 moves to `InitFailed`, the owning module does not complete, its
 `DT_INIT_ARRAY` and the entry never run. Earlier modules stay completed.
 
-Not counted as a read: loads by host services, vector loads, locked or
-otherwise atomic accesses, the interpreter's own return-frame reads, partial,
-wider or misaligned loads, and loads outside the span. A failed call keeps its own error. The check proves that the owner
+Counted: every successful scalar load made by a guest instruction on this
+participant during the call, including stack pops and returns, memory `CMOV`
+whose condition is false, and loads made by guest callbacks that run inside the
+call. Not counted: loads by host services, vector loads, locked or otherwise
+atomic accesses, the interpreter's read of a service reply's return slot,
+partial, wider or misaligned loads, loads outside the span, and loads made in
+any other call or by any other participant. A failed call keeps its own error. The check proves that the owner
 traversed every slot, not what it did with each value; the executed code
 determines that. The abstract `Lifecycle::run_init(InitCaller)` model path
 cannot observe loads and performs no check.
@@ -77,9 +83,13 @@ class `initializer-refused` with code `init:preinit-unconsumed`.
   addresses and walks it forward. A relocated slot runs exactly once, inside
   the owner's `DT_INIT`, after the dependency's `DT_INIT` and before the
   owner's `DT_INIT_ARRAY`. Null slots are skipped and still count as read. A
-  -1 slot is called by the CRT and stops before entry with its own error. An
-  owner that walks no slot, or only some, fails with `preinit-unconsumed`
-  after returning, and neither its `DT_INIT_ARRAY` nor the entry run.
+  -1 slot is read and its call is refused at the call instruction
+  (`execution-range`) before entry. An owner that walks no slot, or only
+  some, fails with `preinit-unconsumed` after returning, with its call's
+  evidence, and neither its `DT_INIT_ARRAY` nor the entry run. A dependency
+  that reads every slot before the owner does not consume the owner's span.
+  With two delegated owners each is judged on its own span and call: the
+  failing one is identified and earlier completed modules stay completed.
 - Existing companion fixtures still pass: an owner reading its slot through
   `call [rdi]` is a counted load.
 
