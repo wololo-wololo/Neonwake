@@ -90,6 +90,9 @@ pub struct Summary {
     /// Weak function references a single supplied scope proves absent; they
     /// resolve to zero and are not counted as unresolved.
     pub absent_weak_symbols: usize,
+    /// Of `resolver_symbols`, those whose token the caller's class accepts
+    /// (see [`summarize_classified`]); 0 from [`summarize`].
+    pub classified_resolver_symbols: usize,
 }
 /// One pass over dependencies and symbols: O(D·s + S·f) for D dependency
 /// records with `supplies` cost s and S symbols with `find` cost f. No
@@ -98,6 +101,17 @@ pub fn summarize<R: Resolver>(
     report: &LinkageReport<'_>,
     resolver: &R,
     guests: &R::Guests<'_>,
+) -> Summary {
+    summarize_classified(report, resolver, guests, |_| false)
+}
+/// [`summarize`], also counting in `classified_resolver_symbols` each
+/// resolver-bound requirement whose token `class` accepts. Same cost, plus
+/// one `class` call per bound requirement.
+pub fn summarize_classified<R: Resolver>(
+    report: &LinkageReport<'_>,
+    resolver: &R,
+    guests: &R::Guests<'_>,
+    mut class: impl FnMut(R::Token) -> bool,
 ) -> Summary {
     let mut summary = Summary::default();
     for (i, d) in report.dependencies().iter().enumerate() {
@@ -120,14 +134,18 @@ pub fn summarize<R: Resolver>(
             summary.absent_weak_symbols += 1;
             continue;
         }
-        let bound = (req.outcome == Outcome::MissingProvider || weak)
+        let bound = if (req.outcome == Outcome::MissingProvider || weak)
             && matches!(req.source.kind, 0 | 2)
-            && req
-                .identity
+        {
+            req.identity
                 .filter(|i| i.family == NamespaceFamily::Newer)
-                .is_some_and(|i| matches!(resolver.find(i), Ok(Some(_))));
-        if bound {
+                .and_then(|i| resolver.find(i).ok().flatten())
+        } else {
+            None
+        };
+        if let Some(token) = bound {
             summary.resolver_symbols += 1;
+            summary.classified_resolver_symbols += usize::from(class(token));
             summary.weak_resolver_symbols += usize::from(weak);
         } else {
             summary.unresolved_symbols += 1;

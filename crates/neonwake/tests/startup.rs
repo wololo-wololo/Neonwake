@@ -105,7 +105,7 @@ fn diagnostic_link_success_still_refuses_execution_at_increasing_module_counts()
             "{text}"
         );
         assert!(text.contains(&format!(r#""modules":{count},"input_bytes":{total}"#)));
-        assert!(text.contains(r#""missing_dependency_records":0,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":0,"cleanup_failed":false"#));
+        assert!(text.contains(r#""missing_dependency_records":0,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"support_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":0,"cleanup_failed":false"#));
         for (input, original) in inputs.iter().zip(originals) {
             assert_eq!(fs::read(&input.0).unwrap(), original);
         }
@@ -210,10 +210,45 @@ fn provider_manifest_covers_both_namespaces_and_binds_the_service() {
         "{text}"
     );
     assert!(
-        text.contains(r#""missing_dependency_records":2,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":0,"cleanup_failed":false"#),
+        text.contains(r#""missing_dependency_records":2,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"support_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":0,"cleanup_failed":false"#),
         "{text}"
     );
     assert_eq!(fs::read(&manifest.0).unwrap(), before);
+    assert_eq!(fs::read(&input.0).unwrap(), original);
+}
+
+#[test]
+fn support_family_bindings_are_counted_separately() {
+    let original = bytes(&importer(), Role::Main);
+    let input = Input::new(&original);
+    // The same imported identity bound to a support service (#139) instead.
+    let manifest = Input::new(
+        b"service StrLength module 0x102 library 0x7 ABCDEFGHIJK
+          module module 0x102
+elf libmodule.so module 0x102
+",
+    );
+    let text = run_with(Some(&manifest), &[&input]);
+    assert!(
+        text.contains(r#""unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"support_bound_symbol_requirements":1,"#),
+        "{text}"
+    );
+    // A core-family binding of it is not a support binding.
+    let manifest = Input::new(
+        format!(
+            "{FILES}module module 0x102
+elf libmodule.so module 0x102
+"
+        )
+        .as_bytes(),
+    );
+    let text = run_with(Some(&manifest), &[&input]);
+    assert!(
+        text.contains(
+            r#""catalog_bound_symbol_requirements":1,"support_bound_symbol_requirements":0,"#
+        ),
+        "{text}"
+    );
     assert_eq!(fs::read(&input.0).unwrap(), original);
 }
 
@@ -359,7 +394,7 @@ fn attribute_and_weak_gates_are_reported_independently_of_dependencies() {
         "{text}"
     );
     assert!(
-        text.contains(r#""unresolved_weak_records":1,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":2,"weak_bound_records":0,"weak_absent_records":1,"weak_blocked_records":0,"#),
+        text.contains(r#""unresolved_weak_records":1,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"support_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":2,"weak_bound_records":0,"weak_absent_records":1,"weak_blocked_records":0,"#),
         "{text}"
     );
     // An unknown flag bit refuses at the attribute gate, reported by code even
