@@ -7,15 +7,18 @@
 //! command that could write them has been published. Commands are grouped
 //! into scheduler batches; within a batch the scheduler derives barriers
 //! from each operation's accesses, and batches publish in order before the
-//! next is admitted. Anything this slice does not execute is refused with
-//! the command's index: draws, waits that are not already satisfied,
-//! descriptors produced by GPU work that has not run, images, samplers and
-//! device-address accesses.
+//! next is admitted. A builder flip ([`nw_gpu::builder`]) runs once every
+//! earlier command has published, through the caller's display (see
+//! [`Executor::execute_presenting`]). Anything this slice does not execute
+//! is refused with the command's index: draws, waits that are not already
+//! satisfied, descriptors produced by GPU work that has not run, images,
+//! samplers and device-address accesses.
 
 use crate::schedule::{
     Binding, Error as ScheduleError, GuestGroups, GuestLaunch, MAX_BINDINGS, MAX_BYTES,
     MAX_OPERATIONS, Operation, Scheduler, Status, Token,
 };
+use nw_gpu::builder::Flip;
 use nw_gpu::decode::{Compare, Decoded, Groups, Op};
 use nw_gpu::ordered::{ComputeLaunch, LaunchError, Ordered};
 use nw_memory::{ByteRange, GuestVa, Memory};
@@ -68,6 +71,12 @@ pub enum Error {
     /// in time. It may still publish; the next [`Executor::execute`] waits
     /// for it before reading memory.
     Timeout { command: usize },
+    /// The display refused the flip at `command`; every earlier command was
+    /// published.
+    Flip {
+        command: usize,
+        error: Box<crate::provider::Error>,
+    },
 }
 
 /// What a completed submission did.
@@ -82,6 +91,9 @@ pub struct Report {
     /// Command indices of interrupting releases, each reported only after
     /// its write (if any) and all earlier work were published.
     pub interrupts: Vec<usize>,
+    /// Command indices of flips, each performed after all earlier work was
+    /// published.
+    pub flips: Vec<usize>,
 }
 
 /// Executes decoded submissions on one scheduler. Keeps the module cache
@@ -233,6 +245,21 @@ impl Executor {
         &self.cache
     }
 
+    /// Executes `decoded` with no display: a flip is refused
+    /// ([`Error::Unsupported`]). Otherwise as [`Executor::execute_presenting`].
+    pub fn execute(
+        &mut self,
+        scheduler: &mut Scheduler,
+        decoded: &Decoded,
+    ) -> Result<Report, Error> {
+        self.execute_presenting(scheduler, decoded, |_, command, _| {
+            Err(Error::Unsupported {
+                command,
+                what: "flip without a display",
+            })
+        })
+    }
+
     /// Executes `decoded` to completion: every command's effect is published
     /// to canonical memory, in order, or the first command that cannot be
     /// executed is refused. Every command before the error's `command` stays
@@ -240,14 +267,19 @@ impl Executor {
     /// refusals the GPU detects). Work the scheduler still holds from
     /// earlier is published first, so memory is read after it.
     ///
+    /// A flip at command `c` calls `present(memory, c, flip)` once every
+    /// earlier command has published and before any later one runs; its
+    /// error stops the submission there.
+    ///
     /// For C commands, V register values, B bindings per batch and O
     /// operations: O(V log V + C log V + C log B) host work, plus each
-    /// program's compilation on a module-cache miss and each batch's
-    /// scheduler admission.
-    pub fn execute(
+    /// program's compilation on a module-cache miss, each batch's
+    /// scheduler admission and each flip's `present`.
+    pub fn execute_presenting(
         &mut self,
         scheduler: &mut Scheduler,
         decoded: &Decoded,
+        mut present: impl FnMut(&Memory, usize, Flip) -> Result<(), Error>,
     ) -> Result<Report, Error> {
         let ordered = Ordered::new(decoded).ok_or(Error::Unsupported {
             command: 0,
@@ -260,7 +292,14 @@ impl Executor {
             if batch.is_full() {
                 self.flush(scheduler, &mut batch, command, &mut report)?;
             }
-            let result = self.command(scheduler, &mut batch, &ordered, command, &mut report);
+            let result = self.command(
+                scheduler,
+                &mut batch,
+                &ordered,
+                command,
+                &mut report,
+                &mut present,
+            );
             // A command adds its operations last, after any flush it causes.
             if !batch.operations.is_empty() {
                 batch.first.get_or_insert(command);
@@ -286,6 +325,7 @@ impl Executor {
         ordered: &Ordered<'_>,
         command: usize,
         report: &mut Report,
+        present: &mut impl FnMut(&Memory, usize, Flip) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let decoded = ordered.decoded();
         let entry = &decoded.commands[command];
@@ -365,6 +405,13 @@ impl Executor {
                     command,
                     what: "draw",
                 });
+            }
+            Op::Flip(flip) => {
+                // The flip shows what every earlier command wrote, so they
+                // publish first; no later command runs before it.
+                self.flush(scheduler, batch, command, report)?;
+                present(scheduler.memory(), command, *flip)?;
+                report.flips.push(command);
             }
         }
         Ok(())

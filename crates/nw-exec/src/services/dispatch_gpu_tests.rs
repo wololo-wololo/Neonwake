@@ -36,6 +36,8 @@ const ENTRIES: u64 = DATA + 0x200;
 const SUBMIT: u64 = DATA + 0x300;
 /// The output status record, which no service writes.
 const OUTPUT: u64 = DATA + 0x400;
+/// The command-buffer record the builders advance.
+const CB: u64 = DATA + 0x500;
 const STACK: u64 = DATA + 0xf00;
 const ROM: u64 = 0x20000;
 const HOLE: u64 = 0x30000;
@@ -52,7 +54,7 @@ const BGRA: u64 = 0xB0B0_0000_0000_0002;
 const SYSTEM: u64 = 0xff;
 const LONG: Duration = Duration::from_secs(30);
 /// The services, in import order: import i is `GPU[i]`.
-const GPU: [Service; 11] = [
+const GPU: [Service; 14] = [
     Service::DisplayOpen,
     Service::DisplayClose,
     Service::DisplayOutputStatus,
@@ -64,8 +66,11 @@ const GPU: [Service; 11] = [
     Service::GpuSubmitDraw,
     Service::GpuSubmitCompute,
     Service::GpuDebugRegister,
+    Service::GpuCommandFlip,
+    Service::GpuCommandWaitSafe,
+    Service::GpuCommandEvent,
 ];
-const NIDS: [&[u8]; 11] = [
+const NIDS: [&[u8]; 14] = [
     b"nid-dopen--",
     b"nid-dclose-",
     b"nid-doutput",
@@ -77,6 +82,9 @@ const NIDS: [&[u8]; 11] = [
     b"nid-gdraw--",
     b"nid-gcomp--",
     b"nid-gdebug-",
+    b"nid-cflip--",
+    b"nid-csafe--",
+    b"nid-cevent-",
 ];
 
 fn words(words: &[u32]) -> Vec<u8> {
@@ -227,6 +235,43 @@ impl Guest {
     fn flip(&mut self, d: i64, index: i64, argument: i64) -> Result<i64, Error> {
         let args = [d as u64, index as u64, 1, argument as u64];
         self.call(Service::DisplaySubmitFlip, &args)
+    }
+    /// Points the command-buffer record at `at`, with room up to `end`.
+    fn begin(&mut self, at: u64, end: u64) {
+        self.write(CB, &[at.to_le_bytes(), end.to_le_bytes()].concat());
+    }
+    /// The command-buffer record's cursor.
+    fn cursor(&mut self) -> u64 {
+        u64::from_le_bytes(self.read(CB, 8).try_into().unwrap())
+    }
+    /// Submits the command buffer from `start` to the record's cursor.
+    fn submit_built(&mut self, start: u64) -> Result<i64, Error> {
+        let dwords = (self.cursor() - start) / 4;
+        let mut record = [0; SUBMISSION_LEN as usize];
+        record[..8].copy_from_slice(&start.to_le_bytes());
+        record[8..12].copy_from_slice(&(dwords as u32).to_le_bytes());
+        self.write(SUBMIT, &record);
+        self.call(Service::GpuSubmitDraw, &[SUBMIT])
+    }
+    fn set_flip(&mut self, d: i64, index: i64, mode: u64, argument: i64) -> Result<i64, Error> {
+        let args = [CB, d as u64, index as u64, mode, argument as u64];
+        self.call(Service::GpuCommandFlip, &args)
+    }
+    /// Writes a frame's commands (see `frame`) for buffer `index`, appends
+    /// a wait until it is safe, a color metadata flush and a flip of it with
+    /// `argument` through the builders, and submits the whole buffer.
+    #[cfg(feature = "gpu")]
+    fn build_frame(&mut self, d: i64, index: i64, value: u32, argument: i64) -> Result<i64, Error> {
+        let commands = frame(FRAME + index as u64 * FRAME_BYTES, value, value);
+        self.write(COMMANDS, &words(&commands));
+        self.begin(COMMANDS + commands.len() as u64 * 4, COMMANDS + 4096);
+        let built = [
+            self.call(Service::GpuCommandWaitSafe, &[CB, d as u64, index as u64])?,
+            self.call(Service::GpuCommandEvent, &[CB, 0x2e, 0])?,
+            self.set_flip(d, index, 8, argument)?,
+        ];
+        assert_eq!(built, [0; 3]);
+        self.submit_built(COMMANDS)
     }
     fn status(&mut self, d: i64) -> Result<Status, Error> {
         let r = self.call(Service::DisplayFlipStatus, &[d as u64, STATUS_OUT])?;
@@ -415,7 +460,7 @@ fn every_gpu_error_is_a_small_negative_answer_and_every_success_is_not() {
     ];
     let services = Service::ALL
         .into_iter()
-        .filter(|s| s.is_gpu() || *s == Service::GpuDebugRegister);
+        .filter(|s| s.is_gpu() || s.is_command() || *s == Service::GpuDebugRegister);
     for service in services {
         let ret = service.signature().ret;
         let rax = |value| match ret.reply(value) {
@@ -453,7 +498,12 @@ fn the_gpu_signatures_are_pinned() {
         len: Len::Fixed(len),
         null: Null::Rejected,
     };
-    let expected: [(Service, &[Arg]); 11] = [
+    let cb = Arg::Buffer {
+        len: Len::Fixed(16),
+        null: Null::Rejected,
+        write: true,
+    };
+    let expected: [(Service, &[Arg]); 14] = [
         (Service::DisplayOpen, &[i32_, i32_, i32_, u64_]),
         (Service::DisplayClose, &[i32_]),
         (Service::DisplayOutputStatus, &[i32_, u64_]),
@@ -471,10 +521,18 @@ fn the_gpu_signatures_are_pinned() {
         (Service::GpuSubmitDraw, &[input(16)]),
         (Service::GpuSubmitCompute, &[u32_, input(16)]),
         (Service::GpuDebugRegister, &[]),
+        (Service::GpuCommandFlip, &[cb, i32_, i32_, i32_, i64_]),
+        (Service::GpuCommandWaitSafe, &[cb, i32_, i32_]),
+        (Service::GpuCommandEvent, &[cb, u32_, u32_]),
     ];
     assert_eq!(GPU.map(Service::is_gpu)[..10], [true; 10]);
     assert!(!Service::GpuDebugRegister.is_gpu(), "needs no provider");
     assert_eq!(Service::ALL.iter().filter(|s| s.is_gpu()).count(), 10);
+    // The builders need no provider either, and are the only commands.
+    assert_eq!(GPU.map(Service::is_command)[11..], [true; 3]);
+    assert!(GPU[11..].iter().all(|s| !s.is_gpu()));
+    assert_eq!(Service::ALL.iter().filter(|s| s.is_command()).count(), 3);
+    assert_eq!(COMMAND_BUFFER_LEN, 16);
     for (service, args) in expected {
         let signature = service.signature();
         assert_eq!(
@@ -806,6 +864,20 @@ fn a_provider_over_another_address_space_is_refused() {
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn a_concurrent_status_reader_sees_whole_flips_in_order() {
+    concurrent_status_reader(false);
+}
+
+/// As `a_concurrent_status_reader_sees_whole_flips_in_order`, with each
+/// flip built into the frame's command buffer instead of submitted after it.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn a_concurrent_status_reader_sees_built_flips_in_order() {
+    concurrent_status_reader(true);
+}
+
+#[cfg(feature = "gpu")]
+fn concurrent_status_reader(built: bool) {
     const FRAMES: u64 = 6;
     each_device(|m, provider| {
         let mut s = Session::with(&m, provider);
@@ -820,8 +892,17 @@ fn a_concurrent_status_reader_sees_whole_flips_in_order() {
         let d = setup.join().unwrap().unwrap();
         let writer = s.spawn(move |g| {
             for frame in 1..=FRAMES {
-                g.draw(&self::frame(FRAME, frame as u32, frame as u32))?;
-                g.flip(d, 3, frame as i64)?;
+                if built {
+                    // Buffer 3 lies at FRAME: registration started there.
+                    let commands = self::frame(FRAME, frame as u32, frame as u32);
+                    g.write(COMMANDS, &words(&commands));
+                    g.begin(COMMANDS + commands.len() as u64 * 4, COMMANDS + 4096);
+                    assert_eq!(g.set_flip(d, 3, 9, frame as i64)?, 0);
+                    assert_eq!(g.submit_built(COMMANDS)?, 0);
+                } else {
+                    g.draw(&self::frame(FRAME, frame as u32, frame as u32))?;
+                    g.flip(d, 3, frame as i64)?;
+                }
             }
             Ok::<_, Error>(())
         });
@@ -851,4 +932,173 @@ fn a_concurrent_status_reader_sees_whole_flips_in_order() {
         }
         s.finish();
     });
+}
+
+/// The words a flip appends: the 7-dword NOP header, "NWFL", the display,
+/// the buffer index, the mode and the argument (low dword first).
+fn flip_words(d: u32, index: i32, mode: u32, argument: u64) -> [u32; 7] {
+    let (low, high) = (argument as u32, (argument >> 32) as u32);
+    [0xC005_1000, 0x4E57_464C, d, index as u32, mode, low, high]
+}
+
+/// The two-dword `EVENT_WRITE` header.
+const EVENT_HEADER: u32 = 0xC000_4600;
+
+#[test]
+fn builders_append_their_packets_and_advance_the_cursor() {
+    // No provider is needed: the builders only write the command buffer.
+    let m = memory();
+    let mut s = Session::new(&m);
+    let start = COMMANDS + 0x40;
+    let worker = s.spawn(move |g| {
+        use Service::*;
+        g.begin(start, COMMANDS + 0x100);
+        let mut r = Vec::new();
+        r.push(g.call(GpuCommandEvent, &[CB, 0x2e, 0])?);
+        // Nothing is appended: the cursor does not move.
+        r.push(g.call(GpuCommandWaitSafe, &[CB, 1, 0])?);
+        assert_eq!(g.cursor(), start + 8);
+        r.push(g.set_flip(1, 0, 8, 0x1_0000_0002)?);
+        // A 32-bit argument's upper bits are not part of it.
+        r.push(g.set_flip(2 | 0xFF << 32, -1, 9 | 0xFF << 32, -1)?);
+        r.push(g.call(GpuCommandEvent, &[CB, 0x2c | 0xFF << 32, 0xFF << 32])?);
+        let cursor = g.cursor();
+        let end = g.read(CB + 8, 8);
+        let built = g.read(start, (cursor - start) as usize);
+        let around = (g.read(COMMANDS, 0x40), g.read(cursor, 0x100 - 0x40 - 72));
+        Ok::<_, Error>((r, cursor, end, built, around))
+    });
+    s.run(|| worker.is_finished()).unwrap();
+    let (r, cursor, end, built, around) = worker.join().unwrap().unwrap();
+    assert_eq!(r, [0; 5]);
+    assert_eq!(cursor, start + 72, "18 dwords appended");
+    assert_eq!(end, (COMMANDS + 0x100).to_le_bytes(), "the end stays");
+    let expected = [
+        &[EVENT_HEADER, 0x2e][..],
+        &flip_words(1, 0, 8, 0x1_0000_0002),
+        &flip_words(2, -1, 9, u64::MAX),
+        &[EVENT_HEADER, 0x2c],
+    ]
+    .concat();
+    assert_eq!(built, words(&expected));
+    // Nothing outside the appended packets was written.
+    assert!(around.0.iter().chain(&around.1).all(|&b| b == 0));
+}
+
+/// A builder that cannot append exactly what was asked stops the session
+/// with nothing written: the title reads no builder answer, so an error
+/// would drop the command from the submission.
+#[test]
+fn builder_refusals_stop_the_session_with_nothing_written() {
+    type Case = (Option<(u64, u64)>, fn(&mut Guest) -> Result<i64, Error>);
+    let flip: fn(&mut Guest) -> Result<i64, Error> = |g| g.set_flip(1, 0, 8, 0);
+    let event: fn(&mut Guest) -> Result<i64, Error> =
+        |g| g.call(Service::GpuCommandEvent, &[CB, 0x2e, 0]);
+    let cases: [Case; 13] = [
+        // A flip one dword short of room, a misaligned cursor, a cursor
+        // past the end, one whose packet would wrap the address space.
+        (Some((COMMANDS, COMMANDS + 24)), flip),
+        (Some((COMMANDS + 2, COMMANDS + 0x100)), event),
+        (Some((COMMANDS + 0x100, COMMANDS)), event),
+        (Some((u64::MAX - 3, u64::MAX)), event),
+        // The packet would overwrite the record itself.
+        (Some((CB + 8, CB + 0x100)), event),
+        (Some((CB - 4, CB + 0x100)), event),
+        // An unmapped or read-only command buffer.
+        (Some((HOLE, HOLE + 0x100)), flip),
+        (Some((ROM, ROM + 0x100)), event),
+        // An event outside the set, or a non-zero last argument.
+        (Some((COMMANDS, COMMANDS + 0x100)), |g| {
+            g.call(Service::GpuCommandEvent, &[CB, 0x24, 0])
+        }),
+        (Some((COMMANDS, COMMANDS + 0x100)), |g| {
+            g.call(Service::GpuCommandEvent, &[CB, 0x2e, 1])
+        }),
+        // A null or read-only record, for any builder.
+        (None, |g| g.call(Service::GpuCommandFlip, &[0, 1, 0, 8, 0])),
+        (None, |g| g.call(Service::GpuCommandWaitSafe, &[0, 1, 0])),
+        (None, |g| g.call(Service::GpuCommandEvent, &[ROM, 0x2e, 0])),
+    ];
+    for (i, (begin, call)) in cases.into_iter().enumerate() {
+        let m = memory();
+        let mut s = Session::new(&m);
+        let worker = s.spawn(move |g| {
+            if let Some((at, end)) = begin {
+                g.begin(at, end);
+            }
+            call(g)
+        });
+        assert_eq!(
+            s.run(|| worker.is_finished()),
+            Err(Error::UnsupportedProfile),
+            "case {i}"
+        );
+        assert_eq!(worker.join().unwrap(), Err(Error::Closed), "case {i}");
+        let read = |at: u64, len: usize| {
+            let mut b = vec![0; len];
+            m.read_exact(GuestVa(at), &mut b).unwrap();
+            b
+        };
+        let record = begin.map_or([0; 16], |(at, end)| {
+            let mut r = [0; 16];
+            r[..8].copy_from_slice(&at.to_le_bytes());
+            r[8..].copy_from_slice(&end.to_le_bytes());
+            r
+        });
+        assert_eq!(read(CB, 16), record, "case {i}: the cursor stays");
+        assert_eq!(read(COMMANDS, 4096), [0; 4096], "case {i}");
+        assert_eq!(read(CB + 16, 0x100), [0; 0x100], "case {i}");
+        assert_eq!(read(CB - 0x10, 0x10), [0; 0x10], "case {i}");
+    }
+}
+
+/// The per-frame sequence through the builders: each frame renders a
+/// buffer, appends a wait until it is safe, a metadata flush and a flip of
+/// it, and submits the command buffer. The flip status shows each frame
+/// once its submission returns, after its pixels.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn built_flips_present_each_frame_in_command_order() {
+    each_device(|m, provider| {
+        let mut s = Session::with(&m, provider);
+        let worker = s.spawn(|g| {
+            let d = g.open()?;
+            assert_eq!(g.attribute(RGBA, 0)?, 0);
+            assert_eq!(g.register(d, 0, &[FRAME, FRAME + FRAME_BYTES])?, 0);
+            let mut statuses = vec![g.status(d)?];
+            for (n, index) in [(1u32, 0i64), (2, 1), (3, 0)] {
+                assert_eq!(g.build_frame(d, index, 0xA0 + n, i64::from(n) << 40)?, 0);
+                let at = FRAME + index as u64 * FRAME_BYTES;
+                assert_eq!(g.pixels(at), expected_frame(0xA0 + n));
+                statuses.push(g.status(d)?);
+            }
+            // A blank flip from the command buffer, as at shutdown.
+            g.begin(COMMANDS, COMMANDS + 4096);
+            assert_eq!(g.set_flip(d, -1, 8, 0)?, 0);
+            assert_eq!(g.submit_built(COMMANDS)?, 0);
+            statuses.push(g.status(d)?);
+            Ok::<_, Error>(statuses)
+        });
+        s.run(|| worker.is_finished()).unwrap();
+        assert_eq!(
+            worker.join().unwrap().unwrap(),
+            [
+                (0, -1, 0, -1),
+                (1, 1 << 40, 0, 0),
+                (2, 2 << 40, 0, 1),
+                (3, 3 << 40, 0, 0),
+                (4, 0, 0, -1),
+            ]
+        );
+        s.finish();
+    });
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn a_built_flip_the_display_refuses_stops_the_session_after_earlier_commands() {
+    // No display is open, so the flip's handle is invalid.
+    stops(|g| g.draw(&marked(&flip_words(1, 0, 8, 0))), true);
 }

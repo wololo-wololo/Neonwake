@@ -36,8 +36,6 @@ const SYSTEM_USER: i64 = 0xff;
 const MAIN_OUTPUT: i64 = 0;
 /// The auxiliary output's bus type, answered `ENODEV`.
 const AUXILIARY_OUTPUT: i64 = 1;
-/// The buffer index of a blank flip.
-const BLANK: i64 = -1;
 /// The buffer options the attribute service accepts. They are carried in
 /// the record, not interpreted: nothing presents the buffer's pixels.
 const OPTIONS: [i64; 2] = [0, 0x20];
@@ -142,17 +140,11 @@ pub(super) fn serve<P: MemoryPort>(
         Service::DisplayOutputStatus => return Ok(Err(Errno::EBADF)),
         Service::DisplayRegisterBuffers => return register(gpu, coordinator, sealed, &args),
         Service::DisplayUnregisterBuffers => return unregister(p, display, int(&args, 1)?),
-        Service::DisplaySubmitFlip => {
-            let (index, argument) = (int(&args, 1)?, int(&args, 3)? as u64);
-            // The flip mode is a timing request; flips are accepted at once.
-            match index {
-                _ if !p.is_open(display) => return Ok(Err(Errno::EBADF)),
-                BLANK => p.blank(display, argument),
-                0.. => p.flip(display, index as u32, argument),
-                _ => return Ok(Err(Errno::EINVAL)),
-            }
-            .map(|_| 0)
-        }
+        // The flip mode is a timing request; flips are accepted at once. The
+        // index is the declared i32, so the cast is exact.
+        Service::DisplaySubmitFlip => p
+            .show(display, int(&args, 1)? as i32, int(&args, 3)? as u64)
+            .map(|_| 0),
         Service::DisplayFlipStatus => match p.flip_status(display) {
             Ok((flips, last)) => {
                 let record = flip_status(flips, last);
@@ -447,6 +439,14 @@ fn execution(error: Execution) -> Error {
         } => Error::UnsupportedProfile,
         Execution::Memory { error, .. } => Error::Memory(error),
         Execution::Schedule { .. } | Execution::Timeout { .. } => Error::Host,
+        // A flip the commands carry has no answer of its own: a host memory
+        // failure stays one, and any other refusal stops the session.
+        Execution::Flip { error, .. } => match *error {
+            provider::Error::InvalidRange(error) if guest_range(error).is_none() => {
+                Error::Memory(error)
+            }
+            _ => Error::UnsupportedProfile,
+        },
     }
 }
 

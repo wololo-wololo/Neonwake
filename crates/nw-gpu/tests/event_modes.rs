@@ -45,7 +45,9 @@ fn addressless_flushes_require_their_engine_and_hardware_index() {
             for index in 0..16 {
                 let accepted = match (kind, index) {
                     (0x07, 4) => true, // CS_PARTIAL_FLUSH
-                    (0x0f | 0x10, 4) | (0x24, 0) => queue == Queue::Graphics,
+                    // VS/PS partial flush; VGT_FLUSH and the color and depth
+                    // metadata flush-and-invalidate events.
+                    (0x0f | 0x10, 4) | (0x24 | 0x2c | 0x2e, 0) => queue == Queue::Graphics,
                     _ => false,
                 };
                 let result = packet.decode(queue, kind | index << 8);

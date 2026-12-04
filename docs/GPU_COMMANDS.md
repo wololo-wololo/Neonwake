@@ -21,7 +21,8 @@ GPU-complete; those states belong to the [scheduler](GPU_SCHEDULING.md).
 | `DMA_DATA` memory copy or fill | `Copy` or `Fill` |
 | `WAIT_REG_MEM` on memory | `Wait` with its compare function, reference and mask |
 | `RELEASE_MEM` bottom-of-pipe event, index 5, with no data, 32-bit or 64-bit data | `Release`: no interrupt, interrupt-only without data, or interrupt after write confirmation with data. Cache/DMA-wait/notification extensions are rejected. |
-| `EVENT_WRITE` addressless flush | CS partial flush (index 4) on either queue; VS/PS partial flush (index 4) and VGT flush (index 0) on graphics. Sampling, timestamps, offload and other event types are rejected. |
+| `EVENT_WRITE` addressless flush | CS partial flush (index 4) on either queue; VS/PS partial flush (index 4), and VGT flush and the color/depth metadata flush-and-invalidate events (`FLUSH_AND_INV_CB_META`, `FLUSH_AND_INV_DB_META`, index 0) on graphics. Sampling, timestamps, offload and other event types are rejected. |
+| `NOP` carrying the builder's flip | `Flip`, graphics queue only: the host-defined flip packet of `nw_gpu::builder` (signature `NWFL`, display, buffer index, mode, argument). A signed NOP of any other length is `Malformed`. A flip is not shader work. |
 | `ACQUIRE_MEM` (RDNA 7-dword form, all zero payload) | Ordering-only `Acquire`; cache/range actions are not modelled. |
 | `NOP`, type-2 filler, `CONTEXT_CONTROL` with zero payload, `PFP_SYNC_ME` | No command. The last two are graphics queue only; context load/shadow changes are rejected. |
 
@@ -167,6 +168,12 @@ chained buffer called twice), both budgets at their boundaries, fetches after
 shader work, and self-produced or self-modified commands. The interval set is
 checked against a naive model on 12,800 random operations.
 
+`crates/nw-gpu/tests/flip.rs` decodes the builder's flip between other
+commands (an unsigned NOP of the same length stays skipped), refuses it on the
+compute queue and at any other length, and fetches a called buffer after it,
+since a flip is not shader work. `tests/event_modes.rs` pins the accepted
+event set over both queues, all 64 event types and all 16 indices.
+
 On the author's pre-review revision, 40 deliberate mistakes were made in the decoder, one at a time, and a test
 failed for each. They include every check named above, each payload length,
 each field width and each queue restriction.
@@ -209,7 +216,7 @@ The fixes use independently written checks and authored fixtures.
 - Connecting decoded commands to synthetic replay, then to the runtime's
   submission and flip imports.
 - Fetching GPU-produced command buffers after their dependencies.
-- Predication, conditional execution, queries, flips and the rest of the packet
+- Predication, conditional execution, queries and the rest of the packet
   set.
 - Compute queue specifics beyond its indirect dispatch form and rejecting
   graphics-only packets.

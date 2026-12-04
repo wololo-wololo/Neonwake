@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 pub mod catalog;
 mod clock;
+mod commands;
 mod dispatch;
 mod errno;
 pub(crate) mod files;
@@ -25,8 +26,8 @@ use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
 pub use dispatch::{
-    ATTRIBUTE_LEN, BUFFER_ENTRY_LEN, DispatchError, Dispatcher, FLIP_STATUS_LEN, SUBMISSION_LEN,
-    Service,
+    ATTRIBUTE_LEN, BUFFER_ENTRY_LEN, COMMAND_BUFFER_LEN, DispatchError, Dispatcher,
+    FLIP_STATUS_LEN, SUBMISSION_LEN, Service,
 };
 pub use errno::Errno;
 #[cfg(feature = "gpu")]

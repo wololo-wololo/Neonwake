@@ -125,6 +125,16 @@ pub enum Service {
     GpuSubmitCompute,
     /// `(...) -> 0`: a debug registration, which no output follows.
     GpuDebugRegister,
+    /// `(command buffer, display, buffer index or -1 for blank, flip mode,
+    /// argument) -> 0`: appends a flip to the draw command buffer, performed
+    /// when the submission reaches it (docs/GPU_PROVIDERS.md).
+    GpuCommandFlip,
+    /// `(command buffer, display, buffer index) -> 0`: appends nothing, since
+    /// no flipped buffer is ever still being shown.
+    GpuCommandWaitSafe,
+    /// `(command buffer, event, 0) -> 0`: appends an addressless cache
+    /// flush event of the modelled set.
+    GpuCommandEvent,
 }
 
 /// Bytes of the display buffer attribute record.
@@ -135,6 +145,8 @@ pub const BUFFER_ENTRY_LEN: u32 = 0x20;
 pub const FLIP_STATUS_LEN: u32 = 0x40;
 /// Bytes of a submission record.
 pub const SUBMISSION_LEN: u32 = 16;
+/// Bytes of a command-buffer record: the cursor and the end address.
+pub const COMMAND_BUFFER_LEN: u32 = 16;
 
 const I32: Arg = Arg::Int {
     width: Width::W32,
@@ -183,6 +195,13 @@ const SUBMISSION: Arg = Arg::In {
     len: Len::Fixed(SUBMISSION_LEN),
     null: Null::Rejected,
 };
+/// A command-buffer record, read and advanced by the builder services
+/// through service access; checked writable, never staged.
+const COMMAND_BUFFER: Arg = Arg::Buffer {
+    len: Len::Fixed(COMMAND_BUFFER_LEN),
+    null: Null::Rejected,
+    write: true,
+};
 /// A full 64-bit value: a handle, a key value or an address.
 const WORD: Ret = Ret::Int {
     width: Width::W64,
@@ -203,7 +222,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 44] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -245,6 +264,9 @@ impl Service {
         Self::GpuSubmitDraw,
         Self::GpuSubmitCompute,
         Self::GpuDebugRegister,
+        Self::GpuCommandFlip,
+        Self::GpuCommandWaitSafe,
+        Self::GpuCommandEvent,
     ];
 
     /// Whether this is a GPU submission or display service, run over the
@@ -262,6 +284,15 @@ impl Service {
                 | Self::DisplayFlipStatus
                 | Self::GpuSubmitDraw
                 | Self::GpuSubmitCompute
+        )
+    }
+
+    /// Whether this is a command-buffer builder service, which writes guest
+    /// memory only and needs no provider. O(1).
+    pub const fn is_command(self) -> bool {
+        matches!(
+            self,
+            Self::GpuCommandFlip | Self::GpuCommandWaitSafe | Self::GpuCommandEvent
         )
     }
 
@@ -359,6 +390,9 @@ impl Service {
             Self::GpuSubmitCompute => signature(&[U32, SUBMISSION], STATUS),
             // No argument is read: the registration has no effect.
             Self::GpuDebugRegister => signature(&[], STATUS),
+            Self::GpuCommandFlip => signature(&[COMMAND_BUFFER, I32, I32, I32, I64], STATUS),
+            Self::GpuCommandWaitSafe => signature(&[COMMAND_BUFFER, I32, I32], STATUS),
+            Self::GpuCommandEvent => signature(&[COMMAND_BUFFER, U32, U32], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -1122,6 +1156,9 @@ impl Dispatcher {
                 }
             }
             service if service.is_gpu() => self.gpu(coordinator, sealed, service, &request)?,
+            service if service.is_command() => coordinator.service(sealed, |access| {
+                super::commands::serve(access, service, &signature, &request)
+            })?,
             _ => coordinator.service(sealed, |access| {
                 self.call(access, service, &signature, &request, participant)
             })?,
@@ -1216,7 +1253,11 @@ impl Dispatcher {
             | Service::DisplaySubmitFlip
             | Service::DisplayFlipStatus
             | Service::GpuSubmitDraw
-            | Service::GpuSubmitCompute => Err(Error::Host),
+            | Service::GpuSubmitCompute
+            // `serve` runs these through `super::commands`.
+            | Service::GpuCommandFlip
+            | Service::GpuCommandWaitSafe
+            | Service::GpuCommandEvent => Err(Error::Host),
             // A debug registration has no effect and reads no argument; the
             // title checks none of its answers (docs/GPU_PROVIDERS.md).
             Service::GpuDebugRegister => Ok(Ok(0)),
