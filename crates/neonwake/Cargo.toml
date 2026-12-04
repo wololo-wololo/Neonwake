@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+gpu = ["nw-exec/gpu"]
+
 [dependencies]
 nw-exec = { path = "../nw-exec" }
 nw-host = { path = "../nw-host" }

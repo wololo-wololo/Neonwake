@@ -2,6 +2,7 @@
 //! of a linked process inside the contained worker (docs/BOUNDED_STARTUP.md).
 //! A completed protocol, including an entry that returns, is still reported
 //! as untested: executing under deferred stops is not startup.
+mod gpu_profile;
 mod host_services;
 mod record;
 mod worker;
@@ -86,6 +87,7 @@ const PROGRAM: &str = "main";
 /// required first, so the policy is always an explicit selection.
 struct Options<'a> {
     manifest: Option<&'a OsString>,
+    gpu: Option<&'a OsString>,
     main: MainOwner,
     delegate: bool,
     budget: u64,
@@ -104,6 +106,7 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
     }
     let mut options = Options {
         manifest: None,
+        gpu: None,
         main: MainOwner::EntryOwnsInitFini,
         // Shared preinit arrays belong to their module's DT_INIT by default
         // (docs/PREINIT_OWNERSHIP.md); `reject` is the strict library policy.
@@ -112,13 +115,20 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
         evidence: None,
         inputs: &[],
     };
-    let mut seen = [false; 5];
+    let mut seen = [false; 6];
     while let [flag, value, tail @ ..] = rest
         && is_flag(flag)
     {
-        let index = [PROVIDERS, MAIN_INIT, BUDGET, EVIDENCE, COMPANION_PREINIT]
-            .iter()
-            .position(|f| flag == f)?;
+        let index = [
+            PROVIDERS,
+            MAIN_INIT,
+            BUDGET,
+            EVIDENCE,
+            COMPANION_PREINIT,
+            gpu_profile::FLAG,
+        ]
+        .iter()
+        .position(|f| flag == f)?;
         if std::mem::replace(&mut seen[index], true) {
             return None;
         }
@@ -139,12 +149,16 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
                     .filter(|b| (1..=MAX_BUDGET).contains(b))?
             }
             3 => options.evidence = Some(value),
-            _ => {
+            4 => {
                 options.delegate = match value.to_str()? {
                     "reject" => false,
                     "delegate" => true,
                     _ => return None,
                 }
+            }
+            _ => {
+                gpu_profile::parse(value.to_str()?)?;
+                options.gpu = Some(value);
             }
         }
         rest = tail;
@@ -175,10 +189,13 @@ fn unreported(reason: &str) -> ExitCode {
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let Some(options) = parse(args) else {
         eprintln!(
-            "startup-run requires --deferred-stops [--providers <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--budget <1..=1000000000>] [--evidence <new-file>], one main and at most 15 companions."
+            "startup-run requires --deferred-stops [--providers <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--gpu-capture <device:rgba8-srgb|bgra8-srgb:0xWORD>] [--budget <1..=1000000000>] [--evidence <new-file>], one main and at most 15 companions."
         );
         return ExitCode::from(2);
     };
+    if options.gpu.is_some() && !cfg!(feature = "gpu") {
+        return unavailable("gpu-feature-unavailable");
+    }
     let Ok(paths) = options
         .inputs
         .iter()
@@ -223,6 +240,9 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         }),
         OsStr::new(&budget),
     ];
+    if let Some(gpu) = options.gpu {
+        args.extend([OsStr::new(gpu_profile::FLAG), gpu.as_os_str()]);
+    }
     if let Some(manifest) = &manifest {
         args.extend([OsStr::new(PROVIDERS), manifest.as_os_str()]);
     }
@@ -255,6 +275,11 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
                 && (r.flags & MAIN_BY_ENTRY != 0) == (options.main == MainOwner::EntryOwnsInitFini)
                 && (r.options & DELEGATE_PREINIT_BIT != 0) == options.delegate
                 && r.counts[14] == options.budget
+                && r.gpu[..3]
+                    == options
+                        .gpu
+                        .and_then(|s| gpu_profile::parse(s.to_str()?))
+                        .unwrap_or([0; 11])[..3]
         });
     let Some(record) = record else {
         // Never forward raw worker output or OS error text. The worker ran,
@@ -297,8 +322,16 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
     } else {
         "not-attempted"
     };
+    let gpu_mode = gpu_profile::mode(&record.gpu);
+    let gpu_format = gpu_profile::format(&record.gpu);
+    let g = record.gpu;
+    let cleanup = match g[4] {
+        1 => "true",
+        2 => "false",
+        _ => "null",
+    };
     println!(
-        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","runtime_profile":"host-wall-monotonic-entropy","stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
+        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","runtime_profile":"host-wall-monotonic-entropy","gpu_mode":"{gpu_mode}","gpu_format":"{gpu_format}","gpu_device_ordinal":{device},"gpu_installed":{installed},"gpu_cleanup":{cleanup},"gpu_submissions":{submissions},"captured_frames":{frames},"blank_flips":{blanks},"presented_frames":0,"stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
         record.stage.label(),
         record.class.label(),
         record.code,
@@ -331,6 +364,15 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
         flag(record, POOL_CLEANUP),
         flag(record, STORAGE_CLEANUP),
         WORKER_TIMEOUT.as_millis(),
+        device = if g[0] == 0 {
+            "null".to_owned()
+        } else {
+            g[1].to_string()
+        },
+        installed = g[3] != 0,
+        submissions = g[5],
+        frames = g[6],
+        blanks = g[7],
     );
 }
 
@@ -354,7 +396,7 @@ fn encode_evidence(record: &Record) -> String {
         },
     );
     format!(
-        "{{\"stage\":\"{}\",\"class\":\"{}\",\"reason\":\"{}\",\"phase\":\"{}\",\"flags\":{},\"options\":{},\"delegated\":{},\"counts\":{:?},\"elapsed_ms\":{},\"first_module\":{},\"first_offset\":{},\"stop_module\":{},\"stop_offset\":{},\"deferred_row_module\":{},\"deferred_row_symbol\":{},\"deferred_identity\":\"{}\",\"import_call\":{import_call}}}\n",
+        "{{\"stage\":\"{}\",\"class\":\"{}\",\"reason\":\"{}\",\"phase\":\"{}\",\"flags\":{},\"options\":{},\"delegated\":{},\"counts\":{:?},\"elapsed_ms\":{},\"first_module\":{},\"first_offset\":{},\"stop_module\":{},\"stop_offset\":{},\"deferred_row_module\":{},\"deferred_row_symbol\":{},\"deferred_identity\":\"{}\",\"import_call\":{import_call},\"gpu\":{:?}}}\n",
         record.stage.label(),
         record.class.label(),
         record.code,
@@ -371,6 +413,7 @@ fn encode_evidence(record: &Record) -> String {
         opt(p[4]),
         opt(p[5]),
         record.identity,
+        record.gpu,
     )
 }
 

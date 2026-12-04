@@ -56,18 +56,25 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
             .parse()
             .ok()
             .filter(|b| (1..=BUDGET_DEFAULT_MAX).contains(b))?;
+        let (gpu, rest) = match rest {
+            [flag, value, rest @ ..] if flag == super::gpu_profile::FLAG => {
+                (super::gpu_profile::parse(value.to_str()?)?, rest)
+            }
+            rest => ([0; 11], rest),
+        };
         let (manifest, inputs) = match rest {
             [flag, manifest, inputs @ ..] if flag == PROVIDERS => (Some(manifest), inputs),
             inputs => (None, inputs),
         };
         (1..=MAX_MODULES)
             .contains(&inputs.len())
-            .then_some((main, delegate, budget, manifest, inputs))
+            .then_some((main, delegate, budget, manifest, inputs, gpu))
     })();
-    let Some((main, delegate, budget, manifest, inputs)) = parsed else {
+    let Some((main, delegate, budget, manifest, inputs, gpu)) = parsed else {
         return ExitCode::from(2);
     };
     let mut record = Record::new(inputs.len(), manifest.is_some(), main, delegate, budget);
+    record.gpu = gpu;
     execute(main, delegate, budget, manifest, inputs, &mut record);
     match std::io::stdout().write_all(&record.encode()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -417,6 +424,8 @@ fn run_owned(
     dispatcher
         .install_entropy(Box::new(super::host_services::HostEntropy))
         .map_err(|error| (Stage::Dispatcher, error.code().to_owned()))?;
+    let capture = super::gpu_profile::install(&mut dispatcher, owner.memory(), &mut record.gpu)
+        .map_err(|code| (Stage::Dispatcher, code.to_owned()))?;
     let argv: [&[u8]; 1] = [PROGRAM.as_bytes()];
     let entry = EntryRequest::freebsd_amd64_process(
         owner.entry(),
@@ -442,6 +451,7 @@ fn run_owned(
             quiescence_timeout: QUIESCENCE,
         },
     );
+    capture.record(&mut record.gpu);
     record.counts[15] = started.elapsed().as_millis() as u64;
     let initialized = matches!(lifecycle.state(), State::Initialized);
     record.counts[7] = completed_calls(&lifecycle) as u64;

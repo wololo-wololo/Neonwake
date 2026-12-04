@@ -157,14 +157,14 @@ before the worker launches says `"not-attempted"`.
 
 ## Record
 
-`NWRUN002`, 392 bytes: stage (input, providers, plan, link, admission,
+`NWRUN003`, 480 bytes: stage (input, providers, plan, link, admission,
 lifecycle, dispatcher, run), class (refused-before-execution, entry-returned,
 deferred-import, unsupported-instruction, guest-memory-fault,
 budget-exhausted, run-limit, initializer-refused, execution-stop), flags
 (provider manifest, entry-owned main, first instruction reached, first
 instruction retired, initialization complete, entry started, pool and storage
 cleanup failures), options and delegated module count, a lowercase code, a
-phase, sixteen counts, private identity fields and an optional failed-import call. The parent rejects unknown values,
+phase, sixteen counts, private identity fields, an optional failed-import call, and eleven GPU profile/result words (see [GPU launch](GPU_LAUNCH.md)). The parent rejects unknown values,
 nonzero reserved bytes and inconsistent combinations: execution flags,
 steps or a phase before the run stage; an entry without initialization; a
 deferred-import class without a trap import, a row and the import phase;
@@ -278,3 +278,6 @@ Clock setup and entropy requests are O(1) time and space under the existing
 checks each existing worker exit once during cleanup (at most
 `MAX_PARTICIPANTS`), and retains at most one fixed-size execution report. It adds
 O(1) work per import and per worker exit, with O(1) extra retained space.
+
+The optional [GPU capture profile](GPU_LAUNCH.md) composes the existing provider
+inside the contained worker; it is disabled by default and claims no visible presentation.
