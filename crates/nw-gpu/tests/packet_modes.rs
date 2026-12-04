@@ -87,16 +87,65 @@ fn state_stack_and_context_shadowing_require_distinct_operations() {
     }
 }
 
+/// An acquire is one full memory barrier in command order, so its range and
+/// the modelled cache actions are honoured as a superset; every other
+/// coherence control, cache bit, poll-interval bit or out-of-space range is
+/// refused rather than dropped. Values written out, not shared with the
+/// decoder.
 #[test]
-fn acquire_range_and_cache_actions_cannot_disappear() {
-    for index in [0, 1, 2, 3, 4, 6] {
-        let mut payload = [0; 7];
-        payload[index] = 1;
-        rejects(
-            Queue::Graphics,
-            &packet(op::ACQUIRE_MEM, &payload),
-            op::ACQUIRE_MEM,
-        );
+fn acquire_ranges_and_cache_actions_are_a_full_barrier_or_refused() {
+    const CACHE: u32 = 0x2_D3A8;
+    let acquire = |payload: [u32; 7]| packet(op::ACQUIRE_MEM, &payload);
+    let whole = |poll, cache| [0, u32::MAX, 0xFF_FFFF, 0, 0, poll, cache];
+    for queue in [Queue::Graphics, Queue::Compute] {
+        let accepted = |payload: [u32; 7]| {
+            let commands = run(queue, &acquire(payload)).unwrap().commands;
+            assert_eq!(commands.len(), 1, "{payload:x?}");
+            assert_eq!(commands[0].op, nw_gpu::decode::Op::Acquire, "{payload:x?}");
+        };
+        let reason = |payload: [u32; 7]| run(queue, &acquire(payload)).unwrap_err().reason;
+        for bit in (0..32).map(|b| 1u32 << b) {
+            let payload = whole(0x190, bit);
+            if bit & CACHE != 0 {
+                accepted(payload);
+            } else {
+                rejects(queue, &acquire(payload), op::ACQUIRE_MEM);
+            }
+            // Any coherence control, and a poll interval past 16 bits.
+            let mut control = whole(0x190, 0x200);
+            control[0] = bit;
+            rejects(queue, &acquire(control), op::ACQUIRE_MEM);
+            let poll = whole(bit, 0x200);
+            if bit >> 16 == 0 {
+                accepted(poll);
+            } else {
+                rejects(queue, &acquire(poll), op::ACQUIRE_MEM);
+            }
+        }
+        accepted(whole(0x190, CACHE));
+        accepted([0; 7]);
+        // Ranges in 256-byte units: up to the 48-bit end, not past it.
+        for (size, size_hi, base, base_hi) in [
+            (1, 0, 0, 0),
+            (0, 0, 7, 0),
+            (2, 0, 0xFFFF_FFFE, 0xFF),
+            (0, 1, 0, 0xFF),
+            (0, 0x100, 0, 0),
+        ] {
+            accepted([0, size, size_hi, base, base_hi, 0x190, 0x2_D388]);
+        }
+        for (size, size_hi, base, base_hi) in [
+            (3, 0, 0xFFFF_FFFE, 0xFF),
+            (1, 0, 0, 0x100),
+            (0, 0x101, 0, 0),
+            (u32::MAX, 0xFF_FFFF, 1, 0),
+            (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert_eq!(
+                reason([0, size, size_hi, base, base_hi, 0x190, 0x200]),
+                Reason::AddressOverflow
+            );
+        }
     }
 }
 

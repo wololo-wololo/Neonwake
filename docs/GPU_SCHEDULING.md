@@ -402,7 +402,7 @@ For each command, the executor:
 | `Release` with data | The batch is flushed and published, then `Write`: publication across backings is not atomic, so whoever sees the release value already sees every earlier output |
 | `Copy`, `Fill` | The existing `Copy` and `Fill` |
 | `Release` interrupt | Reported in `Report::interrupts` once its batch, and so all earlier work, has published |
-| `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order |
+| `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order. So every command after an `Acquire` sees every write before it, which is one full memory barrier in command order: a superset of any range or cache action the packet names. Every access the executor runs is tracked (device-address and other untracked accesses are refused), so no write escapes that order. |
 | `Wait` | The batch is flushed and published, then the condition is checked on canonical memory. A false condition is `WaitUnsatisfied`: nothing on this queue can make it true. |
 | `Draw` | Refused (`Unsupported`). Graphics launches are a later slice. |
 | `Flip` | The batch is flushed and published, then the caller's display performs the flip (`execute_presenting`'s `present`) before any later command runs. Reported in `Report::flips`. A display refusal is `Error::Flip`; `execute` has no display and refuses every flip (`Unsupported`). |

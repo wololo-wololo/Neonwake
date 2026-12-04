@@ -368,6 +368,12 @@ pub enum Service {
     /// `(address, dwords) -> address`: writes NOPs filling exactly `dwords`
     /// dwords at `address`, with no command buffer.
     GpuCommandSetNop,
+    /// `(compute command buffer, event, 0) -> packet`: appends the compute
+    /// partial flush, the only event served on a compute command buffer.
+    GpuCommandComputeEvent,
+    /// `(compute command buffer, cache actions, base, size, poll interval)
+    /// -> packet`: appends an `ACQUIRE_MEM` over the requested range.
+    GpuCommandComputeAcquire,
     // Offline network family (#138, `network.rs`): console result codes.
     /// `(state out) -> 0`, writing the disconnected state.
     NetStateGet,
@@ -535,7 +541,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 124] = [
+    pub const ALL: [Self; 126] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -660,6 +666,8 @@ impl Service {
         Self::GpuCommandNop,
         Self::GpuCommandStall,
         Self::GpuCommandSetNop,
+        Self::GpuCommandComputeEvent,
+        Self::GpuCommandComputeAcquire,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -888,6 +896,8 @@ impl Service {
             Self::GpuCommandNop => "GpuCommandNop",
             Self::GpuCommandStall => "GpuCommandStall",
             Self::GpuCommandSetNop => "GpuCommandSetNop",
+            Self::GpuCommandComputeEvent => "GpuCommandComputeEvent",
+            Self::GpuCommandComputeAcquire => "GpuCommandComputeAcquire",
         }
     }
     /// The service with exactly this stable name. O(|ALL| + |NETWORK|) bounded
@@ -955,6 +965,8 @@ impl Service {
                 | Self::GpuCommandNop
                 | Self::GpuCommandStall
                 | Self::GpuCommandSetNop
+                | Self::GpuCommandComputeEvent
+                | Self::GpuCommandComputeAcquire
         )
     }
 
@@ -1190,6 +1202,10 @@ impl Service {
             Self::GpuCommandStall => signature(&[COMMAND_BUFFER], WORD),
             // The address is checked by the service, for the NOPs' length.
             Self::GpuCommandSetNop => signature(&[U64, U32], WORD),
+            Self::GpuCommandComputeEvent => signature(&[COMMAND_BUFFER, U32, U32], WORD),
+            Self::GpuCommandComputeAcquire => {
+                signature(&[COMMAND_BUFFER, U32, U64, U64, U32], WORD)
+            }
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -2554,7 +2570,9 @@ impl Dispatcher {
             | Service::GpuCommandEvent
             | Service::GpuCommandNop
             | Service::GpuCommandStall
-            | Service::GpuCommandSetNop => Err(Error::Host),
+            | Service::GpuCommandSetNop
+            | Service::GpuCommandComputeEvent
+            | Service::GpuCommandComputeAcquire => Err(Error::Host),
             // A debug registration has no effect and reads no argument; the
             // title checks none of its answers (docs/GPU_PROVIDERS.md).
             Service::GpuDebugRegister => Ok(Ok(0)),
