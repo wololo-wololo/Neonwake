@@ -663,8 +663,8 @@ fn the_gpu_signatures_are_pinned() {
     assert!(!Service::GpuDebugRegister.is_gpu(), "needs no provider");
     assert_eq!(Service::ALL.iter().filter(|s| s.is_gpu()).count(), 10);
     // The builders need no provider either, and are the only commands.
-    assert_eq!(GPU.map(Service::is_command)[11..], [true; 6]);
-    assert!(GPU[11..].iter().all(|s| !s.is_gpu()));
+    assert_eq!(GPU.map(Service::is_command)[15..], [true; 6]);
+    assert!(GPU[15..].iter().all(|s| !s.is_gpu()));
     assert_eq!(Service::ALL.iter().filter(|s| s.is_command()).count(), 6);
     assert_eq!(COMMAND_BUFFER_LEN, 0x38);
     for (service, args) in expected {
@@ -1355,6 +1355,7 @@ fn builders_reject_canonical_object_aliases_but_allow_adjacent_bytes() {
         let worker = s.spawn(|g| g.call(Service::GpuCommandEvent, &[CB, 0x2e, 0]));
         let run = s.run(|| worker.is_finished());
         let answer = worker.join().unwrap();
+        drop(s);
         let mut after = [0; COMMAND_BUFFER_LEN as usize];
         m.read_exact(GuestVa(CB), &mut after).unwrap();
         if overlap {
