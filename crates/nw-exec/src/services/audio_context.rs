@@ -3,7 +3,10 @@
 //! One context, one user and one port are created, in that order, with
 //! exactly the argument values and records the private requirement matrix
 //! records. Any other value or order stops the session, so nothing
-//! unestablished is admitted. The port is a port of the shared
+//! unestablished is admitted, except three recorded refusals: a port of a
+//! recorded non-main shape and a user other than the system user are
+//! declined with an error, and a port call on a handle never issued is
+//! EBADF (see [`PortShape`] and [`Context::issued`]). The port is a port of the shared
 //! [`Ports`](super::audio_out::Ports) table. A push plays one granule on it
 //! through `Ports::output`: the PCM buffer the port attribute call last
 //! named, read at push time, or silence before any was named. Its pacing
@@ -36,6 +39,14 @@ pub const ATTRS_LEN: u32 = ATTR_LEN * ATTR_IDS.len() as u32;
 pub const PORT_PARAM_LEN: u32 = 0x40;
 /// The port parameter record's first four words, exactly as admitted.
 const PORT_HEAD: [u8; 16] = le([0, 0x800, RATE, CHANNELS]);
+/// The first four words of the recorded non-main port records: the
+/// per-slot ports, then the two per-user ports. Each is declined, never
+/// created: no host stream exists for them.
+const DECLINED_HEADS: [[u8; 16]; 3] = [
+    le([0x100, 0x100, RATE, 0]),
+    le([3, 0x100, RATE, 0]),
+    le([6, 0x200, RATE, 0]),
+];
 /// Where the port parameter record holds the user handle; the record is
 /// zero from `PORT_ZERO` to its end.
 const PORT_USER: usize = 0x10;
@@ -89,7 +100,10 @@ const fn le<const W: usize, const B: usize>(w: [u32; W]) -> [u8; B] {
 /// its stage, once, so the order is exactly initialize, reset, query,
 /// create, attributes, user, port, then the tick calls (whose order is not
 /// enforced: see docs/AUDIO_OUTPUT.md).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// The derived order is the declaration order, so `stage >= s` means the
+/// sequence has reached `s` (every `Port` handle is at or past `Port(0)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
 pub(super) enum Stage {
     Fresh,
     Initialized,
@@ -145,6 +159,19 @@ impl Context {
     /// Stops the session unless the port exists. O(1).
     pub(super) fn at_port(&self) -> Result<(), Error> {
         require(matches!(self.stage, Stage::Port(_)))
+    }
+    /// Whether `handle` (a 32-bit handle argument) is one this sequence has
+    /// issued so far: the context once created, the user once created, the
+    /// port once created. Anything else (a refused create's -1, zero, a
+    /// handle not issued yet) names nothing. O(1).
+    pub(super) fn issued(&self, handle: i64) -> bool {
+        let since = match u32::try_from(handle) {
+            Ok(CONTEXT) => Stage::Created,
+            Ok(USER) => Stage::User,
+            Ok(PORT) => Stage::Port(0),
+            _ => return false,
+        };
+        self.stage >= since
     }
     /// `handle` for a port-style call, or `None` if it names the context
     /// port, which only the context calls reach. O(1).
@@ -226,13 +253,31 @@ pub(super) fn port_attributes(records: &[u8]) -> Option<(u64, Option<[u64; 2]>)>
 pub(super) fn attribute_value(byte: u8) -> bool {
     byte == ATTR_VALUE
 }
-/// Whether a port parameter record is exactly the admitted one, naming
-/// the user handle (its 32 bits; the 4 bytes after it are not read). O(1).
-pub(super) fn port_param(record: &[u8]) -> bool {
-    record.len() == PORT_PARAM_LEN as usize
-        && record[..PORT_USER] == PORT_HEAD
-        && record[PORT_USER..PORT_USER + 4] == USER.to_le_bytes()
-        && record[PORT_ZERO..].iter().all(|&b| b == 0)
+/// A recorded port parameter record shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PortShape {
+    /// The main port's record, naming the user handle.
+    Main,
+    /// A recorded non-main record (per-slot or per-user), whatever user it
+    /// names: it is declined, so the user is not read.
+    Declined,
+}
+/// The shape of a port parameter record: the admitted main record (its
+/// user handle's 32 bits; the 4 bytes after it are not read), a recorded
+/// non-main record, or `None` for anything else. Every shape is zero from
+/// `PORT_ZERO` to the end. O(1).
+pub(super) fn port_param(record: &[u8]) -> Option<PortShape> {
+    if record.len() != PORT_PARAM_LEN as usize || record[PORT_ZERO..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let head = &record[..PORT_USER];
+    if head == PORT_HEAD && record[PORT_USER..PORT_USER + 4] == USER.to_le_bytes() {
+        Some(PortShape::Main)
+    } else if DECLINED_HEADS.iter().any(|h| head == h) {
+        Some(PortShape::Declined)
+    } else {
+        None
+    }
 }
 /// The port's format: S16, [`CHANNELS`], [`GRAIN`] frames at the admitted
 /// rate. The sample encoding is inferred, not decoded: the recorded PCM
@@ -259,17 +304,63 @@ mod tests {
         let mut head = [0u8; PORT_PARAM_LEN as usize];
         head[..16].copy_from_slice(&PORT_HEAD);
         head[16..20].copy_from_slice(&USER.to_le_bytes());
-        assert!(port_param(&head));
+        assert_eq!(port_param(&head), Some(PortShape::Main));
         // The 4 bytes after the 32-bit user handle are not read.
         let mut high = head;
         high[20..24].fill(0xee);
-        assert!(port_param(&high));
+        assert_eq!(port_param(&high), Some(PortShape::Main));
         for i in (0..20).chain(24..head.len()) {
             let mut p = head;
             p[i] ^= 1;
-            assert!(!port_param(&p), "byte {i}");
+            assert_eq!(port_param(&p), None, "byte {i}");
         }
-        assert!(!port_param(&head[..0x3f]));
+        assert_eq!(port_param(&head[..0x3f]), None);
+    }
+
+    /// The three recorded non-main heads are declined whatever user they
+    /// name; a flip of any head or tail byte is no recorded shape.
+    #[test]
+    fn exactly_the_recorded_non_main_records_are_declined() {
+        for words in [
+            [0x100, 0x100, RATE, 0],
+            [3, 0x100, RATE, 0],
+            [6, 0x200, RATE, 0],
+        ] {
+            let mut record = [0u8; PORT_PARAM_LEN as usize];
+            record[..16].copy_from_slice(&le::<4, 16>(words));
+            for user in [0, USER, u32::MAX] {
+                record[16..20].copy_from_slice(&user.to_le_bytes());
+                assert_eq!(port_param(&record), Some(PortShape::Declined), "{words:x?}");
+            }
+            for i in (0..16).chain(PORT_ZERO..record.len()) {
+                let mut p = record;
+                p[i] ^= 1;
+                assert_eq!(port_param(&p), None, "{words:x?} byte {i}");
+            }
+        }
+    }
+
+    /// A handle is issued from its create on, and only then; any other
+    /// 32-bit value (the refused create's -1 included) is never issued.
+    #[test]
+    fn handles_are_issued_only_from_their_create_on() {
+        let mut c = Context::default();
+        let all = [CONTEXT, USER, PORT].map(i64::from);
+        let issued = |c: &Context| all.map(|h| c.issued(h));
+        for (stage, expected) in [
+            (Stage::Fresh, [false; 3]),
+            (Stage::Queried, [false; 3]),
+            (Stage::Created, [true, false, false]),
+            (Stage::Attributed, [true, false, false]),
+            (Stage::User, [true, true, false]),
+            (Stage::Port(7), [true; 3]),
+        ] {
+            c.stage = stage;
+            assert_eq!(issued(&c), expected, "{stage:?}");
+            for never in [0, 4, i64::from(u32::MAX), -1, 1 << 32 | 3] {
+                assert!(!c.issued(never), "{stage:?} {never}");
+            }
+        }
     }
 
     #[test]

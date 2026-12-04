@@ -90,6 +90,7 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-43-",
     b"nid-svc-44-",
     b"nid-svc-45-",
+    b"nid-svc-46-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;

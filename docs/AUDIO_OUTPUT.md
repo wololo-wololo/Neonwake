@@ -199,12 +199,26 @@ evidence records the argument values one caller passes; module
 | `AudioCtxQueryMemory` | record, size out (u64) | after the reset, once; the recorded record | 0; size `MEMORY` |
 | `AudioCtxCreate` | record, memory, size, context out (u32) | after the query, once; the recorded record; size `MEMORY`; memory writable | 0; context handle |
 | `AudioCtxSetAttributes` | context, records (2 x 24 bytes), count | after create; count 2; the recorded ids, value sizes and value bytes | 0; nothing applied |
-| `AudioCtxUserCreate` | kind, user out (u32) | after the attributes; the recorded kind | 0; user handle |
+| `AudioCtxUserCreate` | kind, user out (u32) | after the attributes; the recorded kind (the system user) | 0; user handle |
+| | | any other kind, any stage | EOPNOTSUPP; nothing written |
 | `AudioCtxPortCreate` | context, record (64 bytes), port out (u32) | after the user; the recorded record naming the user handle | 0; port handle, port opened |
-| `AudioCtxPortGetState` | port, record address | after the port | EOPNOTSUPP |
+| | | after the port; the context; a recorded non-main record (any user) | EOPNOTSUPP; nothing written, no port |
+| `AudioCtxPortGetState` | port, record address | after the port; the port handle | EOPNOTSUPP |
 | `AudioCtxPortSetAttributes` | port, entries (count x 24 bytes), count | after the port; the port handle; count 1 or 3; the recorded ids and value sizes; every value and the buffer readable | 0; buffer and words stored |
+| `AudioCtxPortDestroy` | port | never: an issued handle stops the session | — |
+| port state, attributes and destroy | port, then as above | a handle never issued, any stage | EBADF; nothing read or stored |
 | `AudioCtxAdvance` | context | after the port | 0 |
 | `AudioCtxPush` | context, 1 | after the port; one pusher at a time; the named buffer readable | 0, once a granule is queued |
+
+A handle is issued from its create on: the context from context create,
+the user from user create, the port from port create. Every other 32-bit
+value (zero, the -1 the recorded caller stores for a refused create, the
+port handle before the port exists) is never issued.
+
+The recorded non-main port records have the main record's layout (four
+32-bit words, the user handle at +0x10, zero from +0x18) with the first
+four words exactly one of `audio_context::DECLINED_HEADS`: one per-slot
+record and two per-user records.
 
 The port attribute entries have the context attribute layout: a 32-bit
 id, 4 bytes of padding, a 64-bit value address and a 64-bit value size.
@@ -222,7 +236,7 @@ open or keep the port stops it as `UnsupportedHost` (enforced by
 `a_push_on_a_failed_device_stops_the_session` and
 `a_lost_device_under_a_push_stops_the_session`; the second pusher by
 `a_second_pusher_while_one_is_blocked_stops_the_session`). So every guest-visible answer of the family is 0,
-except the port-state answer below.
+except the port-state answer and the three declined calls below.
 
 - Decision: admit the sequence with exactly the recorded values and
   refuse every other one, because each recorded value is all the
@@ -232,9 +246,11 @@ except the port-state answer below.
   admitted record byte and every argument, and by
   `records_admit_exactly_the_recorded_values` and
   `attributes_admit_exactly_the_recorded_records`).
-- Decision: the only answers are 0 or a session stop, because no status
-  value of this library is established; a negated errno, as the
-  port-style family answers, would be a status the caller was never seen
+- Decision: an admitted call answers 0, and every other call stops the
+  session, except where the private evidence shows the caller reading a
+  non-zero answer and tolerating it (port state and the three declined
+  calls below), because no status value of this library is established; a
+  negated errno anywhere else would be a status the caller was never seen
   to read. A guest fault and a device failure under a push therefore stop
   the session too (enforced by `any_other_value_or_order_stops_the_session`
   and `a_lost_device_under_a_push_stops_the_session`).
@@ -302,12 +318,12 @@ except the port-state answer below.
   with the buffer entry alone keeps the last words (enforced by
   `port_attribute_words_are_stored_uninterpreted` and
   `port_attributes_replace_the_buffer_and_keep_absent_words`).
-- Decision: only the context port takes attributes; any other handle,
-  per-slot ports included, stops the session, because the model has one
-  port (port create is admitted once) and the private evidence shows no
-  call creating the slot ports, so a slot handle names nothing the host
-  created, and only the main port has a host stream (enforced by the
-  `Handle` cases of `any_other_port_attribute_call_stops_the_session`).
+- Decision: only the context port takes attributes, because the model
+  has one port (the main record is admitted once) and only it has a host
+  stream. An issued handle of another kind (the context or the user)
+  stops the session (enforced by the `Handle` cases of
+  `any_other_port_attribute_call_stops_the_session`); a handle never
+  issued is EBADF (see the declined calls below).
   The context handles are their own namespace: a port-style table handle
   that happens to equal the context port handle, passed to a context
   call, reaches the context port and never the port-style one, because
@@ -340,13 +356,70 @@ except the port-state answer below.
   record would be invented, and the recorded caller skips the port on
   any non-zero answer; refusing it would stop a session the caller
   tolerates (enforced by the happy-path test).
+
+#### Declined calls: per-slot and per-user ports
+
+The private evidence shows the title, after the main port, creating
+per-slot ports with the per-slot record until a create fails, and
+storing -1 for the failed slot. Every tick it then names a buffer on
+every slot, -1 included, without testing the answer. Two per-user
+helpers destroy their old port (possibly -1), create a user for a real
+(not system) user id, return early if that fails, and otherwise create a
+port with a per-user record, storing -1 if that fails; port state is read
+only for a port that is not -1. Each of these answers is tolerated.
+
+- Decision: a recorded non-main port record answers EOPNOTSUPP and
+  writes nothing (no handle, no port, no stream), because the host has no
+  stream behind a slot or per-user port, and a handle there would be a
+  fake handle whose buffers no device plays, which the issue rules out;
+  the title tolerates the failure (it stores -1 and stops creating
+  slots), so no audio it relies on is dropped: the main mix still plays
+  through the main port (enforced by
+  `a_declined_slot_and_its_attribute_calls_leave_the_main_mix_playing`,
+  which checks the output is untouched, and by
+  `per_user_and_stray_handle_calls_are_declined_and_write_nothing`).
+- Decision: such a record is declined only after the main port exists
+  and only on the context; before the port, on another handle, or with
+  any other head or a non-zero tail, the session stops, because the
+  evidence shows the slot creates following the main port, and an
+  unrecorded record's meaning is unknown (enforced by
+  `issued_handles_and_unrecorded_creates_still_stop_the_session` and
+  `exactly_the_recorded_non_main_records_are_declined`). Its user handle
+  is not read: nothing is created, so it names nothing, and a per-user
+  record would name a user this host never creates.
+- Decision: a user create for any kind but the system user answers
+  EOPNOTSUPP at any stage and writes nothing, because the host has one
+  output and no per-user device, the per-user helpers return early on
+  any non-zero answer, and declining creates nothing, so no stage can be
+  reached that the evidence does not show (enforced by
+  `per_user_and_stray_handle_calls_are_declined_and_write_nothing`,
+  which also checks a later admitted sequence is unaffected).
+- Decision: EOPNOTSUPP for both creates, because it is this library's
+  one established non-zero answer (port state), meaning "the host does
+  not provide this", and the evidence shows the caller testing only for
+  non-zero; a new value would add a status no caller was seen to read.
+- Decision: port state, port attributes and port destroy on a handle
+  never issued answer EBADF at any stage, before reading their other
+  arguments, and store nothing, because the title passes the -1 it
+  stored for a refused create without checking it, the answer is
+  ignored or tolerated, and EBADF is the answer the port-style family
+  already gives a handle that names no port (enforced by the 36 calls a
+  tick on -1 in
+  `a_declined_slot_and_its_attribute_calls_leave_the_main_mix_playing`,
+  and by `per_user_and_stray_handle_calls_are_declined_and_write_nothing`
+  with unmapped entries and an unrecorded count;
+  `handles_are_issued_only_from_their_create_on` pins the issued set).
+- Decision: destroying an issued handle stops the session, because no
+  destroy of the context, user or main port is recorded, and the host
+  has no established teardown to answer it with (enforced by the
+  `destroy` cases of
+  `issued_handles_and_unrecorded_creates_still_stop_the_session`).
 - Still not decoded, and not needed by the admitted sequence: whether a
   push blocks for one grain or until there is room (the `Ports` depth
   rule is used), the meaning of each context attribute id, of the port
   attribute words and of each parameter word, the sample encoding (S16
-  is inferred), how the per-slot ports are created, the library's status
-  values (the "already initialized" one included), and destroy calls
-  (they stay refused).
+  is inferred), the library's status values (the "already initialized"
+  one included), and what a slot or per-user port would play.
 
 ## Media decode contract (next PR)
 
@@ -386,9 +459,9 @@ refused until a call site places them before the first frame.
 - No host device exists yet; tests use an authored manual device. A host
   `Sink` needs its own dependency review (docs/DEPENDENCIES.md).
 - The library status values of the port-style calls, the channel order of
-  8-channel output, the context port's sample encoding, and how the
-  context library's per-slot ports are created (a slot handle stops the
-  session) are not established. They need private target evidence and
+  8-channel output, the context port's sample encoding, and what the
+  context library's per-slot and per-user ports would play (they are
+  declined) are not established. They need private target evidence and
   stay open in #137.
 - Media decode (compressed audio and video) has no provider and its imports
   stay unsupported. Its contract is above; it keeps #137 open.

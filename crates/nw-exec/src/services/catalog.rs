@@ -65,7 +65,8 @@ pub(super) const fn family(service: Service) -> Service {
         | AudioCtxPortGetState
         | AudioCtxPortSetAttributes
         | AudioCtxAdvance
-        | AudioCtxPush => AudioCtxInitialize,
+        | AudioCtxPush
+        | AudioCtxPortDestroy => AudioCtxInitialize,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

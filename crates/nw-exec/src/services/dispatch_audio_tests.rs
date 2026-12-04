@@ -23,7 +23,8 @@ const STATE: ImportId = ImportId(12);
 const ADVANCE: ImportId = ImportId(13);
 const PUSH: ImportId = ImportId(14);
 const PORT_ATTRS: ImportId = ImportId(15);
-const CONTEXT_SERVICES: [Service; 11] = [
+const PORT_DESTROY: ImportId = ImportId(16);
+const CONTEXT_SERVICES: [Service; 12] = [
     Service::AudioCtxInitialize,
     Service::AudioCtxResetParam,
     Service::AudioCtxQueryMemory,
@@ -35,6 +36,7 @@ const CONTEXT_SERVICES: [Service; 11] = [
     Service::AudioCtxAdvance,
     Service::AudioCtxPush,
     Service::AudioCtxPortSetAttributes,
+    Service::AudioCtxPortDestroy,
 ];
 /// Guest addresses of the context sequence's records and outputs.
 const PARAM: u64 = BUF;
@@ -125,11 +127,11 @@ fn play(device: &Shared) -> bool {
 }
 
 /// A driver over `backend` memory whose imports are the five port-style
-/// services (OPEN, OUTPUT, CLOSE, VOLUME, MIX) and the eleven admitted
-/// context services (INIT to PORT_ATTRS), with `device` installed at
+/// services (OPEN, OUTPUT, CLOSE, VOLUME, MIX) and the twelve context
+/// services (INIT to PORT_DESTROY), with `device` installed at
 /// `depth` (or no sink at all).
 fn audio_driver(device: Option<&Shared>, depth: u32, backend: Backend) -> Driver {
-    const CONTEXT_NIDS: [&[u8]; 11] = [
+    const CONTEXT_NIDS: [&[u8]; 12] = [
         b"nid-cinit--",
         b"nid-creset-",
         b"nid-cquery-",
@@ -141,6 +143,7 @@ fn audio_driver(device: Option<&Shared>, depth: u32, backend: Backend) -> Driver
         b"nid-cadv---",
         b"nid-cpush--",
         b"nid-cpattr-",
+        b"nid-cpdel--",
     ];
     let mut d = Driver::on(false, ReadLimits::DEFAULT, Limits::DEFAULT, 0, backend);
     let mut catalog = vec![
@@ -380,7 +383,6 @@ enum Bad {
     Attr(usize),
     /// A wrong value byte for the attribute record of this index.
     AttrValue(usize),
-    UserKind,
     PortContext,
     /// Flips one byte of the port parameter record.
     Port(usize),
@@ -466,8 +468,7 @@ fn sequence(g: &mut Guest, bad: Bad, ticks: usize) -> Result<Answers, Error> {
     };
     let count = if bad == Bad::AttrCount { 1 } else { 2 };
     ok(g.raw(ATTRS, &[attr_ctx, ATTR_RECORDS, count])?)?;
-    let kind = if bad == Bad::UserKind { 0xfe } else { 0xff };
-    ok(g.raw(USER_NEW, &[kind, USR])?)?;
+    ok(g.raw(USER_NEW, &[0xff, USR])?)?;
     let user = half(g, USR);
     let mut port_param = le(&[0, 0x800, 48_000, 2, user]);
     port_param.resize(0x40, 0);
@@ -573,7 +574,6 @@ fn any_other_value_or_order_stops_the_session() {
         Bad::AttrCount,
         Bad::AttrValue(0),
         Bad::AttrValue(1),
-        Bad::UserKind,
         Bad::PortContext,
         Bad::StatePort,
         Bad::AdvanceContext,
@@ -746,10 +746,7 @@ fn port_attribute_words_are_stored_uninterpreted() {
 /// One deviation from the recorded port attribute call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BadAttr {
-    /// Called before the port exists (right after initialize).
-    Early,
-    /// Another handle: the context, a slot port the model never created,
-    /// zero.
+    /// Another issued handle: the context or the user.
     Handle(u64),
     /// Another count over the three recorded entries.
     Count(u64),
@@ -769,10 +766,8 @@ enum BadAttr {
 #[test]
 fn any_other_port_attribute_call_stops_the_session() {
     let mut cases = vec![
-        BadAttr::Early,
         BadAttr::Handle(u64::from(CONTEXT)),
-        BadAttr::Handle(u64::from(PORT) + 1),
-        BadAttr::Handle(0),
+        BadAttr::Handle(u64::from(USER)),
         BadAttr::Count(0),
         BadAttr::Count(2),
         BadAttr::Count(4),
@@ -795,11 +790,6 @@ fn any_other_port_attribute_call_stops_the_session() {
         for &bad in &cases {
             let device = Shared::default();
             let body = move |g: &mut Guest| {
-                if bad == BadAttr::Early {
-                    g.raw(INIT, &[])?;
-                    let entries = port_entries(g, PCM, None);
-                    return set_port(g, u64::from(PORT), &entries);
-                }
                 let port = sequence(g, Bad::None, 0)?[3] as u64;
                 // An admitted call first, whose stored state must survive.
                 let entries = port_entries(g, PCM2, Some([7, 9]));
@@ -833,11 +823,231 @@ fn any_other_port_attribute_call_stops_the_session() {
             assert!(device.lock().unwrap().granules.is_empty(), "{bad:?}");
             let context = &d.dispatcher.audio.as_ref().unwrap().context;
             let stored = (context.buffer(), context.words());
-            let earlier = match bad {
-                BadAttr::Early => (None, None),
-                _ => (Some(PCM2), Some([7, 9])),
-            };
-            assert_eq!(stored, earlier, "{bad:?}");
+            assert_eq!(stored, (Some(PCM2), Some([7, 9])), "{bad:?}");
+        }
+    }
+}
+
+/// Outputs and the record of the declined creates, and the bytes an
+/// output holds until a call writes it.
+const SLOT_OUT: u64 = BUF + 0x500;
+const USER_OUT: u64 = BUF + 0x508;
+const SLOT_PARAM: u64 = BUF + 0x540;
+const UNSET: [u8; 4] = [0xa5; 4];
+/// The recorded non-main port records' first four words: a per-slot port,
+/// then the two per-user ports.
+const SLOT_HEAD: [u32; 4] = [0x100, 0x100, 48_000, 0];
+const USER_HEADS: [[u32; 4]; 2] = [[3, 0x100, 48_000, 0], [6, 0x200, 48_000, 0]];
+/// The recorded slot count; the per-tick loop names every slot.
+const SLOTS: usize = 36;
+/// The handle the title stores for a refused create, as a 32-bit handle
+/// argument and as the sign-extended register.
+const FAILED: [u64; 2] = [u32::MAX as u64, u64::MAX];
+
+/// A port parameter record: four head words, the user handle, then zeros.
+fn port_record(head: [u32; 4], user: u32) -> Vec<u8> {
+    let mut record = le(&[head[0], head[1], head[2], head[3], user]);
+    record.resize(0x40, 0);
+    record
+}
+
+/// The title's sequence once the main port exists: a slot create is
+/// declined (EOPNOTSUPP, nothing written), the title stores -1 for it, and
+/// each tick names a buffer on all 36 slots through -1 (EBADF each, nothing
+/// stored) before naming the main buffer, advancing and pushing. Every
+/// push still plays the main mix as it is at the push, through one port,
+/// against a device thread at depth 2.
+#[test]
+fn a_declined_slot_and_its_attribute_calls_leave_the_main_mix_playing() {
+    const TICKS: usize = 3;
+    for backend in BACKENDS {
+        let device = Shared::default();
+        let mut d = audio_driver(Some(&device), 2, backend);
+        let guest = d.guests(1).pop().unwrap();
+        let worker = d.spawn(guest, |g| {
+            let r = sequence(g, Bad::None, 0)?;
+            let (ctx, user, port) = (r[1] as u64, r[2] as u32, r[3] as u64);
+            put(g, SLOT_PARAM, &port_record(SLOT_HEAD, user));
+            put(g, SLOT_OUT, &UNSET);
+            let mut answers = vec![g.raw(PORT_NEW, &[ctx, SLOT_PARAM, SLOT_OUT])?];
+            assert_eq!(
+                g.read(SLOT_OUT, 4),
+                UNSET,
+                "a declined create writes nothing"
+            );
+            for tick in 0..TICKS {
+                for slot in 0..SLOTS {
+                    let words = (slot % 2 == 1).then_some([slot as u32, 1]);
+                    let entries = port_entries(g, PCM2, words);
+                    answers.push(set_port(g, FAILED[slot % 2], &entries)?);
+                }
+                let entries = port_entries(g, PCM, None);
+                answers.push(set_port(g, port, &entries)?);
+                answers.push(g.raw(ADVANCE, &[ctx])?);
+                put(g, PCM, &pattern(tick));
+                answers.push(g.raw(PUSH, &[ctx, 1])?);
+            }
+            Ok::<_, Error>(answers)
+        });
+        let (stop, device_thread) = player(&device);
+        let result = d.run(1);
+        stop.store(true, Ordering::SeqCst);
+        device_thread.join().unwrap();
+        result.unwrap();
+        let answers = worker.join().unwrap().unwrap();
+        assert_eq!(answers[0], err(Errno::EOPNOTSUPP));
+        assert_eq!(answers.len(), 1 + TICKS * (SLOTS + 3));
+        for tick in answers[1..].chunks(SLOTS + 3) {
+            assert_eq!(tick[..SLOTS], [err(Errno::EBADF); SLOTS]);
+            assert_eq!(tick[SLOTS..], [0, 0, 0]);
+        }
+        let audio = d.dispatcher.audio.as_mut().unwrap();
+        // Only the main buffer was stored; the slot calls stored nothing.
+        let stored = (audio.context.buffer(), audio.context.words());
+        assert_eq!(stored, (Some(PCM), None));
+        assert!(
+            audio.ports().is_open(1) && !audio.ports().is_open(2),
+            "one port"
+        );
+        let expected: Vec<_> = (0..TICKS).map(pattern).collect();
+        assert_eq!(device.lock().unwrap().granules, expected);
+    }
+}
+
+/// The per-user helpers' calls and stray handles are declined, writing
+/// and reading nothing, before the sequence starts and after the main
+/// port exists, and the sequence and its push are unaffected: a port call
+/// on a handle never issued is EBADF (the port handle before the port
+/// exists included, and with entries the call would fault on), a user
+/// other than the system user and a per-user port record are EOPNOTSUPP.
+#[test]
+fn per_user_and_stray_handle_calls_are_declined_and_write_nothing() {
+    for backend in BACKENDS {
+        let device = Shared::default();
+        device.lock().unwrap().eager = true;
+        let mut d = audio_driver(Some(&device), 1, backend);
+        let r = d.solo(|g| {
+            put(g, USER_OUT, &UNSET);
+            put(g, SLOT_OUT, &UNSET);
+            let port = u64::from(PORT);
+            let early = [
+                g.raw(PORT_DESTROY, &[FAILED[0]])?,
+                g.raw(USER_NEW, &[1, USER_OUT])?,
+                g.raw(STATE, &[port, STATE_RECORD])?,
+                g.raw(PORT_ATTRS, &[port, PORT_ENTRIES, 1])?,
+            ];
+            let r = sequence(g, Bad::None, 0)?;
+            let (ctx, user) = (r[1] as u64, r[2] as u32);
+            let mut late = Vec::new();
+            for handle in [FAILED[0], FAILED[1], 0, port + 1] {
+                late.push(g.raw(PORT_DESTROY, &[handle])?);
+                late.push(g.raw(STATE, &[handle, STATE_RECORD])?);
+                // Unmapped entries and an unrecorded count: nothing is read.
+                late.push(g.raw(PORT_ATTRS, &[handle, HOLE, 99])?);
+            }
+            let mut declined = Vec::new();
+            for id in [1, 0x1000_0001, u64::MAX, 0xfe] {
+                declined.push(g.raw(USER_NEW, &[id, USER_OUT])?);
+            }
+            for head in USER_HEADS {
+                for named in [user, u32::MAX] {
+                    put(g, SLOT_PARAM, &port_record(head, named));
+                    declined.push(g.raw(PORT_NEW, &[ctx, SLOT_PARAM, SLOT_OUT])?);
+                }
+            }
+            let outputs = [g.read(USER_OUT, 4), g.read(SLOT_OUT, 4)];
+            let push = g.raw(PUSH, &[ctx, 1])?;
+            Ok::<_, Error>((early, late, declined, outputs, push))
+        });
+        let (early, late, declined, outputs, push) = r.unwrap();
+        let (ebadf, eopnotsupp) = (err(Errno::EBADF), err(Errno::EOPNOTSUPP));
+        assert_eq!(early, [ebadf, eopnotsupp, ebadf, ebadf]);
+        assert_eq!(late, [ebadf; 12]);
+        assert_eq!(declined, [eopnotsupp; 8]);
+        assert_eq!(outputs, [UNSET; 2], "a declined create writes nothing");
+        assert_eq!(push, 0);
+        assert_eq!(device.lock().unwrap().granules, [vec![0; GRANULE]]);
+    }
+}
+
+type Body = fn(&mut Guest) -> Result<i64, Error>;
+/// Runs the recorded sequence to the main port, then `call` with the
+/// context and user handles.
+fn after_port(
+    g: &mut Guest,
+    call: impl FnOnce(&mut Guest, u64, u32) -> Result<i64, Error>,
+) -> Result<i64, Error> {
+    let r = sequence(g, Bad::None, 0)?;
+    call(g, r[1] as u64, r[2] as u32)
+}
+/// A port create on `ctx` with `record`.
+fn create(g: &mut Guest, ctx: u64, record: &[u8]) -> Result<i64, Error> {
+    put(g, SLOT_PARAM, record);
+    g.raw(PORT_NEW, &[ctx, SLOT_PARAM, SLOT_OUT])
+}
+
+/// What stays unestablished still stops the session: a declined record
+/// before the main port or on another context, an unrecorded record, a
+/// second main port, destroying any issued handle (the context before the
+/// port included), and port state on an issued handle of another kind.
+#[test]
+fn issued_handles_and_unrecorded_creates_still_stop_the_session() {
+    let cases: [(&str, Body); 10] = [
+        ("slot before the main port", |g| {
+            g.raw(INIT, &[])?;
+            create(g, u64::from(CONTEXT), &port_record(SLOT_HEAD, USER))
+        }),
+        ("slot on another context", |g| {
+            after_port(g, |g, ctx, user| {
+                create(g, ctx + 1, &port_record(SLOT_HEAD, user))
+            })
+        }),
+        ("slot with a non-zero tail", |g| {
+            after_port(g, |g, ctx, user| {
+                let mut record = port_record(SLOT_HEAD, user);
+                record[0x3f] = 1;
+                create(g, ctx, &record)
+            })
+        }),
+        ("an unrecorded head", |g| {
+            after_port(g, |g, ctx, user| {
+                create(g, ctx, &port_record([0x100, 0x100, 48_000, 2], user))
+            })
+        }),
+        ("a second main port", |g| {
+            after_port(g, |g, ctx, user| {
+                create(g, ctx, &port_record([0, 0x800, 48_000, 2], user))
+            })
+        }),
+        ("destroy the context", |g| {
+            after_port(g, |g, ctx, _| g.raw(PORT_DESTROY, &[ctx]))
+        }),
+        ("destroy the user", |g| {
+            after_port(g, |g, _, user| g.raw(PORT_DESTROY, &[u64::from(user)]))
+        }),
+        ("destroy the port", |g| {
+            after_port(g, |g, _, _| g.raw(PORT_DESTROY, &[u64::from(PORT)]))
+        }),
+        ("destroy the context before the port", |g| {
+            g.raw(INIT, &[])?;
+            g.raw(RESET, &[PARAM])?;
+            put(g, PARAM, &le(&[3, 36, 0, 2, 256, 1]));
+            g.raw(QUERY, &[PARAM, SIZE])?;
+            g.raw(CREATE, &[PARAM, MEMORY, 0x1000, CTX])?;
+            g.raw(PORT_DESTROY, &[u64::from(CONTEXT)])
+        }),
+        ("state on the user", |g| {
+            after_port(g, |g, _, user| {
+                g.raw(STATE, &[u64::from(user), STATE_RECORD])
+            })
+        }),
+    ];
+    for backend in BACKENDS {
+        for (name, body) in cases {
+            let device = Shared::default();
+            let error = stopped(&device, body, backend);
+            assert_eq!(error, Error::UnsupportedProfile, "{name}");
+            assert!(device.lock().unwrap().granules.is_empty(), "{name}");
         }
     }
 }
