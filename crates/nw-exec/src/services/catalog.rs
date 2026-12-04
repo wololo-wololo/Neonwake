@@ -139,6 +139,10 @@ const fn family(service: Service) -> Service {
         | NpReachabilityCheck | NpAccountAgeGet => NpRequestCreate,
         NpAuthRequestCreate | NpAuthCodeGet | NpAuthIdTokenGet | NpAuthRequestPoll
         | NpAuthRequestAbort | NpAuthRequestDelete => NpAuthRequestCreate,
+        NpStateCallbackRegister | NpStateCallbackUnregister | NpCallbackCheck => {
+            NpStateCallbackRegister
+        }
+        NpAccountCountryGet => NpAccountCountryGet,
     }
 }
 const TOTAL_SERVICES: usize = Service::ALL.len() + Service::NETWORK.len();
