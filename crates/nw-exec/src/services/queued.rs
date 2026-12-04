@@ -357,8 +357,9 @@ impl Queued {
 
     /// Reads a command buffer's records back, checks each one and queues
     /// the submission; with `result`, writes the result (0) and the new
-    /// submission id first. O(R + log S) for R records and S submissions,
-    /// plus one range check per record.
+    /// submission id first. O(log B + R + log S) for B command buffers, R
+    /// records and S submissions, plus O(log M + K) per canonical range
+    /// check over M mappings crossing K spans.
     fn submit<P: MemoryPort>(
         &mut self,
         access: &mut ServiceAccess<'_, P>,

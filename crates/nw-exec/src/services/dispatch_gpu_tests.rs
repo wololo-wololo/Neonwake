@@ -1352,19 +1352,22 @@ fn builders_reject_canonical_object_aliases_but_allow_adjacent_bytes() {
         let before = object(COMMANDS, cursor, cursor + 0x100, 0);
         m.write_exact(GuestVa(CB), &before).unwrap();
         let mut s = Session::new(&m);
-        let worker = s.spawn(|g| g.call(Service::GpuCommandEvent, &[CB, 0x2e, 0]));
+        let worker = s.spawn(|g| {
+            let answer = g.call(Service::GpuCommandEvent, &[CB, 0x2e, 0])?;
+            Ok::<_, Error>((answer, g.read(CB, COMMAND_BUFFER_LEN as usize)))
+        });
         let run = s.run(|| worker.is_finished());
         let answer = worker.join().unwrap();
-        drop(s);
-        let mut after = [0; COMMAND_BUFFER_LEN as usize];
-        m.read_exact(GuestVa(CB), &mut after).unwrap();
         if overlap {
             assert_eq!(run, Err(Error::UnsupportedProfile), "delta {delta}");
             assert_eq!(answer, Err(Error::Closed));
+            let mut after = [0; COMMAND_BUFFER_LEN as usize];
+            m.read_exact(GuestVa(CB), &mut after).unwrap();
             assert_eq!(before, after, "refusal must not modify aliased object");
         } else {
             assert_eq!(run, Ok(()));
-            assert_eq!(answer, Ok(cursor as i64));
+            let (answer, after) = answer.unwrap();
+            assert_eq!(answer, cursor as i64);
             assert_eq!(after, object(COMMANDS, cursor + 8, cursor + 0x100, 0));
         }
     }
