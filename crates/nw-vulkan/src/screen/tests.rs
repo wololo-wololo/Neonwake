@@ -410,6 +410,69 @@ fn replacing_the_swapchain_waits_for_busy_slots() {
     assert!(screen.messages().is_empty(), "{:#?}", screen.messages());
 }
 
+/// The title of the screen's window.
+fn title(screen: &WindowScreen) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut text = [0u16; 64];
+    // SAFETY: a live window of this thread and a buffer of the given length.
+    let len = unsafe { GetWindowTextW(screen.window.hwnd, text.as_mut_ptr(), text.len() as i32) };
+    String::from_utf16(&text[..len.max(0) as usize]).unwrap()
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn validation_is_an_explicit_reported_choice() {
+    let mut screen = WindowScreen::with_validation(0, SIZE, true, Validation::Disabled).unwrap();
+    assert_eq!(screen.validation(), Validation::Disabled);
+    assert_eq!(title(&screen), "Neonwake");
+    let (width, height) = screen.surface_extent().unwrap();
+    let attributes = Attributes {
+        format: PixelFormat::Bgra8Srgb,
+        tiling: Tiling::Linear,
+        width,
+        height,
+        pitch: width,
+    };
+    let frame = crate::display::Frame {
+        attributes: Some(attributes),
+        pixels: color(3).to_le_bytes().repeat((width * height) as usize),
+        version: None,
+    };
+    let id = crate::display::FlipId(1);
+    assert_eq!(show(&mut screen, id, &frame), Shown::Presented);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut done = Vec::new();
+    while done.is_empty() {
+        screen.retire(&mut done).unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let captures = screen.take_captures();
+    let want = pixel(color(3), PixelFormat::Bgra8Srgb, captures[0].format);
+    let (w, h) = captures[0].extent;
+    assert_eq!(at(&captures[0], w / 2, h / 2), want);
+    screen.finish().unwrap();
+    assert!(screen.messages().is_empty());
+    let mut screen = WindowScreen::new(0, SIZE, false).unwrap();
+    assert_eq!(screen.validation(), Validation::Enabled);
+    screen.finish().unwrap();
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn a_failed_finish_is_reported_again() {
+    let mut screen = WindowScreen::new(0, SIZE, false).unwrap();
+    let error = Error::from(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+    FAULT.set(Some(Fault::Call(
+        crate::gpu::Call::Finish,
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+    )));
+    assert_eq!(screen.finish(), Err(error));
+    assert_eq!(FAULT.get(), None);
+    assert_eq!(screen.finish(), Err(error));
+    assert!(screen.messages().is_empty(), "{:#?}", screen.messages());
+}
+
 /// Offers `frame` until the screen takes it.
 fn show(
     screen: &mut WindowScreen,
