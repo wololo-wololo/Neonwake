@@ -2,13 +2,16 @@
 //! A provider is immutable metadata addressed by `ProviderId`, never a host
 //! pointer. See docs/STARTUP_SERVICES.md for the contract and open decisions.
 #![forbid(unsafe_code)]
+pub mod audio_out;
 pub mod catalog;
 mod clock;
 mod dispatch;
 mod errno;
 pub(crate) mod files;
+pub mod input;
 mod keys;
 mod marshal;
+pub mod modules;
 mod preflight;
 mod process_exit;
 mod reads;

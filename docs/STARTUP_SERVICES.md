@@ -587,14 +587,34 @@ The abstract services listed above return the negated guest error number in RAX,
 sign-extended from
 the declared result width. The stat record is the file size (u64 LE), the mode
 `S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
-variables, sleeps, directories and module loading have no service.
+variables, sleeps and directories have no service.
 Their imports stay `Unsupported` until the matrix shows a need for them.
+Module lifecycle requests are classified in [module lifecycle](MODULE_LIFECYCLE.md).
 Directories are typed unsupported: a directory path is ENOENT (no directory
 object exists), `O_DIRECTORY` on a file is ENOTDIR as in FreeBSD `vn_open`,
 and `SEEK_DATA`/`SEEK_HOLE` are EOPNOTSUPP. FreeBSD implements those two
 whences through `VOP_IOCTL(FIOSEEKDATA/FIOSEEKHOLE)` and returns an error
 when the file system lacks them, so a typed refusal is a FreeBSD outcome; a
 fabricated offset is not.
+
+#### POSIX error convention for files (#132)
+
+`PosixOpen`, `PosixClose`, `PosixRead`, `PosixPread` and `PosixLseek` have
+the FreeBSD amd64 libc signatures of `open`, `close`, `read`, `pread` and
+`lseek`. `open` flags are a C `int`, and its variadic mode is never consumed
+because creation is EROFS. `Service::posix_file` maps each one to its authored
+service, so descriptors, cursors, the offset lock, read-only capabilities,
+prefix copy-out and error order are shared, not duplicated. Only the error
+answer differs, as in the FreeBSD `read(2)`/`open(2)` RETURN VALUES: `-1` in
+the declared result width, with the four-byte code written to the calling
+thread's errno word (`ErrnoLocation`). Success never writes errno. A read or
+seek that blocks keeps the caller's errno word and writes it when it
+completes, in the epoch that answers it (`errno::answer`), after revalidating
+the wait like any partial copy, so a cancelled call writes no errno. The five form one
+catalog family. Stat has no POSIX form: FreeBSD `struct stat` is not the
+authored 16-byte record, and no layout is invented. Binding a console import
+to these services is still the private requirement matrix's decision; this
+admits no import by name.
 
 ### Contract
 
@@ -1873,3 +1893,109 @@ kernel handle. Missing paths retain ENOENT. This keeps O(L) normalization and
 O(L log F) lookup for L < 1024 bytes and F mounted files. No directory enumeration
 or new host-path lookup is introduced. Advisory lock flags return EOPNOTSUPP.
 Relative deadlines must fit the guest clock's u64 nanosecond domain.
+
+## Local users and input devices (#136)
+
+`services::input` holds the user and device provider state (`Local`), the
+host input source (`Host`, XInput on Windows x86-64) and deterministic
+authored fixtures (`Fixture`). `Dispatcher::set_local` supplies it to a
+session; without it there is no user and no input source. Two abstract
+families serve it (led by `UserInitialize` and `InputInitialize`, each admitted only
+complete in one scope, over the #132 `u64` family mask):
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `UserInitialize` | none | 0 |
+| `UserInitial` | user id (`Out`, 4 bytes) | 0 |
+| `UserList` | list (`Out`, 16 bytes) | user count |
+| `InputInitialize` | none | 0 |
+| `InputOpen` | user id (u32) | device handle (i64) |
+| `InputClose` | handle (u64) | 0 |
+| `InputRead` | handle (u64), state (`Out`, 32 bytes) | 0 |
+
+Outputs are non-null and checked before the provider runs, so a bad
+record is EFAULT and consumes no device sample. Decode and the write
+share one service access, so the write-time recheck cannot fault; if it
+did after a sample was taken, the session ends rather than lose the
+sample. `InputOpen` does not need `UserInitialize`: the two families are
+independent, and it accepts any profile user id. The clock is read only
+for an open handle. Errors are the negated
+codes of the operation table below. `InputRead` stamps the guest
+monotonic clock. Every record below is
+Neonwake's own authored layout; the private requirement matrix maps a
+console import to one only with exact evidence, and an unproven console
+record stays refused (its import stays `Unsupported` or missing). No UI
+or system-dialog operation is provided, so none can report success.
+
+| Operation | Result |
+| --- | --- |
+| `user_init` | 0; EALREADY when repeated |
+| `initial_user` | the profile's first user id; ENXIO before `user_init`, ENOENT with no user |
+| `user_list` | a 16-byte record of 4 u32 ids (unused `NO_USER`) and the count; ENXIO before `user_init` |
+| `input_init` | 0; ENODEV without a host source, EALREADY when repeated |
+| `open(user)` | a device handle; ENXIO before `input_init`, EINVAL for a user outside the profile, EBUSY when that user's device is open, EAGAIN when handles run out |
+| `close(handle)` | 0; EBADF if not open |
+| `read(handle, now)` | the 32-byte state record; EBADF if not open |
+
+The state record is buttons (u32), sticks `[lx, ly, rx, ry]` (0 to 255, 128
+centred, y down; neutral when disconnected or intercepted), triggers `[l, r]`, flags (`CONNECTED` 1, `INTERCEPTED`
+2), five zero bytes, the handle's sample number from 1 (u64) and the
+guest monotonic time of the read (u64).
+
+### Decisions
+
+- **Decision: users come only from an explicit `Profile` of 0 to 4
+  `(user id, port)` pairs built by the bootstrap; an empty profile is
+  ENOENT for the initial user, because inventing a user or profile
+  record is a fabricated outcome** (enforced by
+  `profiles_are_checked_and_never_invented`). User names and other
+  profile fields have no operation.
+- **Decision: a device opens whatever its connection, and a disconnected
+  port reads with flags 0 rather than failing,
+  because the guest must observe disconnect and reconnect through the
+  same handle; a port with no source report never connects. Its
+  controls read neutral (sticks centred), so a guest that ignores the
+  flags sees no held stick** (enforced
+  by `no_device_is_always_connected` and
+  `reads_follow_the_fixture_connection_and_focus`).
+- **Decision: an unfocused connected device reads `CONNECTED |
+  INTERCEPTED` with neutral controls, and the host source starts
+  unfocused, because input must not reach the guest without the window
+  and no control may stay held across a focus loss** (enforced by
+  `reads_follow_the_fixture_connection_and_focus` and
+  `the_host_source_reports_connection_and_focus`).
+- **Decision: handles start at 1, are never reused and are one per
+  profile user, because a stale handle must not reach a reopened
+  device** (enforced by `handles_are_per_user_and_never_reused`).
+- **Decision: a source failure or undefined button bits are host
+  failures that end the session, never guest codes** (enforced by
+  `host_source_failures_end_the_session_not_the_guest_call`).
+- **Decision: XInput through the existing pinned `windows-sys` is the
+  host source, because it needs no new crate (one feature flag) and its
+  four user indexes match the four ports; raw values, no dead zone; a
+  port XInput reports empty is asked again only after `REPROBE` (1 s),
+  because reading an empty slot re-enumerates devices**
+  (enforced by `nw-host` `xinput` tests and
+  `host_buttons_map_by_position_onto_every_defined_bit`).
+- **Decision: fixtures advance by each port's own sample count, never
+  by time, so a run is reproducible whatever the host timing or the
+  interleaving of ports** (enforced by
+  `fixtures_are_deterministic_per_port`).
+
+### Costs
+
+Every operation is O(1): at most 4 users, 4 open devices and 14 buttons.
+A host sample is one `XInputGetState` call, skipped for a port seen
+empty less than `REPROBE` ago.
+A fixture sample is O(log F) for F <= 65,536 steps (`FIXTURE_MAX`,
+checked before allocation); building one is O(F) time and memory.
+
+### Limits
+
+- The services are Neonwake's abstract ABI; no console import is bound to
+  one, and no console ABI is claimed.
+- Only XInput gamepads on Windows x86-64; no keyboard and mouse, motion,
+  touch, light, vibration or other host. No window owns the focus flag
+  yet, so the host source reads intercepted until one does.
+- The real host test passes with or without a gamepad attached; guest
+  acceptance must prove guest-visible actions, not host input.

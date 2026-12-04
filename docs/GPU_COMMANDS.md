@@ -255,6 +255,52 @@ decoder's. A reused `Decoder` costs about 24 ns per packet, also shadowing
 every register and computing a key per draw, with 1.33 groups rehashed per draw
 in this frame. Its allocations per frame no longer grow with the frame.
 
+## Per-operation register authority (#142)
+
+A draw or dispatch runs with the registers as they stood when the command
+processor reached it, not with the submission's final values.
+`nw_gpu::ordered::Ordered::new(&decoded)` indexes every `SetRegisters` value
+once, by register, keeping each register's writes in command order.
+`Ordered::register(command, space, offset)` then returns the value that
+register held at `command`: the last write by an earlier command, or `None`
+when there was none. A context register is unwritten again after a
+`ClearState`, whose defaults are not guessed. Later writes never reach an
+earlier command.
+
+`Ordered::compute_launch(command)` gathers one dispatch's launch from that
+view: program, groups, threads, wave size and shared-VGPR count (from the
+`Dispatch` command), `COMPUTE_PGM_RSRC1` (float mode), and from
+`COMPUTE_PGM_RSRC2` the user-SGPR count, the enabled workgroup-ID SGPRs, the
+thread-ID VGPR count and the LDS size (512-byte blocks, as Mesa's public
+gfx7+ compute code uses), plus each user-data word. Missing RSRC1, RSRC2 or
+any user-data word the program receives fails with `MissingState`.
+Scratch, trap handlers, exception enables, the thread-group-size SGPR,
+`TIDIG_COMP_CNT` 3 and reserved bit 31 fail with `Unsupported`, as do RSRC1's
+privileged, debug and user-debug modes and its reserved bits 28:27: each changes
+the launch in a way nothing models yet. Field positions follow Mesa's public
+gfx10.3 register database.
+
+| Operation | Cost |
+| --- | --- |
+| `Ordered::new` | O(V log V) time and O(V) memory for V register values, plus O(C) for C commands |
+| `Ordered::register` | O(log V) |
+| `Ordered::compute_launch` | O(log V): at most 18 lookups |
+
+Nothing is allocated per draw or dispatch, and a launch is a fixed-size
+value. `src/ordered/tests.rs` compares every lookup with an in-order replay
+on 300 random submissions (over a million lookups), including collisions,
+clears and every space. It checks launch refusals and that a frame of
+1,000, 4,000 and 16,000 dispatches with four user-data writes each indexes
+exactly one entry per value. `tests/ordered.rs` decodes an authored
+submission whose three dispatches change program, user data, threads, wave
+size and launch inputs between them and checks each launch. Seven
+deliberate mutations (lookup boundary, unstable sort, clear direction, axis
+order, LDS granularity, clear scope, a dropped refusal) were each caught.
+
+`nw_gpu::authoring` builds the packets of these fixtures. It is shared with
+the Vulkan executor's tests and holds only self-authored encodings of the
+subset above.
+
 ## Evidence
 
 `crates/nw-gpu/tests/decode.rs` covers every supported packet, each strict

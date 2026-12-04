@@ -5,8 +5,10 @@
 //! commands; it does not execute them or establish GPU completion.
 #![forbid(unsafe_code)]
 
+pub mod authoring;
 pub mod decode;
 pub mod ngg;
+pub mod ordered;
 pub mod pm4;
 pub mod waves;
 

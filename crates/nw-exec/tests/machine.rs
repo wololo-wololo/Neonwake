@@ -2,7 +2,7 @@ use nw_exec::{
     Error,
     coordinator::{AddressMode, CheckedCanonicalPort, Coordinator, ImportId, Reply},
     machine::{Machine, Registers},
-    tls::{Entry, RETURN_SENTINEL},
+    tls::{Entry, RETURN_SENTINEL, TcbGuard},
 };
 use nw_memory::{Backend, ByteRange, GuestVa, Memory, Protection};
 use std::{
@@ -104,6 +104,7 @@ fn setup(bytes: &[u8], native: bool, imports: &[(GuestVa, ImportId)]) -> Setup {
             rsp: GuestVa(rsp),
             args: [0; 6],
             tp: GuestVa(base + 0x10000),
+            tcb: TcbGuard::NONE,
             return_to: Some(RETURN_SENTINEL),
         },
         base,

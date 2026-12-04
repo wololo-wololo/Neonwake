@@ -754,6 +754,9 @@ fn session_closes_its_open_files_after_return_and_abort() {
 #[path = "machine_services/clock.rs"]
 mod posix_clock;
 
+#[path = "machine_services/posix_files.rs"]
+mod posix_files;
+
 #[path = "machine_services/report.rs"]
 mod execution_report;
 
@@ -765,3 +768,8 @@ mod static_tls;
 
 #[path = "machine_services/process_exit.rs"]
 mod process_exit;
+
+#[path = "machine_services/module_lifecycle.rs"]
+mod module_lifecycle;
+#[path = "machine_services/thread_hook.rs"]
+mod thread_hook;

@@ -1,6 +1,6 @@
 //! Only the VEX.128 bitwise XOR and unaligned move forms needed at startup.
 //! No floating-point arithmetic, host SIMD state, or guest native bytes execute.
-use super::{Error, MemoryPort, Participant, Registers, guest_range, ir};
+use super::{Error, MemoryPort, Participant, Registers, access, ir};
 use iced_x86::{Code, Instruction, OpKind, Register};
 
 #[derive(Clone, Copy)]
@@ -47,9 +47,11 @@ fn read<P: MemoryPort>(
         ir::Operand::Vector(index) => bytes.copy_from_slice(&registers.ymm[index][..16]),
         ir::Operand::Memory { .. } => {
             p.read(
-                guest_range(
+                access(
+                    registers.tcb,
                     operand.address(&registers.gpr, registers.fs, registers.gs)?,
                     16,
+                    false,
                 )?,
                 &mut bytes,
             )?;
@@ -80,7 +82,7 @@ pub(super) fn execute<P: MemoryPort>(
         }
         address @ ir::Operand::Memory { .. } => {
             p.write(
-                guest_range(address.address(&r.gpr, r.fs, r.gs)?, 16)?,
+                access(r.tcb, address.address(&r.gpr, r.fs, r.gs)?, 16, true)?,
                 &bytes,
             )?;
         }

@@ -1147,3 +1147,75 @@ fn live_matches_both_replaced_inline_checks() {
     p.exit(reused).unwrap();
     check(&p);
 }
+
+/// The TCB guard against a brute-force oracle over every slot: an access is
+/// refused iff it overlaps some slot's `[tp, tp + extent)`, except an 8-byte
+/// read of that tp when the self word is at 0. The extent is written from the
+/// layout, not read from the plan: FreeBSD's 24-byte TCB is followed directly
+/// (8-aligned) by K + 2 DTV words; a layout without a DTV guards its TCB.
+#[test]
+fn tcb_guard_refuses_every_unproven_control_word_of_every_slot() {
+    let memory = Memory::with_backend(16 << 20, Backend::Model);
+    let k = MODULES.len() as u64;
+    let self_at_8 = TlsLayout {
+        tcb_bytes: 32,
+        tcb_align: 64,
+        self_pointer: Some(8),
+        dtv_pointer: None,
+    };
+    for (layout, extent, self_word) in [
+        (TlsLayout::FREEBSD_AMD64, 24 + 8 * (k + 2), true),
+        (LAYOUT, 64 + 8 * (k + 2), true),
+        (self_at_8, 32, false),
+    ] {
+        let m = modules();
+        let refs: Vec<&Tls> = m.iter().collect();
+        let plan = StaticTlsPlan::new(&refs, layout, TlsCaps::MAX).unwrap();
+        let t = templates();
+        let t: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+        let mut pool = ThreadPool::new(&memory, plan, &t, config(4)).unwrap();
+        let blocks: Vec<_> = (0..4).map(|_| pool.start().unwrap()).collect();
+        let tps: Vec<u64> = blocks.iter().map(|b| b.tp().0).collect();
+        let guard = blocks[0].tcb();
+        assert!(blocks.iter().all(|b| b.tcb() == guard));
+        assert_eq!(guard.bytes(), extent);
+        for (block, &tp) in blocks.iter().zip(&tps) {
+            // The static TLS below tp and the errno word stay admitted.
+            assert!(block.errno().0 >= tp + extent);
+            let window = (tp - 24)..(block.errno().0 + 16);
+            for address in window {
+                for len in [1, 2, 4, 8, 16] {
+                    for write in [false, true] {
+                        let overlaps = tps
+                            .iter()
+                            .any(|&t| address < t + extent && address + len > t);
+                        let self_read = self_word && !write && len == 8 && tps.contains(&address);
+                        let expected = if overlaps && !self_read {
+                            Err(Error::UnprovenTcb)
+                        } else {
+                            Ok(())
+                        };
+                        assert_eq!(
+                            guard.check(GuestVa(address), len, write),
+                            expected,
+                            "{address:#x} {len} {write}"
+                        );
+                    }
+                }
+            }
+        }
+        // Where a fifth slot's words would be lies outside this pool.
+        let stride = tps[1] - tps[0];
+        assert!(tps.windows(2).all(|w| w[1] - w[0] == stride));
+        assert_eq!(guard.check(GuestVa(tps[3] + stride + 8), 8, true), Ok(()));
+        // Outside the pool window and zero-length accesses are admitted.
+        assert_eq!(guard.check(GuestVa(0), 8, true), Ok(()));
+        assert_eq!(guard.check(GuestVa(tps[0] + 8), 0, true), Ok(()));
+        assert_eq!(guard.check(GuestVa(u64::MAX - 4), 8, false), Ok(()));
+        assert_eq!(TcbGuard::NONE.check(GuestVa(tps[0] + 8), 8, true), Ok(()));
+        for block in blocks {
+            pool.exit(block).unwrap();
+        }
+        pool.close().unwrap();
+    }
+}

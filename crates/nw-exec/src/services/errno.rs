@@ -6,6 +6,29 @@
 //! value. No host error is ever mapped here: host failures end the session
 //! with `Coordinator::abort`.
 use super::{ArgError, Fault};
+use crate::Error;
+use crate::coordinator::{Coordinator, MemoryPort, Sealed};
+use nw_memory::GuestVa;
+
+/// The RAX value of a finished call: its value, or the negated code of its
+/// error. Under the POSIX convention (`posix` is the calling thread's errno
+/// word) an error instead writes the four-byte code there and answers `-1`;
+/// success never touches the word. A failed errno write is a host failure.
+pub(super) fn answer<P: MemoryPort>(
+    coordinator: &Coordinator<P>,
+    sealed: &mut Sealed,
+    posix: Option<GuestVa>,
+    result: Result<u64, Errno>,
+) -> Result<u64, Error> {
+    match (result, posix) {
+        (Ok(value), _) => Ok(value),
+        (Err(errno), None) => Ok(errno.ret()),
+        (Err(errno), Some(at)) => coordinator.service(sealed, |access| {
+            access.write(at, &errno.0.to_le_bytes())?;
+            Ok(u64::MAX) // -1, re-extended from the declared result width.
+        }),
+    }
+}
 
 /// A guest-visible error number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +42,11 @@ impl Errno {
     /// No such process: a thread handle that names no live or joinable
     /// thread.
     pub const ESRCH: Self = Self(3);
+    /// Input/output error: an audio output device failed or was lost.
+    pub const EIO: Self = Self(5);
+    /// Device not configured: a user or input call before its service was
+    /// initialized.
+    pub const ENXIO: Self = Self(6);
     /// Bad file descriptor: unknown, closed or negative.
     pub const EBADF: Self = Self(9);
     /// Resource deadlock avoided: relocking an owned error-checking mutex,
@@ -34,6 +62,9 @@ impl Errno {
     pub const EBUSY: Self = Self(16);
     /// File exists: `O_CREAT | O_EXCL` on an existing file.
     pub const EEXIST: Self = Self(17);
+    /// Operation not supported by device: input initialization without a
+    /// host input source.
+    pub const ENODEV: Self = Self(19);
     /// Not a directory: `O_DIRECTORY` on a regular file.
     pub const ENOTDIR: Self = Self(20);
     /// Invalid argument: bad flags, whence, offsets, lengths or sync handles.
@@ -45,6 +76,9 @@ impl Errno {
     /// Resource temporarily unavailable: an object, waiter, key, thread
     /// slot or participant cap.
     pub const EAGAIN: Self = Self(35);
+    /// Operation already in progress: a repeated user or input
+    /// initialization.
+    pub const EALREADY: Self = Self(37);
     /// Operation not supported: a request outside the implemented subset.
     pub const EOPNOTSUPP: Self = Self(45);
     /// Operation timed out: a sync wait reached its deadline.

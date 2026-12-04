@@ -62,8 +62,21 @@ TLS IDs are minted by that exact plan, not derived from supplied-module ordinals
 
 The concrete service catalog requires implemented status, a matching handler and
 exact signature. Complete abstract families must use one module/library/version
-scope: files; events; mutexes; and the combined threads/keys/errno family. Mixed
-guest/catalog candidates reject. This conservative policy does not prove a
+scope: the families of `catalog::family` (files; events; mutexes; the
+combined threads/keys/errno family; the POSIX clock; static TLS; process
+exit; the POSIX-convention files (open, close, read, pread, lseek); the
+thread teardown hook ([THREAD_EXIT_HOOK.md](THREAD_EXIT_HOOK.md)); each of the
+four [module lifecycle](MODULE_LIFECYCLE.md) services; local users; input
+devices; audio output ports (open, output, close); see STARTUP_SERVICES.md). Mixed
+guest/catalog candidates reject. Family completeness compares one fixed-width
+service bit set per scope against a compile-time table, O(1) per group; a build
+assertion fails if `Service::ALL` stops being dense or outgrows that width, so a
+new service cannot overflow it; a variant left out of `Service::ALL` is
+refused with `Limit`, never wrapped onto another service's bit nor looked up
+past the table. Each
+family is named by one of its own members (its leader), not a hand-picked
+number, so branches adding families cannot collide; the build assertion also
+fails if a leader is outside its family. This conservative policy does not prove a
 console ABI mapping. A separate exact module-coverage manifest is required;
 finding one service never supplies an entire dependency implicitly. ELF DT_NEEDED
 coverage by HLE remains unsupported. No allocator, FILE-object or other service

@@ -76,6 +76,26 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-27-",
     b"nid-svc-28-",
     b"nid-svc-29-",
+    b"nid-svc-30-",
+    b"nid-svc-31-",
+    b"nid-svc-32-",
+    b"nid-svc-33-",
+    b"nid-svc-34-",
+    b"nid-svc-35-",
+    b"nid-svc-36-",
+    b"nid-svc-37-",
+    b"nid-svc-38-",
+    b"nid-svc-39-",
+    b"nid-svc-40-",
+    b"nid-svc-41-",
+    b"nid-svc-42-",
+    b"nid-svc-43-",
+    b"nid-svc-44-",
+    b"nid-svc-45-",
+    b"nid-svc-46-",
+    b"nid-svc-47-",
+    b"nid-svc-48-",
+    b"nid-svc-49-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -1728,4 +1748,214 @@ fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_tok
         .map_err(|(_, e)| e)
         .unwrap();
     driver.pool.lock().unwrap().close().unwrap();
+}
+
+#[test]
+fn a_registered_hook_arms_only_threads_that_can_still_run_it() {
+    let mut waits: Waits<u32> = Waits::new(Limits::DEFAULT);
+    let mut threads = Threads::new();
+    let slot = |i| ParticipantId::for_test(i);
+    let attach = |threads: &mut Threads, waits: &mut Waits<u32>, i| {
+        threads
+            .attach(waits, slot(i), GuestVa(0x80), true, false)
+            .unwrap()
+    };
+    let gone = attach(&mut threads, &mut waits, 0);
+    let live = attach(&mut threads, &mut waits, 1);
+    let exiting = attach(&mut threads, &mut waits, 2);
+    assert_eq!(
+        threads.begin_exit(slot(2), 7),
+        Ok(Reply::Exit { value: 7 }),
+        "no hook yet: its exit calls none"
+    );
+    threads.hook = Some(GuestVa(0x4000));
+    let mut asked = Vec::new();
+    // Slot 0's end is already posted: the coordinator refuses its exit call
+    // with OutOfOrder, which leaves it unarmed rather than failing.
+    let mut call_at_exit = |p: ParticipantId| {
+        asked.push(p.index());
+        if p.index() == 0 {
+            Err(Error::OutOfOrder)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    // Arming again asks only the unarmed live slot: an armed thread keeps
+    // the coordinator's mark it already has.
+    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    assert_eq!(asked, [0, 1, 0], "an exit that began is not armed again");
+    // The posted end ended before the hook existed: no refusal, no call.
+    assert_eq!(threads.exited(&mut waits, gone.raw(), Ok(1)), Ok(0));
+    assert_eq!(threads.exited(&mut waits, exiting.raw(), Ok(7)), Ok(0));
+    // An armed thread whose end skipped its exit protocol is refused and
+    // stays live; its exit protocol calls the hook first, once.
+    assert_eq!(
+        threads.exited(&mut waits, live.raw(), Ok(2)),
+        Err(Error::UnsupportedProfile)
+    );
+    assert_eq!(threads.caller(slot(1)), Ok(live));
+    assert_eq!(
+        threads.begin_exit(slot(1), 2),
+        Ok(Reply::Callback {
+            entry: GuestVa(0x4000),
+            args: [0; 6]
+        })
+    );
+    assert_eq!(threads.unwind(slot(1)), Ok(Reply::Exit { value: 2 }));
+    assert_eq!(threads.exited(&mut waits, live.raw(), Ok(2)), Ok(0));
+    // A thread attached after registration (no exit call possible) is
+    // armed: an end without the protocol is refused, never silently hookless.
+    let late = attach(&mut threads, &mut waits, 3);
+    assert_eq!(
+        threads.exited(&mut waits, late.raw(), Ok(3)),
+        Err(Error::UnsupportedProfile)
+    );
+    // The arming callback's errors are returned.
+    let mut fresh = Threads::new();
+    attach(&mut fresh, &mut waits, 4);
+    assert_eq!(fresh.arm(|_| Err(Error::Closed)), Err(Error::Closed));
+}
+
+/// #136: the user and input services end to end, over the same catalog.
+mod local {
+    use super::*;
+    use crate::services::input::{
+        CONNECTED, Controls, Fixture, Local, NO_USER, Profile, STATE_LEN, Sample, Step,
+        USER_LIST_LEN, buttons,
+    };
+
+    const REC: u64 = DATA + 0x400;
+    const PRESS: Controls = Controls {
+        buttons: buttons::SOUTH | buttons::UP,
+        sticks: [10, 20, 30, 40],
+        triggers: [50, 60],
+    };
+
+    fn bytes(g: &mut Guest, len: usize) -> Result<Vec<u8>, End> {
+        let mut out = vec![0; len];
+        g.participant.read(GuestVa(REC), &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn without_a_profile_or_source_nothing_is_invented() {
+        let mut d = Driver::new(Limits::DEFAULT);
+        let main = d.main(|g| {
+            assert_eq!(g.call(Service::UserInitial, &[REC])?, err(Errno::ENXIO));
+            assert_eq!(g.call(Service::UserInitialize, &[])?, 0);
+            assert_eq!(g.call(Service::UserInitialize, &[])?, err(Errno::EALREADY));
+            g.put(REC, 0x1234)?;
+            assert_eq!(g.call(Service::UserInitial, &[REC])?, err(Errno::ENOENT));
+            assert_eq!(g.word(REC)?, 0x1234, "a refused call writes nothing");
+            assert_eq!(g.call(Service::UserList, &[REC])?, 0);
+            assert_eq!(bytes(g, USER_LIST_LEN)?, [0xff; USER_LIST_LEN]);
+            assert_eq!(g.call(Service::InputInitialize, &[])?, err(Errno::ENODEV));
+            assert_eq!(g.call(Service::InputOpen, &[1])?, err(Errno::ENXIO));
+            assert_eq!(g.call(Service::InputRead, &[1, REC])?, err(Errno::EBADF));
+            assert_eq!(g.call(Service::InputClose, &[1])?, err(Errno::EBADF));
+            Ok(0)
+        });
+        d.finish(main).unwrap();
+        d.close_clean();
+    }
+
+    #[test]
+    fn users_and_devices_follow_their_abi_and_handle_lifetimes() {
+        let mut d = Driver::new(Limits::DEFAULT);
+        let fixture = Fixture::new(&[
+            Step {
+                port: 2,
+                at: 1,
+                sample: Sample::Connected {
+                    controls: PRESS,
+                    focused: true,
+                },
+            },
+            Step {
+                port: 2,
+                at: 3,
+                sample: Sample::Disconnected,
+            },
+        ])
+        .unwrap();
+        // The manual guest clock stands still at a known nonzero instant.
+        const NOW: u64 = 7_000_000_123;
+        d._kernel
+            .services()
+            .advance(Duration::from_nanos(NOW))
+            .unwrap();
+        d.dispatcher.set_local(Local::new(
+            Profile::new(&[(0x7000_0051, 2), (0x52, 0)]).unwrap(),
+            Some(Box::new(fixture)),
+        ));
+        let main = d.main(|g| {
+            g.put(REC, 0x1234)?;
+            assert_eq!(g.call(Service::UserList, &[REC])?, err(Errno::ENXIO));
+            assert_eq!(g.word(REC)?, 0x1234, "a refused list writes nothing");
+            assert_eq!(g.call(Service::InputOpen, &[0x52])?, err(Errno::ENXIO));
+            assert_eq!(g.call(Service::UserInitialize, &[])?, 0);
+            assert_eq!(g.call(Service::UserInitial, &[REC])?, 0);
+            assert_eq!(bytes(g, 4)?, 0x7000_0051u32.to_le_bytes());
+            // Null and read-only records are EFAULT; nothing else changes.
+            assert_eq!(g.call(Service::UserInitial, &[0])?, err(Errno::EFAULT));
+            assert_eq!(g.call(Service::UserInitial, &[ROM])?, err(Errno::EFAULT));
+            assert_eq!(g.call(Service::UserList, &[REC])?, 2);
+            let list = bytes(g, USER_LIST_LEN)?;
+            assert_eq!(list[..4], 0x7000_0051u32.to_le_bytes());
+            assert_eq!(list[4..8], 0x52u32.to_le_bytes());
+            assert_eq!(list[8..], NO_USER.to_le_bytes().repeat(2)[..]);
+            assert_eq!(g.call(Service::UserList, &[ROM])?, err(Errno::EFAULT));
+
+            assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
+            assert_eq!(g.call(Service::InputOpen, &[0x53])?, err(Errno::EINVAL));
+            // The user id is a u32: high bits are not part of it.
+            let first = g.call(Service::InputOpen, &[0xabcd_7000_0051])?;
+            assert_eq!(first, 1);
+            assert_eq!(
+                g.call(Service::InputOpen, &[0x7000_0051])?,
+                err(Errno::EBUSY)
+            );
+            let record = |g: &mut Guest| -> Result<(u32, u8, u64), End> {
+                let r = bytes(g, STATE_LEN)?;
+                Ok((
+                    u32::from_le_bytes(r[..4].try_into().unwrap()),
+                    r[10],
+                    u64::from_le_bytes(r[16..24].try_into().unwrap()),
+                ))
+            };
+            // Handles are full 64-bit values: high bits name no handle.
+            let high = 1 | 1 << 32;
+            assert_eq!(g.call(Service::InputRead, &[high, REC])?, err(Errno::EBADF));
+            assert_eq!(g.call(Service::InputClose, &[high])?, err(Errno::EBADF));
+            assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
+            assert_eq!(record(g)?, (0, 0, 1), "disconnected before the step");
+            // The stamp is the session's guest monotonic clock at the read.
+            assert_eq!(bytes(g, STATE_LEN)?[24..32], NOW.to_le_bytes());
+            // A refused destination does not consume a sample.
+            assert_eq!(g.call(Service::InputRead, &[1, ROM])?, err(Errno::EFAULT));
+            assert_eq!(g.call(Service::InputRead, &[1, 0])?, err(Errno::EFAULT));
+            assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
+            assert_eq!(record(g)?, (PRESS.buttons, CONNECTED, 2));
+            assert_eq!(bytes(g, 10)?[4..10], [10, 20, 30, 40, 50, 60]);
+            assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
+            assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
+            assert_eq!(record(g)?, (0, 0, 4), "disconnected again");
+
+            assert_eq!(g.call(Service::InputClose, &[1])?, 0);
+            assert_eq!(g.call(Service::InputClose, &[1])?, err(Errno::EBADF));
+            assert_eq!(g.call(Service::InputRead, &[1, REC])?, err(Errno::EBADF));
+            assert_eq!(
+                g.call(Service::InputOpen, &[0x7000_0051])?,
+                2,
+                "never reused"
+            );
+            assert_eq!(g.call(Service::InputOpen, &[0x52])?, 3);
+            assert_eq!(g.call(Service::InputClose, &[2])?, 0);
+            assert_eq!(g.call(Service::InputClose, &[3])?, 0);
+            Ok(0)
+        });
+        d.finish(main).unwrap();
+        d.close_clean();
+    }
 }

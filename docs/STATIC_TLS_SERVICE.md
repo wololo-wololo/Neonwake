@@ -67,8 +67,11 @@ successful return. The driver aborts and prevents guest continuation. The
 low-level `Dispatcher::attach` API alone supplies no resolver authority.
 
 This does not establish a console TCB/DTV layout, dynamic TLS, a verified
-console service identity, or target-title startup. Direct FS-relative guest
-access still requires a separately evidenced layout. No title was executed.
+console service identity, or target-title startup. Direct guest access to
+TCB/DTV words other than the self word stops with `tls-unproven-tcb-word`
+until the layout is separately evidenced; see
+[TCB admission](TLS_LIFECYCLE.md#initial-thread-tcb-admission-140). No title
+was executed.
 
 ## Costs and authored checks
 

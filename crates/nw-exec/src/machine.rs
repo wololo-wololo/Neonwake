@@ -7,6 +7,7 @@ mod report;
 mod run;
 mod step;
 mod vector;
+use crate::tls::TcbGuard;
 use crate::{
     Error,
     coordinator::{Coordinator, ImportId, MemoryPort, Participant},
@@ -32,6 +33,13 @@ fn guest_range(address: u64, len: usize) -> Result<GuestVa, Error> {
     }
     Ok(GuestVa(address))
 }
+/// [`guest_range`] that also refuses unproven emulator-written TCB/DTV
+/// words of the running thread's pool. O(1).
+fn access(tcb: TcbGuard, address: u64, len: usize, write: bool) -> Result<GuestVa, Error> {
+    let at = guest_range(address, len)?;
+    tcb.check(at, len as u64, write)?;
+    Ok(at)
+}
 
 /// Architectural state. GPR order is RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,
 /// R8..R15. FS/GS are logical guest bases, never host TLS or host pointers.
@@ -45,6 +53,12 @@ pub struct Registers {
     pub flags: u64,
     pub fs: u64,
     pub gs: u64,
+    /// Not architectural: the thread pool's emulator-written TCB/DTV words,
+    /// which every memory access refuses except a psABI self word read
+    /// ([`TcbGuard`]). Read-only like the segment bases. Runs take it from
+    /// their [`crate::tls::Entry`]; a caller of [`Machine::step`] with
+    /// authored registers supplies it (`Default` is [`TcbGuard::NONE`]).
+    pub tcb: TcbGuard,
 }
 impl Default for Registers {
     fn default() -> Self {
@@ -55,6 +69,7 @@ impl Default for Registers {
             flags: 2,
             fs: 0,
             gs: 0,
+            tcb: TcbGuard::NONE,
         }
     }
 }
@@ -217,6 +232,8 @@ impl Machine {
     }
     /// One instruction, committing registers only after its memory operation.
     /// Returns logical import/return events; no native callback or host PC leaks.
+    /// An authored single-step entry point: the TCB guard is the supplied
+    /// `r.tcb`, so pooled-thread execution uses [`Self::run`] with an `Entry`.
     pub fn step<P: MemoryPort>(
         &self,
         p: &mut Participant<P>,

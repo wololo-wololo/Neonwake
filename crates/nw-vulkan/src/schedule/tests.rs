@@ -175,7 +175,7 @@ fn first_access_requires_full_declared_ranges_and_never_uses_partial_hints() {
     .unwrap();
     assert_eq!(bindings.len(), 3);
     assert_eq!(bindings[1].range, second);
-    let (mut plan, _, _) = prepare(&m, &bindings, &[op], 8192).unwrap();
+    let (mut plan, _, _) = prepare(&m, &bindings, &[op], Guest::default(), 8192).unwrap();
     plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan, &bindings).unwrap());
     let table = plan.table.unwrap();
     assert_eq!(table.arena_bytes, 128); // adjacent aliases deduplicate the backing
@@ -878,7 +878,7 @@ fn bounded_growth_and_retirement_counts_at_three_sizes() {
     for count in [16usize, 64, 256] {
         let (m, b, _) = fixture(Backend::Model);
         let ops = vec![Operation::Transform { words: 0 }; count];
-        let (p, _, _) = prepare(&m, &[b], &ops, 4096).unwrap();
+        let (p, _, _) = prepare(&m, &[b], &ops, Guest::default(), 4096).unwrap();
         let barriers: usize = p.barriers.iter().map(Vec::len).sum();
         assert_eq!(barriers, count);
         eprintln!(
@@ -1075,8 +1075,14 @@ fn alias_union_growth_is_bounded_and_covers_each_byte_once() {
                 write: true,
             })
             .collect();
-        let (p, o, bytes) =
-            prepare(&m, &bindings, &[Operation::Transform { words: 0 }], 4096).unwrap();
+        let (p, o, bytes) = prepare(
+            &m,
+            &bindings,
+            &[Operation::Transform { words: 0 }],
+            Guest::default(),
+            4096,
+        )
+        .unwrap();
         assert_eq!(bytes, (n as usize - 1) * 4 + 16);
         assert_eq!(p.inputs.len(), 1);
         assert_eq!(o.parts.len(), 1);
@@ -1108,6 +1114,7 @@ impl Plan {
                 before: Access::CopyWrite,
                 after: Access::ComputeReadWrite,
             }]],
+            guest: Guest::default(),
         }
     }
     pub(crate) fn test_walk() -> Self {
@@ -1139,6 +1146,7 @@ impl Plan {
                 output: 1,
             }],
             barriers: vec![vec![]],
+            guest: Guest::default(),
         }
     }
 }
@@ -1184,9 +1192,15 @@ fn only_output_groups_are_charged_for_readback() {
     // 3 * 64 for the read-only group and 5 * 64 for the output group. The
     // budget is too small to charge a readback for both.
     let mut c = Core::new(Fake::default(), m.clone(), 2, 8 * 64).unwrap();
-    let plan = prepare(&m, &bindings, &[Operation::Transform { words: 1 }], 4096)
-        .unwrap()
-        .0;
+    let plan = prepare(
+        &m,
+        &bindings,
+        &[Operation::Transform { words: 1 }],
+        Guest::default(),
+        4096,
+    )
+    .unwrap()
+    .0;
     assert_eq!(plan.outputs, [false, true]);
     drop(plan);
     c.submit(&bindings, &[Operation::Transform { words: 1 }])
@@ -1217,6 +1231,7 @@ impl Plan {
             slices,
             operations,
             barriers,
+            guest: Guest::default(),
         }
     }
 }

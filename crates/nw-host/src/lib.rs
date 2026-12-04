@@ -8,6 +8,8 @@ use std::{
 };
 
 #[cfg(windows)]
+pub mod audio;
+#[cfg(windows)]
 pub mod exec;
 pub mod fault;
 #[cfg(feature = "fault-injection")]
@@ -18,6 +20,8 @@ mod platform;
 mod tests;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod worker;
+#[cfg(windows)]
+pub mod xinput;
 
 fn failure(point: &str) -> io::Result<()> {
     #[cfg(feature = "fault-injection")]

@@ -41,7 +41,9 @@ other crates' notices still need to be added before any binary release.
 - **`windows-sys` features:** `Win32_Foundation`, `Win32_Security` (a type needed by the
   mapping API), `Win32_System_Memory`, `Win32_System_SystemInformation`, and for
   executable memory and the fatal fault handler `Win32_System_Diagnostics_Debug`,
-  `Win32_System_Threading` and `Win32_System_Kernel`. The Windows diagnostic worker
+  `Win32_System_Threading` and `Win32_System_Kernel`, and `Win32_UI_Input_XboxController`
+  for the host gamepad source (`xinput`, #136), which adds no crate: the binding links
+  `xinput1_4.dll`, a Windows system library present since Windows 8. The Windows diagnostic worker
   supervisor (`nw_host::worker`, see `docs/WORKER_CONTAINMENT.md`) adds
   `Win32_System_JobObjects` (the containing Job and its limits), `Win32_System_Pipes`
   (local named output pipes), `Win32_Storage_FileSystem` (opening pipe and `NUL`
@@ -49,6 +51,10 @@ other crates' notices still need to be added before any binary release.
   read signatures), and uses `Win32_System_Threading` for process creation, attribute
   lists, resume, wait and termination. These are features of the same pinned
   `windows-sys` 0.61.2; they add no package to `Cargo.lock`.
+  The #137 audio output adds `Win32_Media_Audio` (the waveform-audio output calls and
+  records) and `Win32_Media_Multimedia` (only the IEEE float format tag) to the same
+  pinned 0.61.2 package: no new crate, version or licence, and `Cargo.lock` is
+  unchanged. The calls link against the system `winmm.dll`; no audio library is bundled.
 - **`windows-sys` features in `nw-vulkan`:** `Win32_Foundation`, `Win32_Graphics_Gdi` (a
   type needed by the window class), `Win32_System_LibraryLoader` and
   `Win32_UI_WindowsAndMessaging`, only to create, resize and close one window.

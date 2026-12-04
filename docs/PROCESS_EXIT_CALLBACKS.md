@@ -71,6 +71,16 @@ registrations through both checked translated and exact-native canonical
 memory backends. Those counts describe work and bytes, not measured title
 throughput.
 
+Two further authored fixtures (#133) fix the callback boundary and scope
+reentrancy. At callback entry RSP is 8 mod 16 whether the finalizing frame is
+16-byte aligned or not, RDI is the registered context, and the suspended
+caller's 128-byte red zone and return path are intact afterwards. A DSO-scoped
+finalization runs entries of that DSO that its own callbacks add, but leaves an
+entry registered for another DSO pending. The normal main return then runs
+every remaining entry newest first, including one a callback of that same
+scope registers, on the still-live root thread (unchanged TP). These are
+authored-implementation checks; they do not identify the console provider.
+
 A catalog test checks both signatures and complete matching-scope ownership.
 The PR records exact-head mutation, repeat, independent review and workspace
 evidence.

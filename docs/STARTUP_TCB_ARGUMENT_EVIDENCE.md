@@ -123,6 +123,31 @@ contract, retaining canonical memory, thread identity and existing refusal of
 unsupported behavior. This record changes no algorithm, dependency or runtime
 cost. It preserves the missing evidence as a first-launch gate.
 
+## Implemented admission and remaining blockers (#140)
+
+Field status for the initial thread and created threads:
+
+| Fact | Status | Enforcement |
+| --- | --- | --- |
+| Self word at tp + 0 | Public psABI requirement | The only admitted TCB access: an 8-byte read |
+| Static TLS offsets, template, zero tail | Variant II rule and gABI PT_TLS | Existing plan, pool and relocation tests |
+| Module identity | Minted per plan and checked by generation | `StaleModule`/`StaleThread` refusals |
+| DTV pointer, DTV, thread-library word | Donor layout only | `tls-unproven-tcb-word` first stop |
+| errno | Not a TCB word. The guest provider's location is unproven | TCB route refused. Neonwake's word lies outside the block |
+| Dynamic TLS | Unsupported | Existing refusals |
+
+See [TCB admission](TLS_LIFECYCLE.md#initial-thread-tcb-admission-140).
+
+Companion callers are not verified. The runner takes one explicit register
+set for every constructor and never derives one from the entry's argument
+block. A supplied zero stays zero, and the entry keeps its own envp pointer.
+This is covered by `constructors_receive_only_supplied_registers_never_the_entry_block`.
+Constructor return values are not consumed. No caller profile, argument
+synthesis or return-status policy is installed. Per-caller registers, callback
+provenance, the split between main and module parameters, return handling and
+startup order still need the paired call-site and entry observations listed
+above. Until then each one is an explicit launch blocker.
+
 ## Source scope and licensing
 
 All public references below are pinned. The hardware-research repository is

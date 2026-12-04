@@ -9,7 +9,7 @@
 //! neither grants native pointers or proves GPU completion.
 #![forbid(unsafe_code)]
 
-use crate::Error;
+use crate::{Error, tls::TcbGuard};
 mod canonical;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -364,6 +364,9 @@ struct State<P> {
     /// Normally the one driver thread; `Coordinator` is `Sync`, so any
     /// number. Starts with room for one, so a single driver never allocates.
     sleeping_driver: Vec<Thread>,
+    /// The bound thread pool's unproven TCB/DTV words, which service copies
+    /// refuse ([`Coordinator::bind_pool`]). `NONE` until a pool is bound.
+    tcb: TcbGuard,
 }
 impl<P> State<P> {
     /// Checks an answer for `slot` and records the callback it starts.
@@ -696,6 +699,19 @@ impl<P: MemoryPort> Coordinator<P> {
         state.live()?;
         state.port.check_memory(memory)
     }
+    /// [`Self::check_memory`] for a thread pool, binding its TCB guard so
+    /// that service copies refuse the same words the Machine does. A
+    /// session serves one pool: a different guard is `StaleCapability`. O(1).
+    pub(crate) fn bind_pool(&self, memory: &Memory, tcb: TcbGuard) -> Result<(), Error> {
+        let mut state = self.inner.lock();
+        state.live()?;
+        state.port.check_memory(memory)?;
+        if state.tcb != TcbGuard::NONE && state.tcb != tcb {
+            return Err(Error::StaleCapability);
+        }
+        state.tcb = tcb;
+        Ok(())
+    }
     /// Freezes the address space and begins the first CPU epoch. A model port
     /// cannot be started in [`AddressMode::ExactNative`].
     pub fn start(mut port: P, mode: AddressMode) -> Result<Self, Error> {
@@ -722,6 +738,7 @@ impl<P: MemoryPort> Coordinator<P> {
                     exiting: 0,
                     sleeping: std::array::from_fn(|_| None),
                     sleeping_driver: Vec::with_capacity(1),
+                    tcb: TcbGuard::NONE,
                 }),
                 driver: Generation::new(),
                 slots: std::array::from_fn(|_| Generation::new()),
@@ -1308,15 +1325,33 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
         if state.phase != Phase::Service {
             return Err(Error::Closed);
         }
-        let result = state.port.read(self.epoch, address, out);
+        let result = state
+            .tcb
+            .check(address, out.len() as u64, false)
+            .map_err(Error::from)
+            .and_then(|()| state.port.read(self.epoch, address, out));
         self.copied(&mut state, result, false)
     }
+    /// A guest-pointer write. Like [`Self::read`], an overlap with the bound
+    /// pool's unproven TCB/DTV words is `Tls(UnprovenTcb)` before any byte
+    /// is copied.
     pub fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        self.write_checked(address, bytes, true)
+    }
+    /// The pool's own thread-block write, which fills the TCB/DTV words.
+    pub(crate) fn write_block(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        self.write_checked(address, bytes, false)
+    }
+    fn write_checked(&mut self, address: GuestVa, bytes: &[u8], guard: bool) -> Result<(), Error> {
         let mut state = self.inner.lock();
         if state.phase != Phase::Service {
             return Err(Error::Closed);
         }
-        let result = state.port.write(self.epoch, address, bytes);
+        let tcb = if guard { state.tcb } else { TcbGuard::NONE };
+        let result = tcb
+            .check(address, bytes.len() as u64, true)
+            .map_err(Error::from)
+            .and_then(|()| state.port.write(self.epoch, address, bytes));
         self.copied(&mut state, result, true)
     }
     fn copied(
@@ -1336,11 +1371,15 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
     }
     /// Validates an access without copying ([`MemoryPort::check`]). Check
     /// every output first, then write, so a service writes all or nothing.
+    /// Refuses the bound pool's unproven TCB/DTV words exactly as
+    /// [`Self::read`] and [`Self::write`] do, so a checked output cannot
+    /// fail its later write on them.
     pub fn check(&self, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
         let state = self.inner.lock();
         if state.phase != Phase::Service {
             return Err(Error::Closed);
         }
+        state.tcb.check(address, len as u64, write)?;
         state.port.check(self.epoch, address, len, write)
     }
 }

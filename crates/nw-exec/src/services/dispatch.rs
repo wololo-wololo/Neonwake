@@ -6,10 +6,13 @@
 //! identical. The dispatcher maps each preflight binding (its position is
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
+use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sample, Sink};
 use super::clock;
-use super::errno::Errno;
+use super::errno::{self, Errno};
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
+use super::input::{Local, Profile, STATE_LEN, USER_LIST_LEN};
 use super::marshal::checked;
+use super::modules::{Image, SystemModules};
 use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
@@ -94,6 +97,56 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
+    /// FreeBSD amd64 `open(path, int flags, ...) -> int`: [`Self::FileOpen`]
+    /// under the POSIX error convention (see [`Self::posix_file`]).
+    PosixOpen,
+    /// FreeBSD `close(int) -> int`: [`Self::FileClose`], POSIX convention.
+    PosixClose,
+    /// FreeBSD `read(int, void *, size_t) -> ssize_t`: [`Self::FileRead`],
+    /// POSIX convention.
+    PosixRead,
+    /// FreeBSD `pread(int, void *, size_t, off_t) -> ssize_t`:
+    /// [`Self::FilePread`], POSIX convention.
+    PosixPread,
+    /// FreeBSD `lseek(int, off_t, int) -> off_t`: [`Self::FileSeek`],
+    /// POSIX convention.
+    PosixLseek,
+    /// `(hook) -> 0`: the process-wide thread teardown hook, called with no
+    /// arguments on each later exiting thread before its key destructors.
+    /// One non-null registration only; see `docs/THREAD_EXIT_HOOK.md`.
+    ThreadExitHookSet,
+    /// `(system-module identifier) -> 0`, activating providers the catalog
+    /// already covers; anything else stops the run (docs/MODULE_LIFECYCLE.md).
+    SystemModuleLoad,
+    /// `(system-module identifier) -> 0`, releasing one activation.
+    SystemModuleUnload,
+    /// Runtime ELF image load/start: always stops the run; no argument is read.
+    ImageLoadStart,
+    /// Runtime ELF image stop/unload: always stops the run; no argument is read.
+    ImageStopUnload,
+    /// `() -> 0` (#136). Errors: [`Local::user_init`].
+    UserInitialize,
+    /// `(user id out, 4 bytes) -> 0`. Errors: [`Local::initial_user`].
+    UserInitial,
+    /// `(user list out, USER_LIST_LEN bytes) -> user count`. Errors:
+    /// [`Local::user_list`].
+    UserList,
+    /// `() -> 0`. Errors: [`Local::input_init`].
+    InputInitialize,
+    /// `(user id) -> device handle`. Errors: [`Local::open`].
+    InputOpen,
+    /// `(handle) -> 0`. Errors: [`Local::close`].
+    InputClose,
+    /// `(handle, state out, STATE_LEN bytes) -> 0`. Errors: [`Local::read`].
+    InputRead,
+    /// `(channels, sample (0 S16, 1 F32), granule frames, rate) -> port
+    /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md).
+    AudioOutOpen,
+    /// `(handle, granule address or 0 to drain) -> 0`, blocking while the
+    /// port holds its depth of unplayed granules (or until drained).
+    AudioOutOutput,
+    /// `(handle) -> 0`; a caller blocked on the port gets ECANCELED.
+    AudioOutClose,
 }
 
 const I32: Arg = Arg::Int {
@@ -153,12 +206,22 @@ const SIZE: Ret = Ret::Int {
     width: Width::W64,
     signed: true,
 };
+/// A fixed-length output record that must not be null.
+const fn out(len: u32) -> Arg {
+    Arg::Out {
+        len: Len::Fixed(len),
+        null: Null::Rejected,
+    }
+}
+const USER_OUT: Arg = out(4);
+const USER_LIST_OUT: Arg = out(USER_LIST_LEN as u32);
+const STATE_OUT: Arg = out(STATE_LEN as u32);
 const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
     Signature { args, ret }
 }
 
 impl Service {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 50] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -189,7 +252,44 @@ impl Service {
         Self::StaticTlsGetAddr,
         Self::CxaExitRegister,
         Self::CxaExitFinalize,
+        Self::PosixOpen,
+        Self::PosixClose,
+        Self::PosixRead,
+        Self::PosixPread,
+        Self::PosixLseek,
+        Self::ThreadExitHookSet,
+        Self::SystemModuleLoad,
+        Self::SystemModuleUnload,
+        Self::ImageLoadStart,
+        Self::ImageStopUnload,
+        Self::UserInitialize,
+        Self::UserInitial,
+        Self::UserList,
+        Self::InputInitialize,
+        Self::InputOpen,
+        Self::InputClose,
+        Self::InputRead,
+        Self::AudioOutOpen,
+        Self::AudioOutOutput,
+        Self::AudioOutClose,
     ];
+
+    /// The authored file service a POSIX-convention file service runs, or
+    /// `None`. Both share one provider: descriptors, cursors, read-only
+    /// capabilities and canonical copy-out are the same. Only the error
+    /// answer differs: `-1` in the declared result width, with the code in
+    /// the calling thread's errno word (FreeBSD libc `__error()`), instead
+    /// of the negated code. Success never touches errno. O(1).
+    pub fn posix_file(self) -> Option<Self> {
+        Some(match self {
+            Self::PosixOpen => Self::FileOpen,
+            Self::PosixClose => Self::FileClose,
+            Self::PosixRead => Self::FileRead,
+            Self::PosixPread => Self::FilePread,
+            Self::PosixLseek => Self::FileSeek,
+            _ => return None,
+        })
+    }
 
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
@@ -201,10 +301,13 @@ impl Service {
     pub fn signature(self) -> Signature {
         match self {
             Self::FileOpen => signature(&[PATH, U32], STATUS),
-            Self::FileClose => signature(&[I32], STATUS),
-            Self::FileRead => signature(&[I32, DESTINATION, U64], SIZE),
-            Self::FilePread => signature(&[I32, DESTINATION, U64, I64], SIZE),
-            Self::FileSeek => signature(&[I32, I64, I32], SIZE),
+            // C `int` flags; a mode in the variadic third register is never
+            // consumed, since creation is EROFS on the read-only mounts.
+            Self::PosixOpen => signature(&[PATH, I32], STATUS),
+            Self::FileClose | Self::PosixClose => signature(&[I32], STATUS),
+            Self::FileRead | Self::PosixRead => signature(&[I32, DESTINATION, U64], SIZE),
+            Self::FilePread | Self::PosixPread => signature(&[I32, DESTINATION, U64, I64], SIZE),
+            Self::FileSeek | Self::PosixLseek => signature(&[I32, I64, I32], SIZE),
             Self::FileStat => signature(&[I32, RECORD], STATUS),
             Self::PathStat => signature(&[PATH, RECORD], STATUS),
             Self::EventCreate => signature(&[HANDLE_OUT, U32, U32], STATUS),
@@ -228,6 +331,23 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
+            Self::ThreadExitHookSet => signature(&[U64], STATUS),
+            Self::SystemModuleLoad | Self::SystemModuleUnload => signature(&[U32], STATUS),
+            // Path or handle, argument count, argument vector, flags, options
+            // and result pointer, as raw words: they are never decoded.
+            Self::ImageLoadStart => signature(&[U64, U64, U64, U32, U64, U64], STATUS),
+            Self::ImageStopUnload => signature(&[I32, U64, U64, U32, U64, U64], STATUS),
+            Self::UserInitialize | Self::InputInitialize => signature(&[], STATUS),
+            Self::UserInitial => signature(&[USER_OUT], STATUS),
+            Self::UserList => signature(&[USER_LIST_OUT], STATUS),
+            Self::InputOpen => signature(&[U32], SIZE),
+            Self::InputClose => signature(&[U64], STATUS),
+            Self::InputRead => signature(&[U64, STATE_OUT], STATUS),
+            Self::AudioOutOpen => signature(&[U32, U32, U32, U32], SIZE),
+            // The granule length comes from the port's format, so the
+            // address is decoded as a number and checked when copied.
+            Self::AudioOutOutput => signature(&[U64, U64], STATUS),
+            Self::AudioOutClose => signature(&[U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -264,6 +384,8 @@ pub enum DispatchError {
     Limits,
     /// A host reader thread could not start.
     Thread,
+    /// A system-module table from another catalog, or a second table.
+    ModuleTable,
     Allocation,
 }
 impl DispatchError {
@@ -276,6 +398,7 @@ impl DispatchError {
             Self::Binding(_) => "dispatch-binding-invalid",
             Self::Limits => "dispatch-limits-invalid",
             Self::Thread => "dispatch-thread-failed",
+            Self::ModuleTable => "dispatch-module-table-invalid",
             Self::Allocation => "dispatch-allocation-failed",
         }
     }
@@ -301,6 +424,12 @@ pub struct Dispatcher {
     files: Files,
     sync: Objects,
     process_exit: Option<ProcessExit>,
+    /// System-module activations; qualifies nothing until a table is attached.
+    modules: SystemModules,
+    /// Local users and input devices; none until [`Self::set_local`].
+    local: Local,
+    /// Audio output, once a host sink is installed.
+    audio: Option<Audio>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -403,7 +532,51 @@ impl Dispatcher {
             files: Files::new(files),
             sync: Objects::new(clock, limits),
             process_exit,
+            modules: SystemModules::unissued(),
+            local: Local::new(Profile::default(), None),
+            audio: None,
         })
+    }
+
+    /// Attaches the system-module table, once, after checking that it was
+    /// built against exactly the `catalog` passed here. The dispatcher keeps
+    /// no catalog of its own, so the caller must pass the catalog whose
+    /// providers it was built from. Until then every system-module
+    /// identifier is unqualified. O(1).
+    pub fn attach_system_modules(
+        &mut self,
+        catalog: &super::catalog::Catalog,
+        table: SystemModules,
+    ) -> Result<(), DispatchError> {
+        if self.modules.attached() || !table.issued_by(catalog) {
+            return Err(DispatchError::ModuleTable);
+        }
+        self.modules = table;
+        Ok(())
+    }
+
+    /// Supplies the session's local users and input source. Without it
+    /// there is no user (ENOENT) and no input source (ENODEV). Call it
+    /// before the first guest call: it replaces all user and device state.
+    pub fn set_local(&mut self, local: Local) {
+        self.local = local;
+    }
+
+    /// Installs the host audio device that the audio output services use,
+    /// with `depth` (1 to `audio_out::MAX_DEPTH`) unplayed granules per
+    /// port. Without one, an audio output call stops the session
+    /// (`UnsupportedProfile`); it never succeeds silently. A bad depth is
+    /// `Limits`; a second install replaces nothing and is `Duplicate(0)`.
+    pub fn install_audio(&mut self, sink: Box<dyn Sink>, depth: u32) -> Result<(), DispatchError> {
+        if self.audio.is_some() {
+            return Err(DispatchError::Duplicate(0));
+        }
+        if !(1..=MAX_DEPTH).contains(&depth) {
+            return Err(DispatchError::Limits);
+        }
+        let audio = Audio::new(sink, depth, self.owner.clone()).ok_or(DispatchError::Allocation)?;
+        self.audio = Some(audio);
+        Ok(())
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -521,6 +694,10 @@ impl Dispatcher {
                         started.errno,
                         spawn.joinable,
                     );
+                    // A hook is registered: this thread's end must run it.
+                    if self.sync.threads.hook.is_some() {
+                        coordinator.call_at_exit(sealed, started.participant)?;
+                    }
                     Ok(spawn.handle.raw())
                 }
                 Err(error) => {
@@ -618,7 +795,9 @@ impl Dispatcher {
     /// seals another epoch while this holds; otherwise it waits in
     /// `Coordinator::wait_for_request` (a landed slice notifies it).
     pub fn has_ready(&self) -> bool {
-        self.sync.waits.has_ready() || self.reads.has_ready()
+        self.sync.waits.has_ready()
+            || self.reads.has_ready()
+            || self.audio.as_ref().is_some_and(Audio::has_ready)
     }
     /// Removes every blocked wait and read and returns their tokens. For
     /// after `Coordinator::cancel`, `close` or `abort` only (see
@@ -628,6 +807,9 @@ impl Dispatcher {
         self.sync.threads.pending.clear();
         let mut tokens = self.sync.waits.drain();
         tokens.extend(self.reads.drain(&mut self.files)?);
+        if let Some(audio) = &mut self.audio {
+            tokens.extend(audio.drain());
+        }
         Ok(tokens)
     }
 
@@ -672,6 +854,27 @@ impl Dispatcher {
         machine: Option<&Machine>,
     ) -> Result<(), Error> {
         coordinator.check_service(sealed, &self.owner)?;
+        match call {
+            Call::Import(request)
+                if self.service(request.import) == Some(Service::ThreadExitHookSet) =>
+            {
+                let machine = machine.ok_or(Error::UnsupportedProfile)?;
+                machine.check_session(coordinator)?;
+                return self.set_thread_hook(
+                    coordinator,
+                    sealed,
+                    participant,
+                    machine,
+                    GuestVa(request.args[0]),
+                );
+            }
+            // Whether process exit runs the hook for the main thread is
+            // unproven: refuse before any process callback runs.
+            Call::Exiting { .. } if self.sync.threads.hooked_main(participant)? => {
+                return Err(Error::UnsupportedProfile);
+            }
+            _ => {}
+        }
         if let Some(process) = &mut self.process_exit
             && process.main.is_some()
         {
@@ -737,6 +940,35 @@ impl Dispatcher {
         coordinator.respond(sealed, participant, step)
     }
 
+    /// Records the thread teardown hook. Only one non-null registration of
+    /// admitted guest code is supported: a null hook and any second
+    /// registration (replacement, clearing or the same value) are
+    /// `UnsupportedProfile`, because those rules are unproven. Every live
+    /// thread still in the roster gets an exit call, so the hook runs on
+    /// its later end (and the main thread's return is refused before any
+    /// process callback runs); a thread whose end is already on its way
+    /// ended before the hook existed. O(P log T) for P participant slots.
+    fn set_thread_hook<P: MemoryPort>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        participant: ParticipantId,
+        machine: &Machine,
+        hook: GuestVa,
+    ) -> Result<(), Error> {
+        let threads = &mut self.sync.threads;
+        threads.caller(participant)?;
+        if hook.0 == 0 || threads.hook.is_some() {
+            return Err(Error::UnsupportedProfile);
+        }
+        machine.check_entry(hook)?;
+        threads.arm(|slot| coordinator.call_at_exit(sealed, slot))?;
+        let reply = Service::ThreadExitHookSet.signature().ret.reply(0);
+        coordinator.respond(sealed, participant, reply)?;
+        threads.hook = Some(hook);
+        Ok(())
+    }
+
     /// Only the dedicated Machine session chooses the process main thread.
     pub(super) fn bind_process_main(
         &mut self,
@@ -785,7 +1017,22 @@ impl Dispatcher {
         coordinator.check_service(sealed, &self.owner)?;
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
+        // A POSIX file service runs its authored provider and answers errors
+        // through the caller's errno word, which outlives a blocked call.
+        let (service, posix) = match service.posix_file() {
+            Some(file) => (file, Some(GuestVa(self.sync.threads.errno(participant)?))),
+            None => (service, None),
+        };
         let answer = match service {
+            // Refused without entering guest access: no argument is read.
+            Service::ImageLoadStart => {
+                return Err(Error::ModuleLifecycle(self.modules.image(Image::LoadStart)));
+            }
+            Service::ImageStopUnload => {
+                return Err(Error::ModuleLifecycle(
+                    self.modules.image(Image::StopUnload),
+                ));
+            }
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock
                 // before taking the pool lock (thread admission takes pool first).
@@ -821,6 +1068,43 @@ impl Dispatcher {
                     }
                 }
             }
+            Service::AudioOutOutput => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                let plan = coordinator.service(sealed, |access| {
+                    let args = match decode(access, &signature, &request)? {
+                        Ok(args) => args,
+                        Err(fault) => return Ok(Err(Errno::of_fault(fault, false))),
+                    };
+                    let (handle, at) = (int(&args, 0)? as u64, int(&args, 1)? as u64);
+                    if at == 0 {
+                        return Ok(Ok((handle, false)));
+                    }
+                    let len = match audio.ports().granule_bytes(handle) {
+                        Ok(len) => len,
+                        Err(errno) => return Ok(Err(errno)),
+                    };
+                    if checked(access.check(GuestVa(at), len, false))?.is_err() {
+                        return Ok(Err(Errno::EFAULT));
+                    }
+                    audio.scratch.resize(len, 0);
+                    access.read(GuestVa(at), &mut audio.scratch)?;
+                    Ok(Ok((handle, true)))
+                })?;
+                match plan {
+                    Err(errno) => Err(errno),
+                    Ok((handle, copied)) => {
+                        let (ports, granule) = audio.split();
+                        let granule = copied.then_some(granule);
+                        match ports
+                            .output(handle, granule, || coordinator.block(sealed, participant))?
+                        {
+                            Ok(audio_out::Step::Blocked) => return Ok(()),
+                            Ok(audio_out::Step::Done) => Ok(0),
+                            Err(errno) => Err(errno),
+                        }
+                    }
+                }
+            }
             Service::FileRead | Service::FilePread => {
                 let sync_max = self.reads.sync_max();
                 let files = &mut self.files;
@@ -843,7 +1127,7 @@ impl Dispatcher {
                     Plan::Answer(answer) => answer,
                     Plan::Later(call) => {
                         let token = coordinator.block(sealed, participant)?;
-                        return self.reads.start(&mut self.files, call, token);
+                        return self.reads.start(&mut self.files, call, token, posix);
                     }
                     Plan::Now(_) => return Err(Error::Host),
                 }
@@ -863,9 +1147,14 @@ impl Dispatcher {
                     Ok((SeekPlan::Answer(answer), ..)) => answer,
                     Ok((SeekPlan::Later(file), offset, whence)) => {
                         let token = coordinator.block(sealed, participant)?;
-                        return self
-                            .reads
-                            .start_seek(&mut self.files, file, offset, whence, token);
+                        return self.reads.start_seek(
+                            &mut self.files,
+                            file,
+                            offset,
+                            whence,
+                            token,
+                            posix,
+                        );
                     }
                 }
             }
@@ -939,7 +1228,7 @@ impl Dispatcher {
                 self.call(access, service, &signature, &request, participant)
             })?,
         };
-        let rax = answer.unwrap_or_else(Errno::ret);
+        let rax = errno::answer(coordinator, sealed, posix, answer)?;
         coordinator.respond(sealed, participant, signature.ret.reply(rax))
     }
 
@@ -1018,8 +1307,75 @@ impl Dispatcher {
             | Service::ThreadExit
             | Service::ThreadJoin
             | Service::KeySetValue
-            | Service::StaticTlsGetAddr => Err(Error::Host),
-            Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
+            | Service::StaticTlsGetAddr
+            // `serve` runs these as their authored file services.
+            | Service::PosixOpen
+            | Service::PosixClose
+            | Service::PosixRead
+            | Service::PosixPread
+            | Service::PosixLseek => Err(Error::Host),
+            Service::CxaExitRegister | Service::CxaExitFinalize | Service::ThreadExitHookSet => {
+                Err(Error::UnsupportedProfile)
+            }
+            // A 32-bit integer argument cannot fault.
+            Service::SystemModuleLoad => self
+                .modules
+                .load(int(&args, 0)? as u32)
+                .map(|()| Ok(0))
+                .map_err(Error::ModuleLifecycle),
+            Service::SystemModuleUnload => self
+                .modules
+                .unload(int(&args, 0)? as u32)
+                .map(|()| Ok(0))
+                .map_err(Error::ModuleLifecycle),
+            // Refused in `serve` before decoding.
+            Service::ImageLoadStart | Service::ImageStopUnload => Err(Error::Host),
+            Service::UserInitialize => Ok(self.local.user_init()),
+            Service::UserInitial => match self.local.initial_user() {
+                Ok(user) => deliver(access, &args, &user.to_le_bytes()),
+                Err(errno) => Ok(Err(errno)),
+            },
+            Service::UserList => match self.local.user_list() {
+                Ok((record, count)) => Ok(deliver(access, &args, &record)?.map(|_| count)),
+                Err(errno) => Ok(Err(errno)),
+            },
+            Service::InputInitialize => Ok(self.local.input_init()),
+            Service::InputOpen => Ok(self.local.open(int(&args, 0)? as u32)),
+            Service::InputClose => Ok(self.local.close(int(&args, 0)? as u64)),
+            Service::InputRead => {
+                let clock = &self.sync.clock;
+                let now = || {
+                    clock
+                        .read(nw_kernel::clock::Domain::Monotonic)
+                        .map_err(|_| Error::Host)
+                };
+                match self.local.read(int(&args, 0)? as u64, now)? {
+                    // Decode checked the record in this same service
+                    // access; a recheck fault now would lose a consumed
+                    // sample, so it ends the session instead.
+                    Ok(record) => match deliver(access, &args, &record)? {
+                        Ok(rax) => Ok(Ok(rax)),
+                        Err(_) => Err(Error::Host),
+                    },
+                    Err(errno) => Ok(Err(errno)),
+                }
+            }
+            Service::AudioOutOpen => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                let sample = match int(&args, 1)? {
+                    0 => Sample::S16,
+                    1 => Sample::F32,
+                    _ => return Ok(Err(Errno::EINVAL)),
+                };
+                let [channels, granule, rate] = [0, 2, 3].map(|i| int(&args, i).map(|v| v as u32));
+                Ok(Format::new(channels?, sample, granule?, rate?)
+                    .and_then(|format| audio.ports().open(format)))
+            }
+            Service::AudioOutClose => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                Ok(audio.close(int(&args, 0)? as u64))
+            }
+            Service::AudioOutOutput => Err(Error::Host),
         }
     }
 
@@ -1113,10 +1469,19 @@ impl Dispatcher {
                     .ok_or(Error::Host)?;
                 Ok(service.signature().ret.reply(rax))
             })?;
+        let audio = match &mut self.audio {
+            Some(audio) => audio
+                .complete(coordinator, sealed, |rax| {
+                    Service::AudioOutOutput.signature().ret.reply(rax)
+                })
+                .map_err(|(n, error)| (waits + n, error))?,
+            None => 0,
+        };
+        let done = waits + audio;
         self.reads
             .pump(&mut self.files, coordinator, sealed)
-            .map(|n| waits + n)
-            .map_err(|(n, error)| (waits + n, error))
+            .map(|n| done + n)
+            .map_err(|(n, error)| (done + n, error))
     }
 }
 

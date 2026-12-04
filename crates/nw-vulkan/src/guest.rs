@@ -242,10 +242,34 @@ pub(crate) fn control_words(
     {
         return Err(Error::GuestInterface);
     }
-    let mut words = vec![0];
+    let bases: Vec<u64> = buffers.iter().map(|b| b.base).collect();
+    control(interface, user_data, table, &bases)
+}
+
+/// The control binding's words for a module bound at `bases`: status (zero),
+/// the module's user-data words, each base, then its table words. Fails with
+/// [`Error::GuestInterface`] unless there is one base per binding and enough
+/// user-data and table words. O(u + b + t) time and memory.
+pub(crate) fn control(
+    interface: &Interface,
+    user_data: &[u32],
+    table: &[u32],
+    bases: &[u64],
+) -> Result<Vec<u32>, Error> {
+    let user = interface.user_data_words as usize;
+    let slots = interface.table_words as usize;
+    if user_data.len() < user
+        || table.len() < slots
+        || bases.len() != interface.buffers as usize
+        || (1 + user + 2 * bases.len() + slots) * 4 > MAX_BUFFER_BYTES
+    {
+        return Err(Error::GuestInterface);
+    }
+    let mut words = Vec::with_capacity(interface.control_words() as usize);
+    words.push(0);
     words.extend_from_slice(&user_data[..user]);
-    for buffer in buffers {
-        words.extend([buffer.base as u32, (buffer.base >> 32) as u32]);
+    for &base in bases {
+        words.extend([base as u32, (base >> 32) as u32]);
     }
     words.extend_from_slice(&table[..slots]);
     debug_assert_eq!(words.len(), interface.control_words() as usize);
