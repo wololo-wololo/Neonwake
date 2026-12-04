@@ -666,6 +666,14 @@ fn edits_of_memory_another_owner_holds_are_refused_without_change() {
         assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
         unchanged(&vm);
     }
+    // A fixed flexible map over the held pages frees the backing it made.
+    let (_, change) = vm
+        .plan_flexible(Some(at), PAGE, rw, false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
+    assert_eq!((vm.flexible_used(), vm.flexible_held()), (0, 0));
+    unchanged(&vm);
     drop(lease);
     let range = ByteRange::new(GuestVa(at), 4).unwrap();
     let version = memory
