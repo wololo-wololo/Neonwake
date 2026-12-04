@@ -64,6 +64,12 @@ pub enum Refusal {
     /// A host cap ([`MAX_AREAS`], [`MAX_ALLOCATIONS`], the arena): the
     /// session stops.
     Limit,
+    /// Another owner holds canonical memory the change needs: a lease or a
+    /// pending publication of a backing it touches, or a pinned mapping table
+    /// (docs/MEMORY_CONTRACT.md: edits never wait for them). Nothing changed.
+    /// Owners inside the coordinator never cause it, because GPU work ends
+    /// before services run (docs/AUDIT_175_FIXES.md).
+    Busy,
 }
 pub type Refused<T> = Result<T, Refusal>;
 pub(super) const EINVAL: Refusal = Refusal::Guest(Errno::EINVAL);
@@ -660,10 +666,37 @@ impl Vm {
     /// returned and memory no longer matches the areas: the caller ends the
     /// session (an edit failure is terminal). Must run with no table pin, in
     /// a topology edit. A change with no canonical alias may run anywhere.
-    /// O(k log M) for k aliases and M mappings.
-    pub fn apply(&mut self, memory: &Memory, mut change: Change) -> Result<(), nw_memory::Error> {
+    ///
+    /// Another owner of the memory the change needs is a refusal, not a
+    /// failure: `Ok(Err(Refusal::Busy))` after nothing changed. Before any
+    /// step, every alias to remove is probed with a non-waiting exclusive
+    /// lease, so a lease or pending publication there changes nothing at all.
+    /// A `Busy` that still arrives at a step (a pinned table, another
+    /// backing, or a race) is the same refusal once every touched alias is
+    /// restored. O(k log M) for k aliases and M mappings.
+    pub fn apply(
+        &mut self,
+        memory: &Memory,
+        mut change: Change,
+    ) -> Result<Refused<()>, nw_memory::Error> {
         if !memory.same_address_space(&self.memory) {
             return Err(nw_memory::Error::StaleMapping);
+        }
+        for &s in &change.remove {
+            let area = *self.areas.get(&s).ok_or(nw_memory::Error::StaleMapping)?;
+            if let Some(m) = area.mapping {
+                match memory.try_lease(m) {
+                    Ok(probe) => drop(probe),
+                    Err(nw_memory::Error::Busy) => {
+                        self.abandon(change)?;
+                        return Ok(Err(Refusal::Busy));
+                    }
+                    Err(error) => {
+                        self.abandon(change)?;
+                        return Err(error);
+                    }
+                }
+            }
         }
         let mut unmapped: Vec<(u64, Area)> = Vec::new();
         let mut mapped: Vec<Mapping> = Vec::new();
@@ -713,9 +746,12 @@ impl Vm {
             if let Some(backing) = change.created {
                 self.discard_flexible(backing)?;
             }
-            return Err(error);
+            return match error {
+                nw_memory::Error::Busy => Ok(Err(Refusal::Busy)),
+                error => Err(error),
+            };
         }
-        self.commit(change)
+        self.commit(change).map(Ok)
     }
 
     /// Commits areas and flexible accounting, then frees flexible backings
