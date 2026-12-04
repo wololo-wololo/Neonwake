@@ -26,6 +26,7 @@ mod queued;
 mod reads;
 pub mod save_data;
 pub mod save_store;
+mod semaphore;
 mod session;
 mod signature;
 pub mod support;

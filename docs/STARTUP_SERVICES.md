@@ -2414,3 +2414,9 @@ checked before allocation); building one is O(F) time and memory.
   focus flag when it gains focus and clears it when it loses it.
 - The real host test passes with or without a gamepad attached; guest
   acceptance must prove guest-visible actions, not host input.
+
+## Kernel semaphore startup adapters
+
+The bounded FIFO, unit-wait profile and its explicit refusals are documented in
+[KERNEL_SEMAPHORES.md](KERNEL_SEMAPHORES.md). It shares the canonical object and
+wait-token owner; it does not replace counting semantics with events.

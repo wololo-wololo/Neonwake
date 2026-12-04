@@ -49,6 +49,16 @@ use std::fmt;
 /// console import to one is the private requirement matrix's decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
+    /// `(handle out, name, attr, initial: int, maximum: int, options) -> kernel status`.
+    KernelSemaphoreCreate,
+    /// `(handle, units: int, timeout or null) -> kernel status`.
+    KernelSemaphoreWait,
+    /// `(handle, units: int) -> kernel status`, without blocking.
+    KernelSemaphorePoll,
+    /// `(handle, units: int) -> kernel status`.
+    KernelSemaphoreSignal,
+    /// `(handle) -> kernel status`, wakes blocked calls with deletion status.
+    KernelSemaphoreDelete,
     /// `(path, flags) -> fd`.
     FileOpen,
     /// `(fd) -> 0`.
@@ -635,7 +645,12 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 144] = [
+    pub const ALL: [Self; 149] = [
+        Self::KernelSemaphoreCreate,
+        Self::KernelSemaphoreWait,
+        Self::KernelSemaphorePoll,
+        Self::KernelSemaphoreSignal,
+        Self::KernelSemaphoreDelete,
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -918,10 +933,30 @@ impl Service {
         )
     }
 
+    pub(super) fn is_semaphore(self) -> bool {
+        matches!(
+            self,
+            Self::KernelSemaphoreCreate
+                | Self::KernelSemaphoreWait
+                | Self::KernelSemaphorePoll
+                | Self::KernelSemaphoreSignal
+                | Self::KernelSemaphoreDelete
+        )
+    }
+    fn kernel_status(self) -> bool {
+        self.kernel_pthread() || self.is_semaphore()
+    }
+
     /// The stable repository name a provider manifest selects this service by.
     /// It is the variant name, never a console identity. O(1).
     pub fn name(self) -> &'static str {
         match self {
+            Self::KernelSemaphoreCreate => "KernelSemaphoreCreate",
+            Self::KernelSemaphoreWait => "KernelSemaphoreWait",
+            Self::KernelSemaphorePoll => "KernelSemaphorePoll",
+            Self::KernelSemaphoreSignal => "KernelSemaphoreSignal",
+            Self::KernelSemaphoreDelete => "KernelSemaphoreDelete",
+
             Self::SanitizerNewReplacements => "SanitizerNewReplacements",
             Self::SanitizerMallocReplacements => "SanitizerMallocReplacements",
             Self::PosixMutexLock => "PosixMutexLock",
@@ -1211,6 +1246,25 @@ impl Service {
     /// The declared System V signature. O(1).
     pub fn signature(self) -> Signature {
         match self {
+            Self::KernelSemaphoreCreate => signature(
+                &[
+                    HANDLE_OUT,
+                    Arg::Str {
+                        max: 256,
+                        null: Null::Rejected,
+                    },
+                    U32,
+                    I32,
+                    I32,
+                    U64,
+                ],
+                STATUS,
+            ),
+            Self::KernelSemaphoreWait => signature(&[U64, I32, U64], STATUS),
+            Self::KernelSemaphorePoll | Self::KernelSemaphoreSignal => {
+                signature(&[U64, I32], STATUS)
+            }
+            Self::KernelSemaphoreDelete => signature(&[U64], STATUS),
             Self::ApplicationHeapSet | Self::HeapTraceInfo => signature(&[U64], Ret::Void),
             Self::ProcessParameters
             | Self::SanitizerNewReplacements
@@ -2489,10 +2543,23 @@ impl Dispatcher {
                 Convention::Posix(GuestVa(self.sync.threads.errno(participant)?)),
             ),
             None if service.posix_pthread() => (service, Convention::Positive),
-            None if service.kernel_pthread() => (service, Convention::Status),
+            None if service.kernel_status() => (service, Convention::Status),
             None => (service, Convention::Negated),
         };
         let answer = match service {
+            service if service.is_semaphore() => {
+                match super::semaphore::serve(
+                    &mut self.sync,
+                    service,
+                    coordinator,
+                    sealed,
+                    participant,
+                    &request,
+                )? {
+                    Step::Blocked => return Ok(()),
+                    Step::Answer(answer) => answer,
+                }
+            }
             // Owed state events run as guest callbacks on this thread; the
             // check answers 0 after the last (`Network::check`).
             Service::NetCallbackCheck | Service::NpCallbackCheck => {
@@ -3274,7 +3341,9 @@ impl Dispatcher {
                 Ok(Ok(u64::from(code)))
             }
             // Answered before decoding in `serve`.
-            Service::NetCallbackCheck | Service::NpCallbackCheck | Service::PureVirtualCall => {
+            Service::KernelSemaphoreCreate | Service::KernelSemaphoreWait | Service::KernelSemaphorePoll
+            | Service::KernelSemaphoreSignal | Service::KernelSemaphoreDelete
+            | Service::NetCallbackCheck | Service::NpCallbackCheck | Service::PureVirtualCall => {
                 Err(Error::Host)
             }
         }
@@ -3365,7 +3434,11 @@ impl Dispatcher {
             // Other cookies name the service (`equeue::cookie`); a queue
             // wait's also holds its count destination.
             let service = equeue::service(completion.cookie).ok_or(Error::Host)?;
-            let mut answer = finished(completion.outcome)?;
+            let mut answer = if service.is_semaphore() && completion.outcome == Outcome::Deleted {
+                Err(Errno::EACCES)
+            } else {
+                finished(completion.outcome)?
+            };
             if service == Service::EventQueueWait {
                 answer = equeue::delivered(access, equeue::count(completion.cookie), answer)?;
             }
@@ -3376,7 +3449,7 @@ impl Dispatcher {
                     errno::posix(access, threads.errno_of(completion.thread)?, errno)?
                 }
                 Err(errno) if service.posix_pthread() => errno.0 as u64,
-                Err(errno) if service.kernel_pthread() => {
+                Err(errno) if service.kernel_status() => {
                     errno.status().ok_or(Error::UnsupportedProfile)?
                 }
                 Err(errno) => errno.ret(),

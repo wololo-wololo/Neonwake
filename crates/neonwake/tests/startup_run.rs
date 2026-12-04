@@ -11,6 +11,8 @@ mod memory;
 mod pthread;
 #[path = "startup_run/runtime_objects.rs"]
 mod runtime_objects;
+#[path = "startup_run/semaphore.rs"]
+mod semaphore;
 use nw_loader::container::{
     sparse::{ModuleInput, ModulePlacement, Role, SparseProcessPlan},
     test_fixtures::{Extras, Spec, Sym, bytes_with},

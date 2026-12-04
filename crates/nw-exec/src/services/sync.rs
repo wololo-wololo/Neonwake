@@ -24,7 +24,7 @@ pub const RESET_AUTO: u64 = 1;
 /// `block` are host failures, never guest codes.
 pub(super) fn refused(error: WaitError) -> Result<Errno, Error> {
     Ok(match error {
-        WaitError::InvalidHandle | WaitError::WrongKind => Errno::EINVAL,
+        WaitError::InvalidHandle | WaitError::WrongKind | WaitError::Count => Errno::EINVAL,
         WaitError::Deadlock => Errno::EDEADLK,
         WaitError::NotOwner => Errno::EPERM,
         WaitError::Busy => Errno::EBUSY,

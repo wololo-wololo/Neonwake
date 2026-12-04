@@ -50,7 +50,12 @@ const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
 /// The services this catalog covers: files, sync, the POSIX and kernel
 /// files, queued reads, then the kernel sleep and event queues.
-const SERVICES: [Service; 58] = [
+const SERVICES: [Service; 63] = [
+    Service::KernelSemaphoreCreate,
+    Service::KernelSemaphoreWait,
+    Service::KernelSemaphorePoll,
+    Service::KernelSemaphoreSignal,
+    Service::KernelSemaphoreDelete,
     Service::FileOpen,
     Service::FileClose,
     Service::FileRead,
@@ -111,6 +116,11 @@ const SERVICES: [Service; 58] = [
     Service::PosixCondBroadcast,
 ];
 const NIDS: [&[u8]; SERVICES.len()] = [
+    b"nid-smnew--",
+    b"nid-smwait-",
+    b"nid-smpoll-",
+    b"nid-smsig--",
+    b"nid-smdel--",
     b"nid-fopen--",
     b"nid-fclose-",
     b"nid-fread--",
@@ -2820,3 +2830,6 @@ fn pthread_cond_broadcast_caps_static_initialization() {
         assert_eq!(g.read(DATA, 8), [0; 8]);
     });
 }
+
+#[path = "dispatch_semaphore_tests.rs"]
+mod semaphore_tests;

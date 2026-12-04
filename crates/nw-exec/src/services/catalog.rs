@@ -124,6 +124,11 @@ impl Mask {
 pub(super) const fn family(service: Service) -> Service {
     use Service::*;
     match service {
+        KernelSemaphoreCreate
+        | KernelSemaphoreWait
+        | KernelSemaphorePoll
+        | KernelSemaphoreSignal
+        | KernelSemaphoreDelete => KernelSemaphoreCreate,
         ProcessParameters => ProcessParameters,
         PosixMutexLock | PosixMutexUnlock => PosixMutexLock,
         HardwareEnhancedAvailable => HardwareEnhancedAvailable,

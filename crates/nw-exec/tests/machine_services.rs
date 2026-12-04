@@ -1022,3 +1022,6 @@ mod native_admission {
         assert_eq!(builds, 1);
     }
 }
+
+#[path = "machine_services/semaphore.rs"]
+mod semaphore;
