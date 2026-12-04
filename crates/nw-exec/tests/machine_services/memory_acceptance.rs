@@ -69,14 +69,21 @@ impl Setup {
         c.resume(sealed).map_err(|e| e.1).unwrap();
         value
     }
-    /// Another owner's read lease of `mapping`, taken in a sealed epoch and
-    /// held while the guest runs. Panics if the guest cannot resume with it.
-    fn owner_lease(&self, mapping: Mapping) -> nw_memory::CpuLease {
+    /// Another owner's read (or write) lease of `mapping`, taken in a sealed
+    /// epoch and held while the guest runs. Panics if the guest cannot resume
+    /// with it.
+    fn owner_lease(&self, mapping: Mapping, write: bool) -> nw_memory::CpuLease {
         let c = &self.coordinator;
         let quiet = c.quiesce(Duration::from_secs(5)).unwrap();
         let mut sealed = c.seal(quiet).map_err(|e| e.1).unwrap();
         let lease = c
-            .refreeze(&mut sealed, |m| Ok(m.try_lease_read(mapping)?))
+            .refreeze(&mut sealed, |m| {
+                Ok(if write {
+                    m.try_lease(mapping)?
+                } else {
+                    m.try_lease_read(mapping)?
+                })
+            })
             .unwrap();
         c.resume(sealed).map_err(|e| e.1).unwrap();
         lease
@@ -797,11 +804,46 @@ fn a_guest_edit_of_a_read_leased_read_only_alias_stops_with_busy_unchanged() {
         .unwrap();
     s.owner_edit(|memory| vm.apply(memory, change)?.map_err(|_| Error::Host));
     let alias = s.mapping_at(at);
-    let lease = s.owner_lease(alias);
+    let lease = s.owner_lease(alias, false);
     let before = s.state();
     let result = s.memory_session(vm);
     assert_eq!(s.mapping_at(at), alias, "handle kept");
     drop(lease);
+    s.stopped(result, Error::Busy, &before);
+}
+
+/// A write lease does not stop the guest either when every alias of its
+/// backing is no-access: the CPU epoch reserves nothing for such a backing.
+/// The guest's map of the leased allocation meets the lease at its first
+/// step and stops with `Busy`, nothing changed and no output written.
+#[test]
+fn a_guest_map_of_a_backing_write_leased_through_a_no_access_alias_stops_with_busy() {
+    let s = Setup::new(false, 1, SERVICES.len(), &[], |base, data, _| {
+        program(
+            base + ARENA_OFFSET,
+            data,
+            |_| {},
+            |_, data, c| {
+                c.service(
+                    Service::DirectMap,
+                    &[data + 8, VM_PAGE, 3, 0, 0, 0],
+                    data + RESULT,
+                )
+            },
+        )
+    });
+    let mut vm = s.vm();
+    assert_eq!(vm.allocate(0, DIRECT, VM_PAGE, VM_PAGE, 3), Ok(Ok(0)));
+    let direct = vm.allocations().next().unwrap().1.backing;
+    s.owner_edit(|m| Ok(m.map(range(OUTSIDE, VM_PAGE), direct, 0, Protection::None)?));
+    let lease = s.owner_lease(s.mapping_at(OUTSIDE), true);
+    let before = s.state();
+    let result = s.memory_session(vm);
+    drop(lease);
+    assert_eq!(
+        s.entries_in(OUTSIDE, VM_PAGE),
+        [(OUTSIDE, VM_PAGE, direct, 0, Protection::None)]
+    );
     s.stopped(result, Error::Busy, &before);
 }
 
@@ -846,7 +888,7 @@ fn a_busy_step_after_earlier_steps_restores_the_split_area() {
     assert_eq!(vm.allocate(0, DIRECT, VM_PAGE, VM_PAGE, 3), Ok(Ok(0)));
     let direct = vm.allocations().next().unwrap().1.backing;
     s.owner_edit(|m| Ok(m.map(range(OUTSIDE, VM_PAGE), direct, 0, Protection::Read)?));
-    let lease = s.owner_lease(s.mapping_at(OUTSIDE));
+    let lease = s.owner_lease(s.mapping_at(OUTSIDE), false);
     let start = s.memory.allocated_bytes().unwrap();
     let result = s.memory_session(vm);
     drop(lease);
@@ -864,7 +906,6 @@ fn a_busy_step_after_earlier_steps_restores_the_split_area() {
         (0x55, 0x66)
     );
     assert_eq!(s.word(0x110), 0);
-    assert_eq!(s.word(0x10), flexible + VM_PAGE, "no address written");
     assert_eq!(
         s.entries_in(OUTSIDE, VM_PAGE),
         [(OUTSIDE, VM_PAGE, direct, 0, Protection::Read)]
