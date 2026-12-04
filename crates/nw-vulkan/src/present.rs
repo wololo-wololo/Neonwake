@@ -850,7 +850,8 @@ mod tests {
         let family = unsafe { context.graphics_compute_family(physical) }.unwrap();
         // SAFETY: context enabled all surface/maintenance dependencies; supported
         // profile and queried family meet Gpu::new, window is live and uniquely owned.
-        unsafe { Presenter::new(context, physical, family, Window::new(SIZES[0]).unwrap()) }.unwrap()
+        unsafe { Presenter::new(context, physical, family, Window::new(SIZES[0]).unwrap()) }
+            .unwrap()
     }
     #[test]
     #[ignore = "needs Vulkan validation and a desktop; process exit releases quarantine"]

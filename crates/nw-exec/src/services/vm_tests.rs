@@ -538,8 +538,14 @@ fn large_alignment_search_never_overlaps_prior_or_intermediate_ranges() {
     // A 0x4_0000-aligned search from 0x1000 must skip past both to 0xc_0000,
     // never landing inside [0x6_0000, 0x9_0000) at 0x8_0000.
     let mut vm = vm();
-    let a = vm.allocate(0x1_0000, 64 * MIB, 0x4_0000, PAGE, 0).unwrap().unwrap();
-    let b = vm.allocate(0x6_0000, 64 * MIB, 0x3_0000, PAGE, 0).unwrap().unwrap();
+    let a = vm
+        .allocate(0x1_0000, 64 * MIB, 0x4_0000, PAGE, 0)
+        .unwrap()
+        .unwrap();
+    let b = vm
+        .allocate(0x6_0000, 64 * MIB, 0x3_0000, PAGE, 0)
+        .unwrap()
+        .unwrap();
     assert_eq!((a, b), (0x1_0000, 0x6_0000));
     let c = vm
         .allocate(0x1000, 64 * MIB, 0x1_0000, 0x4_0000, 0)
@@ -577,10 +583,18 @@ fn large_alignment_search_never_overlaps_prior_or_intermediate_ranges() {
     );
     assert_eq!(second, arena + 0x5_0000);
     let hole = unaligned
-        .plan_place(None, Area::new(0x1_0000, Kind::Reserved, 0, 0, false), 0x4_0000, false)
+        .plan_place(
+            None,
+            Area::new(0x1_0000, Kind::Reserved, 0, 0, false),
+            0x4_0000,
+            false,
+        )
         .unwrap()
         .0;
-    assert!(hole >= arena + 0x8_0000 && hole % 0x4_0000 == 0, "hole={hole:#x}");
+    assert!(
+        hole >= arena + 0x8_0000 && hole.is_multiple_of(0x4_0000),
+        "hole={hole:#x}"
+    );
     assert_eq!(hole, ARENA + 0xc_0000);
 }
 

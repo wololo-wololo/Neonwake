@@ -508,10 +508,6 @@ fn allocate<P: MemoryPort + 'static>(
 /// than 72, a reservation or flexible area (whose reported bits conflict
 /// between sources) and an area the console could have merged with a
 /// neighbour stop the session.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches the 4-argument VirtualQuery guest ABI plus context"
-)]
 fn query<P: MemoryPort + 'static>(
     vm: &Vm,
     coordinator: &Coordinator<P>,

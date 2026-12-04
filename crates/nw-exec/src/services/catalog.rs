@@ -164,8 +164,7 @@ const fn fits(all: &[Service], bits: u32) -> bool {
 // Adding a service past `Mask::BITS`, or naming a family by a service
 // outside it, fails the build.
 const _: () = assert!(
-    fits(&Service::ALL, Mask::BITS)
-        && fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS),
+    fits(&Service::ALL, Mask::BITS) && fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS),
     "Service::ALL and Service::NETWORK must be dense in order and fit Mask, \
      and each family must be named by one of its own members"
 );

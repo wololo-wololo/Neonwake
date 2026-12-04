@@ -440,11 +440,7 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
 fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
     // The build-time assertion, observable: dense ALL + NETWORK within Mask::BITS.
     assert!(fits(&Service::ALL, Mask::BITS));
-    assert!(fits_from(
-        &Service::NETWORK,
-        Service::ALL.len(),
-        Mask::BITS
-    ));
+    assert!(fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS));
     for (i, s) in Service::each().enumerate() {
         assert_eq!(s as usize, i, "Service::ALL + NETWORK is dense in order");
     }
@@ -546,9 +542,7 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
     // Each family alone and complete admits; dropping any one member, or
     // splitting it across library versions, refuses with Ownership.
     for f in leaders() {
-        let members: Vec<Service> = Service::each()
-            .filter(|s| family(*s) == f)
-            .collect();
+        let members: Vec<Service> = Service::each().filter(|s| family(*s) == f).collect();
         assert!(members.len() <= MEMBER_NIDS.len());
         assert!(build(&members, false).is_ok(), "family {f:?} complete");
         for skip in 0..members.len() {

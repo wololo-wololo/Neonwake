@@ -182,10 +182,7 @@ impl WindowScreen {
                 context,
                 physical,
                 family,
-                &[
-                    khr_swapchain::NAME,
-                    ash::ext::swapchain_maintenance1::NAME,
-                ],
+                &[khr_swapchain::NAME, ash::ext::swapchain_maintenance1::NAME],
                 Features::default(),
             )
         }?;

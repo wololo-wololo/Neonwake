@@ -146,8 +146,7 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
         return Err(refuse(0, Refusal::Limit));
     }
     // Pass 1: encoding, directives and counts only.
-    let (mut services, mut modules, mut elf, mut guests, mut associations) =
-        (0, 0, 0, 0, 0usize);
+    let (mut services, mut modules, mut elf, mut guests, mut associations) = (0, 0, 0, 0, 0usize);
     for (line, bytes) in lines(text) {
         if line > MAX_MANIFEST_LINES {
             return Err(refuse(line, Refusal::Limit));

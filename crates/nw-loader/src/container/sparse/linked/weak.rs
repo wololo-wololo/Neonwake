@@ -209,8 +209,7 @@ fn link(a: &Spec, addends: &[i64]) -> Result<(u64, usize, Resolution), Error> {
         bytes(&scope_only(), Role::Shared),
     ];
     let plan = checked(&buffers);
-    let targets: Vec<_> = plan
-        .modules()[0]
+    let targets: Vec<_> = plan.modules()[0]
         .metadata()
         .relocations()
         .iter()
