@@ -37,6 +37,7 @@ pub enum Error {
     Allocation,
 }
 impl Error {
+    /// Stable diagnostic reason code for this refusal.
     pub fn code(self) -> &'static str {
         match self {
             Self::UnsupportedTag => "attribute-tag-unsupported",
@@ -95,19 +96,24 @@ impl AttributePlan {
     /// O(D log D + A log D) time for D library declarations and A records; O(D + A)
     /// memory. Both are bounded by the preflight's declaration limit (16,384).
     pub fn check(report: &LinkageReport<'_>) -> Result<Self, Refusal> {
-        let plan = report.plan();
-        let total: usize = plan
-            .modules()
-            .iter()
-            .map(|m| m.metadata().attributes().len())
-            .sum();
         let refuse = |module_index, attribute_index, error| Refusal {
             module_index,
             attribute_index,
             error,
         };
-        if total > super::linkage::MAX_DECLARATIONS {
-            return Err(refuse(0, 0, Error::Limit));
+        let total = report
+            .plan()
+            .modules()
+            .iter()
+            .try_fold(0usize, |sum, m| {
+                sum.checked_add(m.metadata().attributes().len())
+            })
+            .filter(|&n| n <= super::linkage::MAX_DECLARATIONS)
+            .ok_or_else(|| refuse(0, 0, Error::Limit))?;
+        if total == 0 {
+            return Ok(Self {
+                admitted: Vec::new(),
+            });
         }
         let mut admitted = Vec::new();
         admitted
@@ -137,7 +143,7 @@ impl AttributePlan {
             let hi = libraries.partition_point(|&(m, k, i, _)| (m, k, i) <= (module, kind, id));
             lo..hi
         };
-        for (module_index, m) in plan.modules().iter().enumerate() {
+        for (module_index, m) in report.plan().modules().iter().enumerate() {
             for (attribute_index, a) in m.metadata().attributes().iter().enumerate() {
                 let refuse = |error| refuse(module_index, attribute_index, error);
                 let (kind, other, flags, declaration_kind) = match a.tag {
@@ -196,10 +202,14 @@ impl AttributePlan {
             .iter()
             .map(|m| m.metadata().attributes().len())
             .sum();
+        if total == 0 {
+            return 0;
+        }
         report.declarations().len()
             * (size_of::<(usize, DeclarationKind, u16, usize)>() + size_of::<bool>())
             + total * size_of::<Admitted>()
     }
+    /// Admitted attribute records in module and record order.
     pub fn admitted(&self) -> &[Admitted] {
         &self.admitted
     }
@@ -410,6 +420,28 @@ mod tests {
         assert_eq!(
             check_buffers(&[bytes(&a, Role::Main)]).unwrap_err().error,
             Error::UnsupportedFamily
+        );
+        // Zero attributes with non-empty declarations reserve zero workspace.
+        let mut no_attrs = Spec::importer();
+        no_attrs.attrs.clear();
+        let no_attrs_buf = [bytes(&no_attrs, Role::Main)];
+        let plan = checked(&no_attrs_buf);
+        let report = LinkageReport::new(&plan, Default::default()).unwrap();
+        assert!(!report.declarations().is_empty());
+        assert_eq!(AttributePlan::workspace_bound(&report), 0);
+        let empty = AttributePlan::check(&report).unwrap();
+        assert!(empty.admitted().is_empty());
+        assert_eq!(empty.workspace(), 0);
+        // Multiple distinct valid library declarations and records in one module.
+        let mut multi = Spec::importer();
+        multi.names.push((LIB_IN, 2, 7, b"otherlib".to_vec()));
+        multi.attrs = vec![(IMPORT_LIBRARY, IMPORT), (IMPORT_LIBRARY, 2 << 48 | 0x9)];
+        assert_eq!(
+            check_buffers(&[bytes(&multi, Role::Main)]).unwrap(),
+            vec![
+                (0, Kind::ImportLibrary, b"library".to_vec()),
+                (0, Kind::ImportLibrary, b"otherlib".to_vec()),
+            ]
         );
     }
 }

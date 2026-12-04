@@ -209,20 +209,31 @@ fn link(a: &Spec, addends: &[i64]) -> Result<(u64, usize, Resolution), Error> {
         bytes(&scope_only(), Role::Shared),
     ];
     let plan = checked(&buffers);
-    let target = plan.modules()[0].metadata().relocations()[0].target;
+    let targets: Vec<_> = plan
+        .modules()[0]
+        .metadata()
+        .relocations()
+        .iter()
+        .map(|r| r.target)
+        .collect();
     let image = plan
         .link_diagnostic(Limits::default())
         .map_err(|e| e.cause)?;
-    let mut word = [0xa5; 8];
-    image
-        .memory()
-        .read_exact(GuestVa(target), &mut word)
-        .unwrap();
-    let result = (
-        u64::from_le_bytes(word),
-        image.usage().patches,
-        image.bindings()[1],
-    );
+    let mut first = 0u64;
+    for (i, target) in targets.into_iter().enumerate() {
+        let mut word = [0xa5; 8];
+        image
+            .memory()
+            .read_exact(GuestVa(target), &mut word)
+            .unwrap();
+        let value = u64::from_le_bytes(word);
+        if i == 0 {
+            first = value;
+        } else {
+            assert_eq!(value, 0, "relocation {i} must also be zeroed");
+        }
+    }
+    let result = (first, image.usage().patches, image.bindings()[1]);
     image.close().unwrap();
     Ok(result)
 }

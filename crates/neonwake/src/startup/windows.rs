@@ -187,18 +187,13 @@ impl AttributeGate {
         match self {
             Self::NotEvaluated => 0,
             Self::Admitted => 1,
-            Self::Refused(e) => match e {
-                attributes::Error::UnsupportedTag => 2,
-                attributes::Error::ReservedBits => 3,
-                attributes::Error::UnsupportedFlags => 4,
-                attributes::Error::MissingLibrary => 5,
-                attributes::Error::DirectionConflict => 6,
-                attributes::Error::AmbiguousLibrary => 7,
-                attributes::Error::UnsupportedFamily => 8,
-                attributes::Error::Duplicate => 9,
-                attributes::Error::Limit => 10,
-                attributes::Error::Allocation => 11,
-            },
+            Self::Refused(e) => {
+                let index = Self::REFUSALS
+                    .iter()
+                    .position(|&candidate| candidate == e)
+                    .expect("all attributes::Error variants are in REFUSALS");
+                (index + 2) as u8
+            }
         }
     }
     fn from_code(code: u8) -> Option<Self> {
