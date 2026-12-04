@@ -538,7 +538,7 @@ The key holds the module part and the mesh lowering only: keying on the subgroup
 limits would compile identical modules twice. `ModuleCache::module` runs
 `check_mesh`, then `check_mesh_lowering`, and caches nothing for a refused request
 (see
-[SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-slice-1-native) for the
+[SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-native-and-paired) for the
 lowering and its slice-1 refusals).
 
 `check_mesh` first requires the request to match the stage:
