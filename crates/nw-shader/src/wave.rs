@@ -211,10 +211,7 @@ pub fn select(
         return Err(Rejection::Threads(threads));
     }
     let candidates: &[WaveLowering] = match stage {
-        Stage::Compute if wave_size == 64 => {
-            &[WaveLowering::Native { subgroup: 64 }, WaveLowering::Paired]
-        }
-        Stage::Compute => &[WaveLowering::Native { subgroup: 32 }],
+        Stage::Compute => workgroup_candidates(wave_size),
         Stage::Pixel => &[WaveLowering::QuadWave],
         Stage::Vertex => return Ok(WaveLowering::LaneWave),
         Stage::Geometry | Stage::Hull | Stage::Domain | Stage::Unknown => {
@@ -233,6 +230,17 @@ pub fn select(
         failed.push((candidate, constraints));
     }
     Err(Rejection::Device(failed))
+}
+
+/// The lowerings, in preference order, of a workgroup of guest waves of
+/// `wave_size` lanes (32 or 64), as compute and mesh workgroups run them:
+/// `Native` with the guest's size, then, for wave64, `Paired`.
+pub(crate) const fn workgroup_candidates(wave_size: u32) -> &'static [WaveLowering] {
+    if wave_size == 64 {
+        &[WaveLowering::Native { subgroup: 64 }, WaveLowering::Paired]
+    } else {
+        &[WaveLowering::Native { subgroup: 32 }]
+    }
 }
 
 /// The compute limits a host workgroup of `size` (`[S, waves, 1]`) exceeds.

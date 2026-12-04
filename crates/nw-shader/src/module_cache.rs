@@ -851,12 +851,10 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
 /// `T_max = waves * W` within 256 threads (contract §6).
 pub fn check_mesh_lowering(ngg: &NggModule, mesh: MeshLowering) -> Result<MeshShape, Error> {
     let lanes = ngg.wave.lanes();
-    let implemented = match mesh.wave {
-        WaveLowering::Native { subgroup } => subgroup == lanes,
-        WaveLowering::Paired => lanes == 64,
-        WaveLowering::QuadWave | WaveLowering::LaneWave => false,
-    };
-    if !implemented {
+    // `local_size` is the one statement of what is implemented: a lowering
+    // with no shape at one wave has none at any.
+    let one_wave = MeshLowering { waves: 1, ..mesh };
+    if one_wave.local_size(lanes).is_none() {
         return Err(Error::MeshLowering(mesh.wave));
     }
     if mesh.local_size(lanes).is_none() {

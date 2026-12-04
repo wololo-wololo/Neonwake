@@ -18,7 +18,9 @@
 //! ("Mesh lowering") records the design and its decisions;
 //! `docs/NGG_CONTRACT.md` §9 the guest contract it implements.
 
-use crate::wave::{DeviceWaves, Rejection, WaveLowering, stage_failures, stages};
+use crate::wave::{
+    DeviceWaves, Rejection, WaveLowering, stage_failures, stages, workgroup_candidates,
+};
 use nw_gpu::ngg::{NggModule, OutputPrimitive, Passthrough, ProvokingVertex};
 
 /// `s_sendmsg` GS_ALLOC_REQ: message ID 9, with no operation or stream
@@ -83,11 +85,10 @@ impl MeshLowering {
 ///
 /// O(1) time and memory.
 pub fn select_mesh(wave_size: u32, device: &DeviceWaves) -> Result<WaveLowering, Rejection> {
-    let candidates: &[WaveLowering] = match wave_size {
-        64 => &[WaveLowering::Native { subgroup: 64 }, WaveLowering::Paired],
-        32 => &[WaveLowering::Native { subgroup: 32 }],
-        _ => return Err(Rejection::GuestWave(wave_size)),
-    };
+    if !matches!(wave_size, 32 | 64) {
+        return Err(Rejection::GuestWave(wave_size));
+    }
+    let candidates = workgroup_candidates(wave_size);
     let mut failed = Vec::with_capacity(candidates.len());
     for &candidate in candidates {
         let constraints = stage_failures(candidate, stages::MESH, device);
