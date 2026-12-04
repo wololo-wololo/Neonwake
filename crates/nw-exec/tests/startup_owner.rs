@@ -737,6 +737,14 @@ fn code_limits_are_explicit_and_can_only_be_lowered() {
         },
     ] {
         assert_eq!(refusal(with(code)).cause, AdmitError::Code(Error::Limit));
+        // Limits are checked before any workspace is charged.
+        let mut profile = Profile::new(pool(POOL));
+        profile.code = code;
+        profile.workspace = 0;
+        assert_eq!(
+            refusal(StartupOwner::admit(fixture.image(), profile)).cause,
+            AdmitError::Code(Error::Limit)
+        );
     }
     // Exact limits admit; larger requests are clamped to the defaults.
     with(CodeLimits {
