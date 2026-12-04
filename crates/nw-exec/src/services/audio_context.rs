@@ -53,22 +53,25 @@ pub const MEMORY: u64 = 0x1000;
 pub const CONTEXT: u32 = 1;
 pub const USER: u32 = 2;
 pub const PORT: u32 = 3;
-/// Bytes in one granule in the port's format (S16 stereo): also the length
-/// of the PCM buffer the port attribute call names.
-pub const GRANULE_LEN: usize = (GRAIN * CHANNELS * 2) as usize;
+/// The recorded length of the PCM buffer the port attribute call names:
+/// one granule per push. With [`GRAIN`] frames of [`CHANNELS`] channels it
+/// leaves 2 bytes per sample, which is why the port's encoding is S16
+/// (inferred, not decoded; see [`format`]).
+pub const BUFFER_LEN: usize = 0x400;
 /// One granule of silence in the port's format: all zero.
-pub static SILENCE: [u8; GRANULE_LEN] = [0; GRANULE_LEN];
+pub static SILENCE: [u8; BUFFER_LEN] = [0; BUFFER_LEN];
 /// The port attribute entry naming the PCM buffer: its id, and its value
 /// size (the value is a 64-bit guest address of the buffer).
-const BUFFER_ATTR: (u32, u64) = (0, 8);
+const BUFFER_ID: u32 = 0;
+const BUFFER_SIZE: u64 = 8;
 /// The two optional port attribute entries, in their recorded order: each
 /// value is a 32-bit word whose meaning is not decoded.
-const WORD_ATTRS: [u32; 2] = [8, 4];
+const WORD_IDS: [u32; 2] = [8, 4];
 const WORD_SIZE: u64 = 4;
 /// The most port attribute entries one call admits: the buffer entry, then
 /// both word entries. The only other admitted count is 1 (the buffer
 /// entry alone).
-pub const PORT_ATTRS_MAX: u32 = 1 + WORD_ATTRS.len() as u32;
+pub const PORT_ATTRS_MAX: u32 = 1 + WORD_IDS.len() as u32;
 
 /// The 32-bit little-endian words `w` as `B = 4 * W` bytes.
 const fn le<const W: usize, const B: usize>(w: [u32; W]) -> [u8; B] {
@@ -104,10 +107,10 @@ pub(super) enum Stage {
 pub(super) struct Context {
     stage: Stage,
     /// The guest address of the port's PCM buffer (checked readable for
-    /// [`GRANULE_LEN`] bytes when set), which a push reads; `None` until
+    /// [`BUFFER_LEN`] bytes when set), which a push reads; `None` until
     /// the first port attribute call, so a push plays silence.
     buffer: Option<u64>,
-    /// The last values of the word attributes, in [`WORD_ATTRS`] order.
+    /// The last values of the word attributes, in [`WORD_IDS`] order.
     /// Stored as given and never interpreted: their meaning is not decoded.
     words: Option<[u32; 2]>,
 }
@@ -162,7 +165,7 @@ impl Context {
     pub(super) fn buffer(&self) -> Option<u64> {
         self.buffer
     }
-    /// The stored word attribute values, in [`WORD_ATTRS`] order. O(1).
+    /// The stored word attribute values, in [`WORD_IDS`] order. O(1).
     #[cfg(test)]
     pub(super) fn words(&self) -> Option<[u32; 2]> {
         self.words
@@ -207,14 +210,13 @@ pub(super) fn port_attributes(records: &[u8]) -> Option<(u64, Option<[u64; 2]>)>
     let (records, []) = records.as_chunks::<{ ATTR_LEN as usize }>() else {
         return None;
     };
-    let (id, size) = BUFFER_ATTR;
     match records {
-        [b] => Some((entry(b, id, size)?, None)),
+        [b] => Some((entry(b, BUFFER_ID, BUFFER_SIZE)?, None)),
         [b, x, y] => Some((
-            entry(b, id, size)?,
+            entry(b, BUFFER_ID, BUFFER_SIZE)?,
             Some([
-                entry(x, WORD_ATTRS[0], WORD_SIZE)?,
-                entry(y, WORD_ATTRS[1], WORD_SIZE)?,
+                entry(x, WORD_IDS[0], WORD_SIZE)?,
+                entry(y, WORD_IDS[1], WORD_SIZE)?,
             ]),
         )),
         _ => None,
@@ -233,10 +235,9 @@ pub(super) fn port_param(record: &[u8]) -> bool {
         && record[PORT_ZERO..].iter().all(|&b| b == 0)
 }
 /// The port's format: S16, [`CHANNELS`], [`GRAIN`] frames at the admitted
-/// rate. The sample encoding is inferred, not decoded: the PCM buffer a
-/// push plays is [`GRANULE_LEN`] bytes, which is 4 bytes per frame of
-/// [`GRAIN`] frames, and with [`CHANNELS`] channels that is 16 bits per
-/// sample. O(1).
+/// rate. The sample encoding is inferred, not decoded: the recorded PCM
+/// buffer is [`BUFFER_LEN`] bytes, 4 bytes per frame of [`GRAIN`] frames,
+/// and with [`CHANNELS`] channels that is 16 bits per sample. O(1).
 pub(super) fn format() -> Result<Format, Error> {
     Format::new(CHANNELS, Sample::S16, GRAIN, RATE).map_err(|_| Error::Host)
 }
@@ -269,7 +270,6 @@ mod tests {
             assert!(!port_param(&p), "byte {i}");
         }
         assert!(!port_param(&head[..0x3f]));
-        assert_eq!(format().unwrap().granule_bytes(), SILENCE.len());
     }
 
     #[test]
@@ -321,6 +321,9 @@ mod tests {
             // The word entries swapped, or a word entry first.
             [buffer, record(4, 0x20, 4), record(8, 0x30, 4)].concat(),
             [record(8, 0x20, 4), buffer, record(4, 0x30, 4)].concat(),
+            // One word id twice.
+            [buffer, record(8, 0x20, 4), record(8, 0x30, 4)].concat(),
+            [buffer, record(4, 0x20, 4), record(4, 0x30, 4)].concat(),
             // A word entry of another size.
             [buffer, record(8, 0x20, 8), record(4, 0x30, 4)].concat(),
         ] {
@@ -350,7 +353,17 @@ mod tests {
         assert_eq!((c.buffer(), c.words()), (Some(0x20), Some([1, 2])));
         c.set_port(0x30, Some([3, 4])).unwrap();
         assert_eq!((c.buffer(), c.words()), (Some(0x30), Some([3, 4])));
-        assert_eq!(GRANULE_LEN, 0x400);
+    }
+
+    /// The recorded buffer length is exactly one granule of the port's
+    /// format, which is only true with 16-bit samples: the S16 inference.
+    #[test]
+    fn the_recorded_buffer_is_one_s16_stereo_granule() {
+        let format = format().unwrap();
+        assert_eq!((format.sample(), format.channels()), (Sample::S16, 2));
+        assert_eq!(format.granule_bytes(), BUFFER_LEN);
+        let samples = (format.granule() * format.channels()) as usize;
+        assert_eq!(BUFFER_LEN / samples, 2, "2 bytes per sample");
     }
 
     #[test]

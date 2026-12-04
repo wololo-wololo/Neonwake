@@ -7,7 +7,7 @@
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
 use super::audio_context::{
-    self as context, ATTRS_LEN, CONTEXT, GRANULE_LEN, MEMORY, PARAM_LEN, PORT, PORT_ATTRS_MAX,
+    self as context, ATTRS_LEN, BUFFER_LEN, CONTEXT, MEMORY, PARAM_LEN, PORT, PORT_ATTRS_MAX,
     PORT_PARAM_LEN, PUSH_ARG, SILENCE, Stage, USER, USER_KIND, require,
 };
 use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sink, Waiter};
@@ -1030,7 +1030,7 @@ impl Dispatcher {
                     let Some(at) = audio.context.buffer() else {
                         return Ok((port, false));
                     };
-                    audio.scratch.resize(GRANULE_LEN, 0);
+                    audio.scratch.resize(BUFFER_LEN, 0);
                     read_in(access, at, &mut audio.scratch)?;
                     Ok((port, true))
                 })?;
@@ -1474,11 +1474,14 @@ fn audio_context_call<P: MemoryPort>(
             ctx.step(Stage::Created, Stage::Attributed).map(|()| Ok(0))
         }
         // Everything is read and checked before anything is stored, so a
-        // refused call changes nothing.
+        // refused call changes nothing; `set_port` refuses a call before
+        // the port exists.
         Service::AudioCtxPortSetAttributes => {
-            ctx.at_port()?;
+            // The count only bounds the read; `port_attributes` admits
+            // exactly the recorded lists (1 or 3 entries).
             let count = int(args, 2)?;
-            require(int(args, 0)? == i64::from(PORT) && (count == 1 || count == 3))?;
+            let bounded = (1..=i64::from(PORT_ATTRS_MAX)).contains(&count);
+            require(int(args, 0)? == i64::from(PORT) && bounded)?;
             let mut records = [0; (context::ATTR_LEN * PORT_ATTRS_MAX) as usize];
             let records = &mut records[..count as usize * context::ATTR_LEN as usize];
             read_in(access, int(args, 1)? as u64, records)?;
@@ -1489,7 +1492,7 @@ fn audio_context_call<P: MemoryPort>(
             let buffer = u64::from_le_bytes(buffer);
             // Checked now so a bad address stops at the call that names it;
             // the push checks it again when it reads.
-            require(checked(access.check(GuestVa(buffer), GRANULE_LEN, false))?.is_ok())?;
+            require(checked(access.check(GuestVa(buffer), BUFFER_LEN, false))?.is_ok())?;
             let words = match words_at {
                 None => None,
                 Some(at) => {

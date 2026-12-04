@@ -54,6 +54,7 @@ const PCM_PTR: u64 = BUF + 0x480;
 const WORD_A: u64 = BUF + 0x490;
 const WORD_B: u64 = BUF + 0x4a0;
 const PCM: u64 = BUF + 0x3000;
+const PCM2: u64 = BUF + 0x3400;
 const BACKENDS: [Backend; 2] = [Backend::Model, Backend::Host];
 /// Stereo S16, 256 frames: 1 KiB per granule.
 const GRANULE: usize = 256 * 2 * 2;
@@ -716,9 +717,8 @@ fn a_push_plays_the_named_buffer_read_at_push_time() {
     }
 }
 
-/// A read-only buffer is a valid source (it is only read), and the two
-/// words are stored as given, any value, never interpreted; a call with
-/// the buffer entry alone keeps them.
+/// The two words are stored as given, any value, never interpreted; a
+/// call with the buffer entry alone replaces the buffer and keeps them.
 #[test]
 fn port_attribute_words_are_stored_uninterpreted() {
     for backend in BACKENDS {
@@ -730,15 +730,16 @@ fn port_attribute_words_are_stored_uninterpreted() {
             let (ctx, port) = (r[1] as u64, r[3] as u64);
             let entries = port_entries(g, PCM, Some([0, 0x8000_0001]));
             let first = set_port(g, port, &entries)?;
-            let entries = port_entries(g, ROM, None);
+            put(g, PCM2, &pattern(1));
+            let entries = port_entries(g, PCM2, None);
             let second = set_port(g, port, &entries)?;
             Ok::<_, Error>([first, second, g.raw(PUSH, &[ctx, 1])?])
         });
         assert_eq!(r, Ok([0; 3]));
         let context = &d.dispatcher.audio.as_ref().unwrap().context;
         assert_eq!(context.words(), Some([0, 0x8000_0001]));
-        assert_eq!(context.buffer(), Some(ROM));
-        assert_eq!(device.lock().unwrap().granules, [vec![0; GRANULE]]);
+        assert_eq!(context.buffer(), Some(PCM2));
+        assert_eq!(device.lock().unwrap().granules, [pattern(1)]);
     }
 }
 
@@ -758,11 +759,13 @@ enum BadAttr {
     PointerFault,
     /// The named PCM buffer at this address.
     Buffer(u64),
-    WordFault,
+    /// The value address of the word entry at this byte offset faults.
+    WordFault(usize),
 }
 
-/// Every other port attribute call stops the session as unsupported, and
-/// a stopped call queues nothing.
+/// Every other port attribute call stops the session as unsupported. A
+/// stopped call queues nothing and stores nothing: the buffer and words
+/// an earlier admitted call stored are unchanged.
 #[test]
 fn any_other_port_attribute_call_stops_the_session() {
     let mut cases = vec![
@@ -779,7 +782,8 @@ fn any_other_port_attribute_call_stops_the_session() {
         BadAttr::Buffer(0),
         // Runs past the end of its mapping.
         BadAttr::Buffer(DATA + 4096 - 16),
-        BadAttr::WordFault,
+        BadAttr::WordFault(0x18),
+        BadAttr::WordFault(0x30),
     ];
     // Each entry's id and value size bytes.
     cases.extend(
@@ -797,6 +801,9 @@ fn any_other_port_attribute_call_stops_the_session() {
                     return set_port(g, u64::from(PORT), &entries);
                 }
                 let port = sequence(g, Bad::None, 0)?[3] as u64;
+                // An admitted call first, whose stored state must survive.
+                let entries = port_entries(g, PCM2, Some([7, 9]));
+                assert_eq!(set_port(g, port, &entries)?, 0);
                 let pcm = match bad {
                     BadAttr::Buffer(at) => at,
                     _ => PCM,
@@ -810,7 +817,7 @@ fn any_other_port_attribute_call_stops_the_session() {
                     BadAttr::Byte(i) => entries[i] ^= 1,
                     BadAttr::EntriesFault => at = HOLE,
                     BadAttr::PointerFault => entries[8..16].copy_from_slice(&hole),
-                    BadAttr::WordFault => entries[0x38..0x40].copy_from_slice(&hole),
+                    BadAttr::WordFault(e) => entries[e + 8..e + 16].copy_from_slice(&hole),
                     _ => {}
                 }
                 // A fourth admissible-looking entry, for the count of 4.
@@ -818,9 +825,19 @@ fn any_other_port_attribute_call_stops_the_session() {
                 put(g, PORT_ENTRIES, &entries);
                 g.raw(PORT_ATTRS, &[handle, at, count])
             };
-            let error = stopped(&device, body, backend);
-            assert_eq!(error, Error::UnsupportedProfile, "{bad:?}");
+            let mut d = audio_driver(Some(&device), 1, backend);
+            let guest = d.guests(1).pop().unwrap();
+            let worker = d.spawn(guest, body);
+            assert_eq!(d.run(1), Err(Error::UnsupportedProfile), "{bad:?}");
+            assert_eq!(worker.join().unwrap(), Err(Error::Closed), "{bad:?}");
             assert!(device.lock().unwrap().granules.is_empty(), "{bad:?}");
+            let context = &d.dispatcher.audio.as_ref().unwrap().context;
+            let stored = (context.buffer(), context.words());
+            let earlier = match bad {
+                BadAttr::Early => (None, None),
+                _ => (Some(PCM2), Some([7, 9])),
+            };
+            assert_eq!(stored, earlier, "{bad:?}");
         }
     }
 }

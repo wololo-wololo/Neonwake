@@ -278,20 +278,25 @@ except the port-state answer below.
   device thread). Before any buffer is named, a push plays one granule of
   silence, as before (enforced by
   `the_recorded_context_sequence_reaches_the_tick_and_pushes_silence`).
-- Decision: the buffer is S16 stereo, inferred, not decoded, because it
-  is 1 KiB, that is 4 bytes for each of the 256 frames of a granule, and
-  the port record names 2 channels, so a sample is 16 bits, and S16 is
-  the one admitted 16-bit encoding (enforced by
-  `port_attributes_replace_the_buffer_and_keep_absent_words`, which pins
-  the 1 KiB, and the format assertion of the push test).
+- Decision: the buffer is S16 stereo, inferred, not decoded, because its
+  recorded length (`BUFFER_LEN`, 1 KiB) is 4 bytes for each of the 256
+  frames of a granule, and the port record names 2 channels, so a sample
+  is 16 bits, and S16 is the one admitted 16-bit encoding (enforced by
+  `the_recorded_buffer_is_one_s16_stereo_granule`, which checks that the
+  port's format is exactly one recorded buffer per granule).
 - Decision: the buffer address persists until the next attribute call
   replaces it, so a push without a new call reads the same buffer again,
   because the call sets an attribute of the port rather than submitting
   one granule (enforced by the last push of
-  `a_push_plays_the_named_buffer_read_at_push_time`). The buffer is
-  checked readable when it is named, so a bad address stops at the call
-  that names it, and again at every push, so memory that stopped being
-  readable stops the session there instead of reading it.
+  `a_push_plays_the_named_buffer_read_at_push_time`).
+- Decision: the buffer is checked readable for 1 KiB when it is named,
+  because a bad address should stop the session at the call that names
+  it (enforced by the `Buffer` cases of
+  `any_other_port_attribute_call_stops_the_session`). The push reads it
+  through the same checked read, so memory that stopped being readable
+  would stop the session at the push rather than be read; the model
+  coordinator keeps guest mappings fixed for a session, so no test
+  revokes one.
 - Decision: the words with ids 8 and 4 are stored as given (any value)
   and never interpreted, because their meaning is not decoded; a call
   with the buffer entry alone keeps the last words (enforced by
@@ -303,20 +308,29 @@ except the port-state answer below.
   call creating the slot ports, so a slot handle names nothing the host
   created, and only the main port has a host stream (enforced by the
   `Handle` cases of `any_other_port_attribute_call_stops_the_session`).
+  The context handles are their own namespace: a port-style table handle
+  that happens to equal the context port handle, passed to a context
+  call, reaches the context port and never the port-style one, because
+  the guest passes only numbers and each family reads its own handles.
 - Decision: any other list stops the session: another count (only 1 and
   3 are recorded), id, value size or order, and a fault on the entries,
-  a value or the buffer, and nothing is stored before every check passes
+  a value or the buffer, and nothing is stored before every check passes,
+  so a refused call leaves an earlier call's buffer and words in place
   (enforced by `any_other_port_attribute_call_stops_the_session`, which
-  flips every id and value size byte, and by
-  `port_attributes_admit_exactly_the_recorded_entries`, which flips every
-  byte but the padding).
+  flips every id and value size byte and checks the stored state after
+  each stop, and by `port_attributes_admit_exactly_the_recorded_entries`,
+  which flips every byte but the padding).
 - Decision: the tick calls (port attributes, port state, advance, push)
   are each admitted any number of times, in any order, once the port
-  exists. The recorded advance and push run on different guest threads,
-  so their interleaving is not fixed, and none of the four changes the
-  sequence's state, so no order of them can reach a state the evidence
-  does not show. The attribute call changes only which buffer the next
-  push reads, and a push before any attribute call plays silence.
+  exists, because the recorded advance and push run on different guest
+  threads, so their interleaving is not fixed, and none of the four
+  changes the sequence's stage, so no order of them can reach a stage the
+  evidence does not show (enforced by
+  `a_push_plays_the_named_buffer_read_at_push_time`, which repeats all
+  four, and by `port_attribute_words_are_stored_uninterpreted`, which
+  makes two attribute calls in a row). The attribute call changes only
+  the stored buffer and words, and a push before any attribute call
+  plays silence.
 - Decision: advance is a no-op answering 0, because each push already
   submits its own granule, so there is nothing left for advance to move
   (enforced by the happy-path test; a wrong context stops,
