@@ -72,3 +72,69 @@ atomic mutex release/parking and reacquisition before their completion.
 The static/destroyed slot convention is researched from shadPS4's public
 [condition adapter](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/kernel/threads/condvar.cpp);
 its implementation is not copied.
+
+## Default reader/writer-lock lifecycle
+
+KernelRwlockInit creates an unlocked opaque eight-byte object with default
+attributes; KernelRwlockDestroy invalidates it with sentinel 1 and releases
+its registry entry. A zero static slot can be destroyed without allocating or
+writing. Both use the signed kernel-status bridge and preserve errno.
+Null slots return EINVAL, inaccessible slots return EFAULT, and unknown or
+destroyed handles return EINVAL. Init accepts only null attributes; nondefault
+attributes stop as an unsupported profile. Its optional name is checked with
+the existing 256-byte string bound.
+
+The registry admits at most 1,024 live objects (ENOMEM), with monotonically
+issued handles shared with the pthread adapter. Full output ranges are checked
+before writes, allocation or registry mutation. Reinitializing a live object
+is outside the supported contract; it cannot bypass the live-object cap.
+Lookup, insertion and removal cost O(log R), storage O(R), for R <= 1,024.
+Tests exercise 1, 64 and 1,024 live objects, cap refusal and capacity recovery,
+stale handles, neighboring bytes, invalid pointers and errno preservation.
+
+This slice deliberately admits no read/write acquisition, unlock, timed lock,
+or nondefault attributes. Such imports remain unsupported. Future acquisition
+support must use this same registry and implement ownership, contention and
+waiter retirement before it can be bound; an initialized object alone does not
+claim synchronization support.
+
+Contract references are the public [OpenOrbis kernel declarations](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/libkernel.h),
+[FreeBSD 11 rwlock lifecycle](https://github.com/freebsd/freebsd-src/blob/releng/11.0/lib/libthr/thread/thr_rwlock.c)
+and [shadPS4 registration/status wrappers](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/kernel/threads/rwlock.cpp).
+These establish the selected profile, not complete console ABI proof. No
+external implementation is copied.
+
+## Thread-attribute lifecycle and stack snapshots
+
+KernelThreadAttrInit/Destroy manage a separate registry of at most 1,024
+default attribute objects. They use checked eight-byte slots, monotonic
+handles and signed kernel status, preserving errno. Destruction clears a
+live slot to zero; zero, stale and wrong-kind handles return EINVAL. The
+shared lifecycle helper checks the entire output before changing either
+registry. Growth/cap/recovery tests cover each registry at 1/64/1,024 objects.
+
+KernelThreadAttrGet takes a thread handle and an initialized attribute slot.
+It copies the actual stack range and detached state of a pool-backed thread.
+The pool's start token and generation must still match; a retired or reused
+thread returns ESRCH. A plain attached participant without pool authority
+cannot supply a snapshot. Pool validation occurs before canonical service
+access, preserving the admission lock order. Copies retain values only, so a
+snapshot does not keep a thread, stack allocation or pool slot alive.
+
+KernelThreadAttrGetStack writes that snapshot's actual stack base and byte
+length, excluding guard gaps. Both eight-byte outputs are validated before
+either write. A default attribute object without a snapshot refuses this
+query instead of inventing a stack. Null output pointers return EINVAL;
+inaccessible outputs return EFAULT. The saved range is historical after its
+thread exits, as with a copied attribute object; it grants no memory access.
+
+These are explicit query subsets: affinity, scheduling policy, priority,
+attribute setters and attribute-based thread creation are not qualified.
+Their imports remain unsupported. The declarations and behavioral references
+are [OpenOrbis](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/libkernel.h)
+and [shadPS4 thread attributes](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/kernel/threads/pthread_attr.cpp).
+No external implementation is copied. Snapshot lookup costs O(log T + log A),
+with O(1) pool-token checking and fixed-size copies, for bounded live threads
+T and attribute objects A. Authored Machine tests check both canonical backends,
+aliases, actual pool ranges, refused defaults and unchanged first outputs when
+the second output is invalid; reused-slot tests reject old authorities.

@@ -17,11 +17,18 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_ATTRIBUTES: usize = 1024;
 const MAX_MUTEXES: usize = 1024;
 const MAX_CONDITIONS: usize = 1024;
+const MAX_RWLOCKS: usize = 1024;
+mod opaque;
+mod rwlock;
 const FIRST_ATTRIBUTE: u64 = 0x6fff_0000_0000;
 
 pub(super) struct Pthreads {
     attributes: BTreeMap<u64, u32>,
     conditions: BTreeSet<u64>,
+    // Every live rwlock is unlocked: no acquiring operation is admitted yet.
+    rwlocks: BTreeMap<u64, ()>,
+    // Default objects or snapshots of actual pool-backed thread attributes.
+    thread_attributes: BTreeMap<u64, Option<super::threads::Snapshot>>,
     next: u64,
     mutexes: BTreeMap<u64, Handle>,
 }
@@ -30,6 +37,8 @@ impl Pthreads {
         Self {
             attributes: BTreeMap::new(),
             conditions: BTreeSet::new(),
+            rwlocks: BTreeMap::new(),
+            thread_attributes: BTreeMap::new(),
             next: FIRST_ATTRIBUTE,
             mutexes: BTreeMap::new(),
         }

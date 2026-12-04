@@ -50,7 +50,11 @@ const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
 /// The services this catalog covers: files, sync, the POSIX and kernel
 /// files, queued reads, then the kernel sleep and event queues.
-const SERVICES: [Service; 63] = [
+const SERVICES: [Service; 67] = [
+    Service::KernelThreadAttrInit,
+    Service::KernelThreadAttrDestroy,
+    Service::KernelRwlockInit,
+    Service::KernelRwlockDestroy,
     Service::KernelSemaphoreCreate,
     Service::KernelSemaphoreWait,
     Service::KernelSemaphorePoll,
@@ -116,6 +120,10 @@ const SERVICES: [Service; 63] = [
     Service::PosixCondBroadcast,
 ];
 const NIDS: [&[u8]; SERVICES.len()] = [
+    b"nid-thinit-",
+    b"nid-thdel--",
+    b"nid-rwinit-",
+    b"nid-rwdel--",
     b"nid-smnew--",
     b"nid-smwait-",
     b"nid-smpoll-",
@@ -2833,3 +2841,6 @@ fn pthread_cond_broadcast_caps_static_initialization() {
 
 #[path = "dispatch_semaphore_tests.rs"]
 mod semaphore_tests;
+
+#[path = "dispatch_rwlock_tests.rs"]
+mod rwlock_tests;

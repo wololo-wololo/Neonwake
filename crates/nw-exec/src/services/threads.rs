@@ -55,6 +55,13 @@ pub(super) struct Pending {
     pub(super) joinable: bool,
 }
 
+/// Qualified attributes of a live pool-backed thread. No scheduling values are invented.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Snapshot {
+    pub(super) stack: nw_memory::ByteRange,
+    pub(super) detached: bool,
+}
+
 /// A live guest thread's provider state.
 struct Record {
     joinable: bool,
@@ -184,6 +191,25 @@ impl Threads {
         let thread = self.caller(participant)?;
         self.records.get_mut(&thread).ok_or(Error::Host)
     }
+    pub(super) fn snapshot(&self, raw: u64) -> Result<Result<Snapshot, Errno>, Error> {
+        let Some(handle) = Handle::from_raw(raw) else {
+            return Ok(Err(Errno::EINVAL));
+        };
+        let Some(record) = self.records.get(&handle).filter(|r| r.exit.is_none()) else {
+            return Ok(Err(Errno::ESRCH));
+        };
+        let resolver = record.tls.as_ref().ok_or(Error::UnsupportedProfile)?;
+        let stack = match resolver.stack() {
+            Ok(stack) => stack,
+            Err(Error::Tls(crate::tls::Error::StaleThread)) => return Ok(Err(Errno::ESRCH)),
+            Err(error) => return Err(error),
+        };
+        Ok(Ok(Snapshot {
+            stack,
+            detached: !record.joinable,
+        }))
+    }
+
     /// Whether `thread` is a live thread created or marked detached. O(log T).
     pub(super) fn detached(&self, thread: Handle) -> bool {
         self.records.get(&thread).is_some_and(|r| !r.joinable)

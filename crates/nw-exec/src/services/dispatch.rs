@@ -423,6 +423,19 @@ pub enum Service {
     KernelSemaphoreSignal,
     /// `(handle) -> kernel status`, wakes blocked calls with deletion status.
     KernelSemaphoreDelete,
+    /// `(rwlock slot out, attributes or null, name or null) -> signed kernel status`.
+    /// Only default (null) attributes are qualified.
+    KernelRwlockInit,
+    /// `(rwlock slot in/out) -> signed kernel status`.
+    KernelRwlockDestroy,
+    /// `(thread attribute slot out) -> kernel status`, creating default attributes.
+    KernelThreadAttrInit,
+    /// `(thread attribute slot in/out) -> kernel status`, clearing a live handle.
+    KernelThreadAttrDestroy,
+    /// `(thread, initialized attributes slot) -> kernel status`, snapshots a live pool thread.
+    KernelThreadAttrGet,
+    /// `(attributes slot, stack address out, size out) -> kernel status`, snapshot only.
+    KernelThreadAttrGetStack,
     // Offline network family (#138, `network.rs`): console result codes.
     /// `(state out) -> 0`, writing the disconnected state.
     NetStateGet,
@@ -645,7 +658,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 149] = [
+    pub const ALL: [Self; 155] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -795,6 +808,12 @@ impl Service {
         Self::KernelSemaphorePoll,
         Self::KernelSemaphoreSignal,
         Self::KernelSemaphoreDelete,
+        Self::KernelRwlockInit,
+        Self::KernelRwlockDestroy,
+        Self::KernelThreadAttrInit,
+        Self::KernelThreadAttrDestroy,
+        Self::KernelThreadAttrGet,
+        Self::KernelThreadAttrGetStack,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -930,6 +949,12 @@ impl Service {
                 | Self::KernelMutexLock
                 | Self::KernelMutexTrylock
                 | Self::KernelMutexUnlock
+                | Self::KernelRwlockInit
+                | Self::KernelRwlockDestroy
+                | Self::KernelThreadAttrInit
+                | Self::KernelThreadAttrDestroy
+                | Self::KernelThreadAttrGet
+                | Self::KernelThreadAttrGetStack
         )
     }
 
@@ -951,6 +976,12 @@ impl Service {
     /// It is the variant name, never a console identity. O(1).
     pub fn name(self) -> &'static str {
         match self {
+            Self::KernelThreadAttrGet => "KernelThreadAttrGet",
+            Self::KernelThreadAttrGetStack => "KernelThreadAttrGetStack",
+            Self::KernelThreadAttrInit => "KernelThreadAttrInit",
+            Self::KernelThreadAttrDestroy => "KernelThreadAttrDestroy",
+            Self::KernelRwlockInit => "KernelRwlockInit",
+            Self::KernelRwlockDestroy => "KernelRwlockDestroy",
             Self::KernelSemaphoreCreate => "KernelSemaphoreCreate",
             Self::KernelSemaphoreWait => "KernelSemaphoreWait",
             Self::KernelSemaphorePoll => "KernelSemaphorePoll",
@@ -1291,10 +1322,15 @@ impl Service {
             Self::PosixMutexLock | Self::PosixMutexUnlock | Self::PosixCondBroadcast => {
                 signature(&[U64], STATUS)
             }
+            Self::KernelThreadAttrGet => signature(&[U64, U64], STATUS),
+            Self::KernelThreadAttrGetStack => signature(&[U64, U64, U64], STATUS),
+            Self::KernelRwlockDestroy
+            | Self::KernelThreadAttrInit
+            | Self::KernelThreadAttrDestroy => signature(&[U64], STATUS),
             Self::KernelMutexAttrInit | Self::KernelMutexAttrDestroy => signature(&[U64], STATUS),
             Self::KernelMutexAttrSetType => signature(&[U64, I32], STATUS),
             Self::KernelMutexAttrGetType => signature(&[U64, U64], STATUS),
-            Self::KernelMutexInit => signature(
+            Self::KernelMutexInit | Self::KernelRwlockInit => signature(
                 &[
                     U64,
                     U64,
@@ -2588,6 +2624,17 @@ impl Dispatcher {
             }
             // Itanium C++ ABI: it never returns. No argument is read.
             Service::PureVirtualCall => return Err(Error::PureVirtualCall),
+            Service::KernelThreadAttrGet => {
+                // Pool identity is checked before taking canonical service access:
+                // thread admission takes the pool lock before canonical memory.
+                match self.sync.threads.snapshot(request.args[0])? {
+                    Err(errno) => Err(errno),
+                    Ok(snapshot) => coordinator.service(sealed, |access| {
+                        self.pthreads
+                            .thread_attribute_get(access, request.args[1], snapshot)
+                    })?,
+                }
+            }
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock
                 // before taking the pool lock (thread admission takes pool first).
@@ -2992,6 +3039,10 @@ impl Dispatcher {
             // allocator. A null table leaves the guest's own allocator selected.
             Service::SanitizerNewReplacements | Service::SanitizerMallocReplacements => Ok(Ok(0)),
             Service::HardwareEnhancedAvailable => Ok(Ok(0)),
+            Service::KernelThreadAttrGetStack => self.pthreads.thread_attribute_stack(access, int(&args,0)? as u64, int(&args,1)? as u64, int(&args,2)? as u64),
+            Service::KernelThreadAttrInit | Service::KernelThreadAttrDestroy => self.pthreads.thread_attribute(access, int(&args, 0)? as u64, service == Service::KernelThreadAttrInit),
+            Service::KernelRwlockInit => self.pthreads.rwlock_init(access, int(&args, 0)? as u64, int(&args, 1)? as u64),
+            Service::KernelRwlockDestroy => self.pthreads.rwlock_destroy(access, int(&args, 0)? as u64),
             Service::PosixCondBroadcast => self.pthreads.cond_broadcast(access, int(&args, 0)? as u64),
             Service::HeapTraceInfo => {
                 let (memory, mapping) = self.heap_trace.as_ref().ok_or(Error::UnsupportedProfile)?;
@@ -3348,7 +3399,7 @@ impl Dispatcher {
                 Ok(Ok(u64::from(code)))
             }
             // Answered before decoding in `serve`.
-            Service::KernelSemaphoreCreate | Service::KernelSemaphoreWait | Service::KernelSemaphorePoll
+            Service::KernelThreadAttrGet | Service::KernelSemaphoreCreate | Service::KernelSemaphoreWait | Service::KernelSemaphorePoll
             | Service::KernelSemaphoreSignal | Service::KernelSemaphoreDelete
             | Service::NetCallbackCheck | Service::NpCallbackCheck | Service::PureVirtualCall => {
                 Err(Error::Host)

@@ -504,6 +504,17 @@ impl ThreadPool {
         })
     }
 
+    /// Stack of this exact live start; released/reused or foreign tokens refuse.
+    pub(crate) fn live_stack(&self, identity: &ThreadIdentity) -> Result<ByteRange, Error> {
+        let slot = self
+            .live(identity.slot, identity.token)
+            .ok_or(Error::StaleThread)?;
+        if identity.generation != self.plan.generation() {
+            return Err(Error::StaleModule);
+        }
+        Ok(slot.stack)
+    }
+
     /// Address in a live thread's admitted static module, independent of guest
     /// DTV contents. Zero-sized modules and one-past addresses reject. O(1).
     pub(crate) fn static_address(

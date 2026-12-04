@@ -83,6 +83,12 @@ pub(crate) struct TlsResolver {
     identity: crate::tls::ThreadIdentity,
 }
 impl TlsResolver {
+    pub(crate) fn stack(&self) -> Result<ByteRange, Error> {
+        lock(&self.pool)
+            .live_stack(&self.identity)
+            .map_err(Error::from)
+    }
+
     pub(crate) fn address(&self, module: u64, offset: u64) -> Result<GuestVa, Error> {
         lock(&self.pool)
             .static_address(&self.identity, module, offset)

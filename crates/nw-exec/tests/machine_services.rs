@@ -1025,3 +1025,6 @@ mod native_admission {
 
 #[path = "machine_services/semaphore.rs"]
 mod semaphore;
+
+#[path = "machine_services/thread_attributes.rs"]
+mod thread_attributes;
