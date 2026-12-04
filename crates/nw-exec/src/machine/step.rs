@@ -223,22 +223,21 @@ pub(super) fn execute<P: MemoryPort>(
                 }
             }
         }
+        Op::Add if i.locked => {
+            let value = read(b, p, r)?;
+            let old = p.atomic(
+                access(r.tcb, a.address(&r.gpr, r.fs, r.gs)?, width, true)?,
+                width,
+                AtomicOp::Add(value),
+            )?;
+            let (_, flags) = arithmetic(r.flags, old, value, false, width, false);
+            next.flags = flags;
+        }
         Op::Nop => {}
         _ => {
             let old = read(a, p, r)?;
             let value = read(b, p, r)?;
             let (result, flags) = match i.op {
-                Op::Add if i.locked => {
-                    let old = p.atomic(
-                        access(r.tcb, a.address(&r.gpr, r.fs, r.gs)?, width, true)?,
-                        width,
-                        AtomicOp::Add(value),
-                    )?;
-                    let (_, flags) = arithmetic(r.flags, old, value, false, width, false);
-                    next.flags = flags;
-                    commit_scalar(r, &next);
-                    return Ok(event);
-                }
                 Op::Add | Op::Adc => arithmetic(
                     r.flags,
                     old,

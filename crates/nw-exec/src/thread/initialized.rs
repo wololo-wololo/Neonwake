@@ -103,12 +103,6 @@ impl<P: MemoryPort> GuestThread<P> {
             let mut execution = None;
             let mut returned = None;
             let result = (|| {
-                if let Some(span) = owned {
-                    let watch = init::SlotWatch::new(span).ok_or(Error::Limit)?;
-                    if self.participant.arm_watch(watch).is_some() {
-                        return Err(Error::Reentry);
-                    }
-                }
                 budget = budget.checked_sub(1).ok_or(Error::Limit)?;
                 let rsp = call_frame(self.entry.rsp.0)?;
                 if rsp
@@ -119,6 +113,12 @@ impl<P: MemoryPort> GuestThread<P> {
                 }
                 self.participant
                     .write(GuestVa(rsp), &RETURN_SENTINEL.0.to_le_bytes())?;
+                if let Some(span) = owned {
+                    let watch = init::SlotWatch::new(span).ok_or(Error::Limit)?;
+                    if self.participant.arm_watch(watch).is_some() {
+                        return Err(Error::Reentry);
+                    }
+                }
                 let entry = Entry {
                     pc: call.target,
                     rsp: GuestVa(rsp),

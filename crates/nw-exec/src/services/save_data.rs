@@ -340,16 +340,28 @@ impl SaveMemory {
         {
             return Err(Error::UnsupportedProfile);
         }
-        if data_at != 0 {
+        let data_write = if data_at != 0 {
             let mut range_record = [0u8; RANGE_LEN];
             access.read(GuestVa(data_at), &mut range_record)?;
             let (buffer, size, offset) = range(&range_record, slot.data.len())?;
             // An empty range copies nothing and touches no guest page.
             if size != 0 {
-                access.write(GuestVa(buffer), &slot.data[offset..offset + size])?;
+                access.check(GuestVa(buffer), size, true)?;
+                Some((buffer, offset, size))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        let param_write = slot.param.as_deref().filter(|_| param_at != 0);
+        if param_write.is_some() {
+            access.check(GuestVa(param_at), PARAM_LEN, true)?;
         }
-        if let Some(param) = slot.param.as_deref().filter(|_| param_at != 0) {
+        if let Some((buffer, offset, size)) = data_write {
+            access.write(GuestVa(buffer), &slot.data[offset..offset + size])?;
+        }
+        if let Some(param) = param_write {
             access.write(GuestVa(param_at), param)?;
         }
         Ok(0)

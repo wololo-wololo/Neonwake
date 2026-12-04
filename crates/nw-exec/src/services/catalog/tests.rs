@@ -440,9 +440,6 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
 fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
     // The build-time assertion, observable: dense ALL + NETWORK + SUPPORT
     // within Mask::BITS.
-    let support = Service::ALL.len() + Service::NETWORK.len();
-    assert!(fits(&Service::ALL, Mask::BITS));
-    assert!(fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS));
     let save_start = Service::ALL.len() + Service::NETWORK.len();
     let support = save_start + Service::SAVE_DATA.len();
     assert!(fits_from(&Service::SAVE_DATA, save_start, Mask::BITS));

@@ -1230,6 +1230,38 @@ fn a_dispatcher_not_built_by_the_owner_is_stale_even_on_its_coordinator() {
 }
 
 #[test]
+fn a_run_refused_by_request_bounds_or_entry_kind_consumes_nothing() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let mut owner = fixture.owner();
+    let kernel = Kernel::new(false);
+    let process = EntryRequest {
+        kind: nw_exec::tls::EntryKind::Process,
+        ..entry(owner.entry())
+    };
+    let d1 = dispatcher(&mut owner, &kernel);
+    assert_eq!(
+        execution(owner.run(d1, &process, RUN).unwrap_err()),
+        Error::UnsupportedProfile
+    );
+    let zero_steps = RunLimits {
+        steps_per_thread: 0,
+        ..RUN
+    };
+    let d2 = dispatcher(&mut owner, &kernel);
+    assert_eq!(
+        execution(owner.run(d2, &entry(owner.entry()), zero_steps).unwrap_err()),
+        Error::Limit
+    );
+    // Neither preflight refusal consumed the owner's single run.
+    let d3 = dispatcher(&mut owner, &kernel);
+    assert_eq!(
+        owner.run(d3, &entry(owner.entry()), RUN).unwrap().value,
+        (-9i64) as u64
+    );
+    owner.close().unwrap();
+}
+
+#[test]
 fn owner_workspace_is_charged_exactly_and_bounds_admission() {
     use nw_exec::{coordinator::ImportId, startup::ParameterRange};
     use std::mem::size_of;

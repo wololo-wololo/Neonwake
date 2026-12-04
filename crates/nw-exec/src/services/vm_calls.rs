@@ -230,8 +230,7 @@ pub(super) fn serve<P: MemoryPort + 'static>(
             // the change touches is refused rather than undone afterwards.
             let refused = match vm.audit(Some(&change)) {
                 Err(error) => Some(Error::Memory(error)),
-                Ok(Err(Refusal::Limit)) => Some(Error::Limit),
-                Ok(Err(_)) => Some(Error::UnsupportedProfile),
+                Ok(Err(refusal)) => Some(stop(refusal)),
                 Ok(Ok(())) => out.and_then(|(at, _)| {
                     match coordinator.service(sealed, |access| access.check(GuestVa(at), 8, true)) {
                         Err(error) => Some(error),

@@ -1,5 +1,5 @@
 use super::*;
-use nw_memory::Backend;
+use nw_memory::{Backend, ByteRange, Protection};
 
 /// One read-only code range above the authored 64 MiB cap, on the model
 /// backend: `from_ranges` keeps its old cap, the explicit limit admits it,

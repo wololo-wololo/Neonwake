@@ -279,12 +279,16 @@ pub fn parse_with(
 
     // Services and objects share one key space, so a repeated key above is a
     // duplicate whichever directive each line used.
-    let mut objects = reserve(keys.len())?;
+    let object_lines = keys
+        .iter()
+        .filter(|(_, kind, _)| matches!(kind, Kind::Object(_)))
+        .count();
+    let mut objects = reserve(object_lines)?;
     objects.extend(keys.iter().filter_map(|&(key, kind, _)| match kind {
         Kind::Object(object) => Some((key, object)),
         Kind::Service(_) => None,
     }));
-    let mut providers = reserve(keys.len() - objects.len())?;
+    let mut providers = reserve(keys.len() - object_lines)?;
     providers.extend(keys.iter().filter_map(|&(key, kind, _)| match kind {
         Kind::Service(service) => Some(service.provider(key)),
         Kind::Object(_) => None,

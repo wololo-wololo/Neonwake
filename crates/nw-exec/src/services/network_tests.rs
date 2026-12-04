@@ -632,6 +632,7 @@ fn authorization_requests_never_produce_a_code_or_token() {
         let neg = (-1i64) as u64;
         r.extend([
             g.call(Service::NpAuthCodeGet, &[code_id, p, 0, out]),
+            // `code_id` was already consumed above, so this returns INVALID_ARGUMENT.
             g.call(Service::NpAuthCodeGet, &[code_id, p, out, 0]),
             g.call(Service::NpAuthCodeGet, &[neg, p, out, out]),
             g.call(Service::NpAuthRequestPoll, &[neg, OUT]),
@@ -687,6 +688,7 @@ fn a_null_issuer_is_not_checked_but_a_null_code_is() {
     let (results, polled) = d.solo(|g| {
         let c = g.create_param(auth::REQUEST_PARAM_SIZE);
         let id = g.call(Service::NpAuthRequestCreate, &[c]).unwrap() as u64;
+        let id2 = g.call(Service::NpAuthRequestCreate, &[c]).unwrap() as u64;
         let p = g.param(auth::CODE_PARAM_SIZE, 1, &[ROM, ROM]);
         g.fill(OUT, 16);
         let r = [
@@ -694,15 +696,16 @@ fn a_null_issuer_is_not_checked_but_a_null_code_is() {
             g.call(Service::NpAuthRequestPoll, &[id, OUT + 8]),
             g.call(Service::NpAuthCodeGet, &[id, p, OUT, 0]),
             g.call(Service::NpAuthRequestPoll, &[id, OUT + 8]),
+            g.call(Service::NpAuthCodeGet, &[id2, p, OUT, HOLE]),
         ];
         (r, (g.bytes(OUT, 8), g.word32(OUT + 8)))
     });
     assert_eq!(
         results.map(Result::unwrap),
-        [code(auth::INVALID_ARGUMENT), code(auth::INVALID_ID), 0, 0]
+        [code(auth::INVALID_ARGUMENT), code(auth::INVALID_ID), 0, 0, 0]
     );
     assert_eq!(polled, (vec![FILL; 8], np::SIGNED_OUT));
-    assert_eq!(d.dispatcher.network_live(), (0, 0, 1));
+    assert_eq!(d.dispatcher.network_live(), (0, 0, 2));
 }
 
 /// Timeout coverage: no network call ever blocks or waits for time. Each
@@ -949,13 +952,7 @@ fn the_manifest_selects_network_services_by_name() {
         assert!(names.insert(service.name()), "{service:?}");
         assert_eq!(Service::from_name(service.name().as_bytes()), Some(service));
     }
-    assert_eq!(
-        names.len(),
-        Service::ALL.len()
-            + Service::NETWORK.len()
-            + Service::SAVE_DATA.len()
-            + Service::SUPPORT.len()
-    );
+    assert_eq!(names.len(), Service::each().count());
     let text = b"service NetStateGet net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";
     assert!(manifest::parse(text, 1 << 20).is_ok());
     let partial = b"service NetCallbackCheck net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";

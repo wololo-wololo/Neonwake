@@ -114,7 +114,7 @@ fn copy<P: MemoryPort>(
     if len == 0 {
         return Ok(());
     }
-    let mut buf = vec![0; CHUNK.min(len as usize)];
+    let mut buf = vec![0; len.min(CHUNK as u64) as usize];
     let backward = dst > src && dst - src < len;
     let mut done = 0;
     while done < len {
@@ -138,7 +138,7 @@ fn fill<P: MemoryPort>(
     if len == 0 {
         return Ok(());
     }
-    let buf = vec![byte; CHUNK.min(len as usize)];
+    let buf = vec![byte; len.min(CHUNK as u64) as usize];
     let mut done = 0;
     while done < len {
         let n = (len - done).min(CHUNK as u64);
@@ -230,7 +230,7 @@ fn find<P: MemoryPort>(
         }
         at += 1;
         if k == pattern.len() {
-            return Ok(haystack + at - m);
+            return offset(haystack, at - m);
         }
     }
 }
@@ -442,12 +442,19 @@ pub mod random {
 pub mod rtc {
     /// A null date or tick pointer where both sources agree on this code.
     pub const INVALID_POINTER: u32 = 0x80B5_0002;
+    /// Calendar year outside `[1, 9999]`.
     pub const INVALID_YEAR: u32 = 0x80B5_0008;
+    /// Calendar month outside `[1, 12]`.
     pub const INVALID_MONTH: u32 = 0x80B5_0009;
+    /// Calendar day outside `[1, days_in_month]`.
     pub const INVALID_DAY: u32 = 0x80B5_000A;
+    /// Hour outside `[0, 23]`.
     pub const INVALID_HOUR: u32 = 0x80B5_000B;
+    /// Minute outside `[0, 59]`.
     pub const INVALID_MINUTE: u32 = 0x80B5_000C;
+    /// Second outside `[0, 59]`.
     pub const INVALID_SECOND: u32 = 0x80B5_000D;
+    /// Microsecond outside `[0, 999_999]`.
     pub const INVALID_MICROSECOND: u32 = 0x80B5_000E;
     /// Ticks are microseconds since 0001-01-01T00:00:00 (proleptic
     /// Gregorian); this is the tick of 1970-01-01T00:00:00.

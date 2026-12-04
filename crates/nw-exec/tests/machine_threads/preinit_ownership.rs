@@ -528,3 +528,53 @@ fn each_delegated_owner_is_judged_on_its_own_span_and_call() {
         assert_eq!(log, 0x2a6);
     }
 }
+
+#[test]
+fn locked_add_on_preinit_slot_is_not_counted_as_consumed() {
+    let case = Case {
+        first: Owner {
+            slots: &[Err(0)],
+            walked: 0,
+        },
+        second: None,
+        snoop: false,
+    };
+    let mut bytes = image(&case);
+    // Replace CRT with `lock add qword ptr [rip + PREINIT], 0; ret` so it
+    // atomically accesses the slot without any non-atomic instruction load.
+    let mut atomic_crt = vec![0xf0, 0x48, 0x83, 0x05];
+    atomic_crt.extend(rel32(CRT + atomic_crt.len() + 5, PREINIT));
+    atomic_crt.push(0x00);
+    atomic_crt.push(0xc3);
+    place(&mut bytes, CRT, &atomic_crt);
+
+    let mut planned = None;
+    let s = setup_before_start(&bytes, false, 1, &[], |memory, pc| {
+        map_page(memory, GuestVa(pc.0 + PREINIT));
+        memory
+            .write_exact(GuestVa(pc.0 + PREINIT), &0u64.to_le_bytes())
+            .unwrap();
+        memory
+            .write_exact(
+                GuestVa(pc.0 + INIT_ARRAY),
+                &(pc.0 + INIT_ARRAY_TARGET as u64).to_le_bytes(),
+            )
+            .unwrap();
+        planned = Some(plan(memory, pc, &case));
+    });
+    let mut life = planned.unwrap();
+    let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+    let result = t
+        .run_initialized_reported(&s.machine, &mut life, [0; 6], 1_000)
+        .map(|exit| exit.result.unwrap().value);
+    let q = s.coordinator.quiesce(Duration::from_secs(3)).unwrap();
+    let sealed = s.coordinator.seal(q).map_err(|e| e.1).unwrap();
+    s.coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    let (_, execution) = failed_in(1, result, &life);
+    assert_eq!(execution.error, nw_exec::Error::PreinitUnconsumed);
+    assert_eq!(execution.phase, nw_exec::machine::Phase::EntryReturn);
+    assert_eq!(execution.steps, 2);
+    assert_eq!(execution.budget_used, 3);
+    assert_eq!(s.pool.lock().unwrap().running(), 0);
+    s.pool.lock().unwrap().close().unwrap();
+}

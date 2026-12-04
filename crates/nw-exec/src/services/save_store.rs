@@ -155,12 +155,23 @@ impl SaveStore {
     /// [`Load::Broken`] without reading it. A host error other than a missing
     /// file is returned as is.
     pub fn load(&self, user: u32, slot: u32) -> io::Result<Load> {
-        let mut file = match File::open(self.path(user, slot)) {
+        let path = self.path(user, slot);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => return Ok(Load::Broken),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Load::Absent),
+            Err(e) => return Err(e),
+        }
+        let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Load::Absent),
             Err(e) => return Err(e),
         };
-        let len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(Load::Broken);
+        }
+        let len = meta.len();
         let fixed = (HEADER + PARAM_LEN + CRC) as u64;
         if len <= fixed || len - fixed > MAX_DATA {
             return Ok(Load::Broken);
@@ -208,11 +219,15 @@ impl SaveStore {
         let target = self.path(user, slot);
         let temporary = target.with_extension("nwsm.tmp");
         {
-            // A stale temporary file from an earlier crash is replaced.
+            // A stale temporary file or symlink from an earlier crash is removed before creating new.
+            match fs::remove_file(&temporary) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             let mut file = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .open(&temporary)?;
             file.write_all(&header)?;
             file.write_all(param)?;

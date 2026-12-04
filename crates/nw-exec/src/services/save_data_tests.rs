@@ -240,6 +240,7 @@ impl Guest {
 }
 
 struct Driver {
+    memory: Memory,
     coordinator: Arc<Coordinator<ModelPort>>,
     dispatcher: Dispatcher,
     finished: Arc<AtomicUsize>,
@@ -256,8 +257,10 @@ impl Driver {
             outcome: Linkage::MissingProvider,
         });
         let bindings = check(&registry, imports.collect::<Vec<_>>().into_iter()).unwrap();
+        let mem = memory();
         let coordinator = Arc::new(
-            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap(),
+            Coordinator::start(ModelPort::new(mem.clone()), AddressMode::CheckedTranslated)
+                .unwrap(),
         );
         let mut dispatcher = Dispatcher::new(
             &registry,
@@ -278,6 +281,7 @@ impl Driver {
                 .unwrap();
         }
         Self {
+            memory: mem,
             coordinator,
             dispatcher,
             finished: Arc::new(AtomicUsize::new(0)),
@@ -622,7 +626,7 @@ fn without_a_store_no_setup_succeeds() {
 #[test]
 fn faulting_records_and_buffers_end_the_session_without_state() {
     type Case = fn(&mut Guest) -> Result<i64, Error>;
-    let cases: [(&str, Case, (bool, usize)); 8] = [
+    let cases: [(&str, Case, (bool, usize)); 10] = [
         (
             "setup record",
             |g| g.call(Service::SaveDataMemorySetup, &[HOLE, RESULT]),
@@ -688,6 +692,27 @@ fn faulting_records_and_buffers_end_the_session_without_state() {
             },
             (true, 1),
         ),
+        // Valid data buffer + faulting param destination checks param before
+        // writing data, so Error::Memory is reported cleanly.
+        (
+            "get param destination",
+            |g| {
+                g.put(PARAM_IN, &param_record(b'a', 1, 0));
+                g.setup(OPTION_SET_PARAM, 0, 64, PARAM_IN, 0).unwrap();
+                g.put(BUF, &[0x5a; 8]);
+                g.range(0, BUF, 8, 0);
+                g.get(0, 0, RANGES, ROM, 0)
+            },
+            (true, 1),
+        ),
+        (
+            "set param source",
+            |g| {
+                g.setup(OPTION_SET_PARAM, 0, 64, 0, 0).unwrap();
+                g.set(0, 0, 0, 0, HOLE, 0)
+            },
+            (true, 1),
+        ),
     ];
     for (name, case, live) in cases {
         let profile = Profile::new();
@@ -700,7 +725,27 @@ fn faulting_records_and_buffers_end_the_session_without_state() {
         assert_eq!(result, Err(Error::Closed), "{name}");
         assert_eq!(d.dispatcher.save_data_live(), live, "{name}");
         assert_eq!(stored(&profile, 0, 0), Load::Absent, "{name}");
+        if name == "get param destination" {
+            let mut buf = [0u8; 8];
+            d.memory.read_exact(GuestVa(BUF), &mut buf).unwrap();
+            assert_eq!(buf, [0x5a; 8]);
+        }
     }
+}
+
+#[test]
+fn empty_range_get_and_set_touch_no_guest_page() {
+    let profile = Profile::new();
+    let mut d = Driver::new(Some(profile.path()));
+    let (get_r, set_r) = d.solo(|g| {
+        g.init().unwrap();
+        g.setup(0, 0, 64, 0, 0).unwrap();
+        g.range(0, HOLE, 0, 0);
+        let gr = g.get(0, 0, RANGES, 0, 0);
+        let sr = g.set(0, 0, RANGES, 1, 0, 0);
+        (gr, sr)
+    });
+    assert_eq!((get_r, set_r), (Ok(0), Ok(0)));
 }
 
 #[test]

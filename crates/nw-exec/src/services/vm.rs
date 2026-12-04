@@ -610,9 +610,14 @@ impl Vm {
     /// k(log A + log B)) for M mappings, N areas, A allocations, k inserted
     /// areas and B backings.
     pub fn audit(&self, change: Option<&Change>) -> Result<Refused<()>, nw_memory::Error> {
-        let table = self
+        let table = match self
             .memory
-            .snapshot_mappings(nw_memory::MAX_CPU_EPOCH_MAPPINGS)?;
+            .snapshot_mappings(nw_memory::MAX_CPU_EPOCH_MAPPINGS)
+        {
+            Ok(table) => table,
+            Err(nw_memory::Error::Busy) => return Ok(Err(Refusal::Busy)),
+            Err(error) => return Err(error),
+        };
         let (arena, end) = (self.config.arena.0, self.arena_end());
         let mut found = 0;
         for entry in table.entries() {
