@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::errno::Bridge;
 use nw_loader::container::{
     binding::Resolution,
     sparse::{
@@ -498,4 +499,14 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
         build(&Service::ALL[..10], false),
         Err(Error::Ownership)
     ));
+    // The POSIX and kernel file bridges are separate families: a library
+    // that supplies only one convention is complete.
+    for bridge in [Bridge::Posix, Bridge::Status] {
+        let members: Vec<_> = Service::ALL
+            .into_iter()
+            .filter(|s| s.file_bridge().is_some_and(|(_, b)| b == bridge))
+            .collect();
+        assert_eq!(members.len(), 5);
+        assert!(build(&members, false).is_ok(), "{bridge:?} alone");
+    }
 }
