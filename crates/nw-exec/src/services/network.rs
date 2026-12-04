@@ -49,7 +49,7 @@ pub mod net {
 }
 /// Online-identity results.
 pub mod np {
-    /// A null pointer, negative user id, or invalid request id.
+    /// A null pointer, user id `-1`, or a request that cannot take the call.
     pub const INVALID_ARGUMENT: u32 = 0x8055_0003;
     /// No online account is signed in.
     pub const SIGNED_OUT: u32 = 0x8055_0006;
@@ -61,7 +61,7 @@ pub mod np {
     pub const REQUEST_MAX: u32 = 0x8055_0013;
     /// No live online-identity request has this id.
     pub const REQUEST_NOT_FOUND: u32 = 0x8055_0014;
-    /// The request has not been consumed by a data call yet.
+    /// A poll of a request that has not finished: unused or aborted.
     pub const INVALID_ID: u32 = 0x8055_0015;
     /// The only account state offline.
     pub const STATE_SIGNED_OUT: u32 = 1;
@@ -72,7 +72,8 @@ pub mod np {
 }
 /// Authorization results. A signed-out console answers with [`np::SIGNED_OUT`].
 pub mod auth {
-    /// A null pointer, negative user id, or invalid request id.
+    /// A null pointer, user id `-1`, a request id of 0 or below, or a request
+    /// that cannot take the call.
     pub const INVALID_ARGUMENT: u32 = 0x8055_0301;
     /// A parameter structure whose size word does not match the expected size.
     pub const INVALID_SIZE: u32 = 0x8055_0302;
@@ -82,7 +83,8 @@ pub mod auth {
     pub const REQUEST_MAX: u32 = 0x8055_0305;
     /// No live authorization request has this id.
     pub const REQUEST_NOT_FOUND: u32 = 0x8055_0306;
-    /// The authorization request has not been consumed by a data call yet.
+    /// A poll of an authorization request that has not finished: unused or
+    /// aborted.
     pub const INVALID_ID: u32 = 0x8055_0307;
     /// The first authorization request id.
     pub const REQUEST_BASE: u32 = 0x1000_0001;
@@ -407,13 +409,13 @@ impl Network {
             }
             NpAuthCodeGet | NpAuthIdTokenGet => {
                 let (id, param, output) = (int(args, 0)?, address(args, 1)?, address(args, 2)?);
-                let null_output =
-                    output == 0 || (service == NpAuthCodeGet && address(args, 3)? == 0);
                 let size = match service {
                     NpAuthCodeGet => auth::CODE_PARAM_SIZE,
                     _ => auth::TOKEN_PARAM_SIZE,
                 };
-                if param == 0 || null_output {
+                // Only the parameter and the code or token output are checked.
+                // The issuer pointer is neither checked nor written offline.
+                if param == 0 || output == 0 {
                     auth::INVALID_ARGUMENT
                 } else if word(access, param)? != size {
                     auth::INVALID_SIZE
