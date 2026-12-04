@@ -1934,7 +1934,7 @@ register bits above it:
 | `InputOpen` | user id (i32), type (i32, only 0), index (i32, only 0), parameter record (u64, only null) | device handle (i64, 1 to `i32::MAX`) |
 | `InputClose` | handle (i32) | 0 |
 | `InputRead` | handle (i32), state (`Out`, 128 bytes) | 0 |
-| `InputInformation` | handle (i32), information (u64) | refused |
+| `InputInformation` | handle (i32), information (u64, never read or written) | EOPNOTSUPP |
 
 Outputs are non-null and checked before the provider runs, so a bad
 record is EFAULT and consumes no device sample. Decode and the write
@@ -1948,14 +1948,17 @@ requirement matrix holds the evidence). The splash call and three user
 calls run in the main thread's prologue, before its frame loop; the pad
 calls are initialization, one open per positive user id, a state read
 and a controller-information call at startup and on every frame, and
-close at shutdown. A site that ignores a result proves no error code, so
-every error of `SplashHide`, the user services, `InputInitialize` and
-`InputClose`, a bad record pointer included, is refused
-(`UnsupportedProfile` ends the session) instead of answered. The open
-and read sites branch on any error (a negative open skips that user, a
-non-zero read skips the frame), so those two answer the negated codes
-below. `InputInformation` is always refused, and an open of any other
-type, index or parameter record is refused. The private requirement
+close of every user slot at shutdown, a never-opened slot as -1. A site
+that ignores a result proves no error code, so every error of
+`SplashHide`, the user services and `InputInitialize`, a bad record
+pointer included, is refused (`UnsupportedProfile` ends the session)
+instead of answered. The open, read and information sites branch on any
+error (a negative open skips that user, a non-zero read skips the frame,
+a non-zero information answer keeps the title's defaults), and the
+shutdown close of a never-opened slot is part of every normal exit, so
+those four answer the negated codes below. `InputInformation` always
+answers EOPNOTSUPP, and an open of any other type, index or parameter
+record is refused. The private requirement
 matrix maps a console import to a service only with exact evidence; an
 unproven console record stays refused. No other UI or system-dialog
 operation is provided, so none can report success.
@@ -1967,8 +1970,9 @@ operation is provided, so none can report success.
 | `user_list` | a 16-byte record of the 4 profile user ids in login order; ENXIO before `user_init`, EOPNOTSUPP with fewer than 4 users (refused) |
 | `input_init` | 0; ENODEV without a host source, EALREADY when repeated (refused) |
 | `open(user)` | a device handle; ENXIO before `input_init`, EINVAL for a user outside the profile, EBUSY when that user's device is open, EAGAIN past `HANDLE_MAX` |
-| `close(handle)` | 0; EBADF if not open (refused) |
+| `close(handle)` | 0; EBADF if not open (-1, never opened or already closed) |
 | `read(handle)` | the 128-byte state record; EBADF if not open |
+| information | EOPNOTSUPP for every handle, before or after `input_init` |
 
 The state record is 128 zero bytes except byte `0x4c` (`CONNECTED_AT`),
 which is 1 (`CONNECTED`) while the source reports the device connected
@@ -2007,24 +2011,37 @@ sites prove.
   `reads_deliver_only_the_fixture_connection`,
   `pad_calls_deliver_only_the_connected_byte_on_both_backends` and
   `the_host_source_reports_connection_and_focus`).
-- **Decision: the controller-information call is always refused, because
-  the site reads a field of its record only after a 0 answer and then
-  calls a further device import, and neither that field nor that import
-  is proven; answering 0 would invent both, and a non-zero answer's code
-  would be invented. A first launch therefore stops at its first
-  information call until that record is decoded** (enforced by
-  `controller_information_is_refused` and
-  `controller_information_ends_the_session_on_both_backends`).
+- **Decision: the controller-information call always answers
+  EOPNOTSUPP and reads or writes no guest byte, because both of its
+  sites (startup and every frame) keep their defaults on any non-zero
+  answer, while a 0 answer would make the title trust an unproven record
+  and call a further device import that stays unbound. EOPNOTSUPP is the
+  input family's existing "outside the implemented subset" code (the
+  user list uses it for an unproven slot); ENODEV already means "no
+  host source" at initialization, so it would mislabel a connected pad.
+  The handle is not checked, so the answer never depends on it**
+  (enforced by `controller_information_answers_eopnotsupp_and_writes_nothing`,
+  `device_calls_before_initialization_answer_errors` and
+  `controller_information_answers_an_error_and_the_session_goes_on_on_both_backends`).
 - **Decision: an open with a type, index or parameter record other than
   0, 0 and null is refused, because only that shape is proven** (enforced
   by `an_unproven_open_shape_is_refused`).
-- **Decision: init and close errors are refused while open and read
-  errors are answered, because only the open and read sites are shown
-  branching on a failure** (enforced by
-  `without_a_source_input_initialization_is_refused`,
-  `a_repeated_input_initialization_is_refused`,
-  `closing_a_handle_that_is_not_open_is_refused` and
-  `device_calls_before_initialization_answer_open_and_read_but_refuse_close`).
+- **Decision: init errors are refused, because that site ignores its
+  answer and no init error happens on a normal launch** (enforced by
+  `without_a_source_input_initialization_is_refused` and
+  `a_repeated_input_initialization_is_refused`).
+- **Decision: a close of a handle that is not open, -1 included,
+  answers EBADF and leaves every open handle open, because the shutdown
+  site closes all four user slots with no sign check and ignores the
+  answer, so a never-opened slot's -1 reaches close on every normal
+  exit; refusing would end every normal session in a failure. EBADF is
+  the family's existing code for a handle that is not open (read
+  answers it too). A close of an open handle still answers 0 and frees
+  it** (enforced by `closing_a_handle_that_is_not_open_answers_ebadf`,
+  `device_calls_before_initialization_answer_errors`,
+  `pad_calls_deliver_only_the_connected_byte_on_both_backends` and
+  `controller_information_answers_an_error_and_the_session_goes_on_on_both_backends`,
+  whose guest code closes -1 with bits set above it).
 - **Decision: handles start at 1, are never reused, are one per profile
   user and never exceed `i32::MAX`, because a stale handle must not
   reach a reopened device and a negative open answer means "no device"
@@ -2058,8 +2075,9 @@ checked before allocation); building one is O(F) time and memory.
 
 - Only the shapes above are evidence-backed. No button, stick, trigger,
   timestamp or other state field is delivered, and the
-  controller-information call is refused, until their layouts are
-  proven.
+  controller-information call answers EOPNOTSUPP, until their layouts
+  are proven. The device import a site calls after a 0 information
+  answer stays unbound and refused.
 - Only XInput gamepads on Windows x86-64; no keyboard and mouse, motion,
   touch, light, vibration or other host. No window owns the focus flag
   yet, so the host source reports unfocused until one does (which will

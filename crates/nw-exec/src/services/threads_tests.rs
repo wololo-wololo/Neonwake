@@ -1911,12 +1911,33 @@ mod local {
         });
     }
 
+    /// Runs `script` in a fresh session that must end cleanly: every call
+    /// in it was answered and none ended the session.
+    fn answered(local: Local, script: impl FnOnce(&mut Guest) -> Result<(), End> + Send + 'static) {
+        let mut d = Driver::new(Limits::DEFAULT);
+        d.dispatcher.set_local(local);
+        let main = d.main(|g| script(g).map(|()| 0));
+        d.finish(main).unwrap();
+        d.close_clean();
+    }
+
+    /// -1 as the 32-bit handle of a never-opened slot, with and without
+    /// bits above it.
+    const MINUS_ONE: [u64; 2] = [u32::MAX as u64, u64::MAX];
+
     #[test]
-    fn device_calls_before_initialization_answer_open_and_read_but_refuse_close() {
-        refused(devices(Fixture::new(&[]).unwrap()), |g| {
+    fn device_calls_before_initialization_answer_errors() {
+        answered(devices(Fixture::new(&[]).unwrap()), |g| {
             assert_eq!(open(g, 0x52)?, err(Errno::ENXIO));
             assert_eq!(g.call(Service::InputRead, &[1, REC])?, err(Errno::EBADF));
-            g.call(Service::InputClose, &[1])
+            for handle in [1].into_iter().chain(MINUS_ONE) {
+                assert_eq!(g.call(Service::InputClose, &[handle])?, err(Errno::EBADF));
+            }
+            assert_eq!(
+                g.call(Service::InputInformation, &[1, REC])?,
+                err(Errno::EOPNOTSUPP)
+            );
+            Ok(())
         });
     }
 
@@ -1930,24 +1951,58 @@ mod local {
         }
     }
 
+    /// The shutdown shape: every slot is closed, never-opened ones as -1,
+    /// and a slot may be closed twice. Each close of a handle that is not
+    /// open answers EBADF, and the open devices stay usable.
     #[test]
-    fn closing_a_handle_that_is_not_open_is_refused() {
-        for handle in [1, 2, u32::MAX as u64] {
-            refused(devices(Fixture::new(&[]).unwrap()), move |g| {
-                assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
-                assert_eq!(open(g, 0x52)?, 1);
-                assert_eq!(g.call(Service::InputClose, &[1])?, 0);
-                g.call(Service::InputClose, &[handle])
-            });
-        }
+    fn closing_a_handle_that_is_not_open_answers_ebadf() {
+        answered(devices(Fixture::new(&[]).unwrap()), |g| {
+            assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
+            assert_eq!(open(g, 0x52)?, 1);
+            assert_eq!(open(g, 0x7000_0051)?, 2);
+            for handle in MINUS_ONE.into_iter().chain([3, 0]) {
+                assert_eq!(g.call(Service::InputClose, &[handle])?, err(Errno::EBADF));
+            }
+            assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
+            // The handle is a 32-bit int: these bits name handle 1.
+            let high = 0xffff_ffff_0000_0001;
+            assert_eq!(g.call(Service::InputClose, &[high])?, 0);
+            assert_eq!(g.call(Service::InputClose, &[1])?, err(Errno::EBADF));
+            // A failed close released nothing: handle 2 is still open.
+            assert_eq!(open(g, 0x7000_0051)?, err(Errno::EBUSY));
+            assert_eq!(g.call(Service::InputClose, &[2])?, 0);
+            Ok(())
+        });
     }
 
+    /// Every information call answers EOPNOTSUPP and touches no guest
+    /// byte, whatever its handle or record pointer; the device stays usable.
     #[test]
-    fn controller_information_is_refused() {
-        refused(devices(Fixture::new(&[]).unwrap()), |g| {
+    fn controller_information_answers_eopnotsupp_and_writes_nothing() {
+        answered(devices(Fixture::new(&[]).unwrap()), |g| {
             assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
-            let h = open(g, 0x52)?;
-            g.call(Service::InputInformation, &[h as u64, REC])
+            let h = open(g, 0x52)? as u64;
+            dirty(g)?;
+            for handle in [h, h | 0xffff_ffff_0000_0000, 2]
+                .into_iter()
+                .chain(MINUS_ONE)
+            {
+                for record in [REC, ROM, HOLE, 0] {
+                    assert_eq!(
+                        g.call(Service::InputInformation, &[handle, record])?,
+                        err(Errno::EOPNOTSUPP)
+                    );
+                }
+            }
+            assert_eq!(
+                bytes(g, STATE_LEN + 8)?,
+                [0xa5; STATE_LEN + 8],
+                "nothing written"
+            );
+            assert_eq!(g.call(Service::InputRead, &[h, REC])?, 0);
+            assert_eq!(connected(g)?, 0);
+            assert_eq!(g.call(Service::InputClose, &[h])?, 0);
+            Ok(())
         });
     }
 
@@ -1960,7 +2015,6 @@ mod local {
 
     #[test]
     fn device_calls_follow_their_decoded_shapes_and_handle_lifetimes() {
-        let mut d = Driver::new(Limits::DEFAULT);
         let fixture = Fixture::new(&[
             Step {
                 port: 2,
@@ -1977,8 +2031,7 @@ mod local {
             },
         ])
         .unwrap();
-        d.dispatcher.set_local(devices(fixture));
-        let main = d.main(|g| {
+        answered(devices(fixture), |g| {
             assert_eq!(open(g, 0x52)?, err(Errno::ENXIO));
             // Devices do not need the user family initialized.
             assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
@@ -2019,9 +2072,7 @@ mod local {
             assert_eq!(open(g, 0x52)?, 3);
             assert_eq!(g.call(Service::InputClose, &[2])?, 0);
             assert_eq!(g.call(Service::InputClose, &[3])?, 0);
-            Ok(0)
+            Ok(())
         });
-        d.finish(main).unwrap();
-        d.close_clean();
     }
 }

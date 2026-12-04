@@ -103,8 +103,9 @@ fn an_unproven_list_slot_ends_the_session_on_both_backends() {
 /// The device calls in the shape of the decoded sites: initialization,
 /// one open per user with type 0, index 0 and null parameters, a state
 /// read into a 128-byte record, then (optionally) the controller
-/// information call, then close. Argument bits above each 32-bit int are
-/// set, as a caller may leave them.
+/// information call, then the shutdown closes: the open handle, then the
+/// -1 of a never-opened slot. Argument bits above each 32-bit int are set,
+/// as a caller may leave them.
 mod pad {
     use super::*;
     use nw_exec::services::input::{CONNECTED, Controls, Fixture, NEUTRAL, Sample, Step};
@@ -124,6 +125,9 @@ mod pad {
     const RECORD: usize = 0x80;
     const FLAG: usize = 0x4c;
     const HIGH: u64 = 0xdead_beef_0000_0000;
+    /// FreeBSD EBADF (9) and EOPNOTSUPP (45), negated in 64-bit RAX.
+    const EBADF: u64 = -9i64 as u64;
+    const EOPNOTSUPP: u64 = -45i64 as u64;
 
     fn prologue(data: u64, information: bool) -> Code {
         let mut asm = Code::default();
@@ -151,8 +155,16 @@ mod pad {
         asm.emit(&[0x48, 0x89, 0xc7]); // mov rdi,rax
         asm.call(3);
         asm.save_rax(data + RESULTS + 24);
+        asm.imm(7, HIGH | u64::from(u32::MAX)); // -1: a never-opened slot
+        asm.call(3);
+        asm.save_rax(data + RESULTS + 40);
         asm.end();
         asm
+    }
+
+    /// The six saved results: init, open, read, close, information, close(-1).
+    fn results(s: &Setup) -> [u64; 6] {
+        std::array::from_fn(|i| s.word(RESULTS + 8 * i as u64))
     }
 
     fn local(steps: &[Step]) -> Local {
@@ -204,13 +216,14 @@ mod pad {
                 );
                 let mut dispatcher = s.dispatcher(&SERVICES, false);
                 dispatcher.set_local(local(steps));
-                assert_eq!(s.run(dispatcher, RUN), Ok(0), "native {native}");
+                assert_eq!(
+                    s.run(dispatcher, RUN),
+                    Ok(EBADF),
+                    "native {native}: the last RAX"
+                );
                 s.done(None);
-                let mut results = [0; 32];
-                s.read(RESULTS, &mut results);
-                let word =
-                    |i: usize| u64::from_le_bytes(results[i * 8..i * 8 + 8].try_into().unwrap());
-                assert_eq!([word(0), word(1), word(2), word(3)], [0, 1, 0, 0]);
+                let unset = u64::from_le_bytes([0xa5; 8]);
+                assert_eq!(results(&s), [0, 1, 0, 0, unset, EBADF]);
                 let mut state = [0; RECORD + 8];
                 s.read(STATE, &mut state);
                 assert_eq!(state[RECORD..], [0xa5; 8], "nothing past the record");
@@ -222,7 +235,7 @@ mod pad {
     }
 
     #[test]
-    fn controller_information_ends_the_session_on_both_backends() {
+    fn controller_information_answers_an_error_and_the_session_goes_on_on_both_backends() {
         for native in [false, true] {
             let s = Setup::new(
                 native,
@@ -233,16 +246,16 @@ mod pad {
             );
             let mut dispatcher = s.dispatcher(&SERVICES, false);
             dispatcher.set_local(local(&connected_at_first_read()));
-            let refused = Error::UnsupportedProfile;
-            assert_eq!(s.run(dispatcher, RUN), Err(refused), "native {native}");
-            s.done(Some(refused));
+            assert_eq!(
+                s.run(dispatcher, RUN),
+                Ok(EBADF),
+                "native {native}: the last RAX"
+            );
+            s.done(None);
             let mut info = [0; 16];
             s.read(INFO, &mut info);
-            assert_eq!(info, [0xa5; 16], "a refused call writes nothing");
-            let unset = u64::from_le_bytes([0xa5; 8]);
-            assert_eq!(s.word(RESULTS + 16), 0, "the read before it answered");
-            assert_eq!(s.word(RESULTS + 32), unset);
-            assert_eq!(s.word(RESULTS + 24), unset, "close never ran");
+            assert_eq!(info, [0xa5; 16], "the information call writes nothing");
+            assert_eq!(results(&s), [0, 1, 0, 0, EOPNOTSUPP, EBADF]);
         }
     }
 }

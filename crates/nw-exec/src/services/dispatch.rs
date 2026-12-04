@@ -112,14 +112,16 @@ pub enum Service {
     /// is refused. Errors (answered, the site skips the user):
     /// [`Local::open`].
     InputOpen,
-    /// `(handle) -> 0` (#136). Errors (refused): [`Local::close`].
+    /// `(handle) -> 0` (#136). Errors (answered, the shutdown site closes
+    /// never-opened slots and ignores the answer): [`Local::close`].
     InputClose,
     /// `(handle, state out, STATE_LEN bytes) -> 0` (#136). Errors
     /// (answered, the site skips the frame): [`Local::read`].
     InputRead,
-    /// `(handle, information out)` (#136): always refused before any byte
-    /// is touched, because neither the record nor the call the site makes
-    /// after a 0 answer is proven.
+    /// `(handle, information out)` (#136): always EOPNOTSUPP, and nothing
+    /// is read or written, because neither the record nor the call the
+    /// sites make after a 0 answer is proven. Both sites keep their
+    /// defaults on any non-zero answer.
     InputInformation,
     /// `() -> 0` (#136): the host shows no splash screen, so none remains
     /// after the call. Arguments are not read.
@@ -249,8 +251,9 @@ impl Service {
     /// Whether this service answers a decoded console call site whose error
     /// convention is unproven: every error, a bad-argument fault included,
     /// is then refused (`Error::UnsupportedProfile`) rather than answered
-    /// with an invented code. Success, where there is one, is 0. The open
-    /// and read sites branch on any failure, so those errors are answered.
+    /// with an invented code. Success, where there is one, is 0. The open,
+    /// read and information sites branch on any failure, and the close site
+    /// ignores its answer, so those errors are answered.
     fn refuses_errors(self) -> bool {
         matches!(
             self,
@@ -259,8 +262,6 @@ impl Service {
                 | Self::UserList
                 | Self::SplashHide
                 | Self::InputInitialize
-                | Self::InputClose
-                | Self::InputInformation
         )
     }
 
@@ -1137,7 +1138,8 @@ impl Dispatcher {
             },
             // A negative 32-bit handle widens past every handle: EBADF.
             Service::InputClose => Ok(self.local.close(int(&args, 0)? as u64)),
-            Service::InputInformation => Err(Error::UnsupportedProfile),
+            // The out pointer is a plain U64: it is never read or written.
+            Service::InputInformation => Ok(Err(Errno::EOPNOTSUPP)),
             Service::InputRead => {
                 match self.local.read(int(&args, 0)? as u64)? {
                     // Decode checked the record in this same service
