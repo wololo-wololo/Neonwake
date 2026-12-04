@@ -59,7 +59,7 @@ const COVERAGE: Coverage = Coverage {
 
 /// Calls `(import, first argument)` in order, saving each RAX, then writes a
 /// continuation marker that only a completed sequence reaches.
-fn program(calls: &[(u32, u64)]) -> impl FnOnce(u64, u64, u64) -> Code + '_ {
+fn program(calls: &[(u32, u64)]) -> impl FnMut(u64, u64, u64) -> Code + '_ {
     move |_, data, _| {
         let mut asm = Code::default();
         asm.begin();

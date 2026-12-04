@@ -33,6 +33,11 @@ const RUN: RunLimits = RunLimits {
 const IMPORT: u32 = 0x7100_0000;
 static NEXT: AtomicU64 = AtomicU64::new(0x0000_0040_0000_0000);
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+const SETUP_ATTEMPTS: usize = 8;
+
+fn next_base() -> u64 {
+    NEXT.fetch_add(0x1000000, Ordering::Relaxed)
+}
 
 #[derive(Default)]
 struct Code(Vec<u8>);
@@ -89,10 +94,32 @@ impl Setup {
         slots: usize,
         imports: usize,
         initial: &[u8],
-        code: impl FnOnce(u64, u64, u64) -> Code,
+        code: impl FnMut(u64, u64, u64) -> Code,
     ) -> Self {
-        let base = NEXT.fetch_add(0x1000000, Ordering::Relaxed);
-        Self::new_at(native, slots, imports, initial, base, code)
+        Self::new_from(native, slots, imports, initial, next_base, code)
+    }
+
+    // Fixture address selection is not an OS reservation. Only a fully retired
+    // native startup conflict may select another base, before any guest runs.
+    // Rebuild address-dependent authored code; never retry a running session.
+    fn new_from(
+        native: bool,
+        slots: usize,
+        imports: usize,
+        initial: &[u8],
+        mut base: impl FnMut() -> u64,
+        mut code: impl FnMut(u64, u64, u64) -> Code,
+    ) -> Self {
+        for attempt in 1..=SETUP_ATTEMPTS {
+            match Self::try_new_at(native, slots, imports, initial, base(), &mut code) {
+                Ok(setup) => return setup,
+                Err(error) => assert!(
+                    attempt < SETUP_ATTEMPTS,
+                    "fixture native admission exhausted {SETUP_ATTEMPTS} attempts: {error:?}"
+                ),
+            }
+        }
+        unreachable!("bounded attempts either admit or fail")
     }
 
     fn new_at(
@@ -103,6 +130,17 @@ impl Setup {
         base: u64,
         code: impl FnOnce(u64, u64, u64) -> Code,
     ) -> Self {
+        Self::try_new_at(native, slots, imports, initial, base, code).unwrap()
+    }
+
+    fn try_new_at(
+        native: bool,
+        slots: usize,
+        imports: usize,
+        initial: &[u8],
+        base: u64,
+        code: impl FnOnce(u64, u64, u64) -> Code,
+    ) -> Result<Self, Error> {
         let data = base + PAGE;
         let alias = data + PAGE;
         let code = code(base, data, alias).0;
@@ -170,15 +208,40 @@ impl Setup {
                 AddressMode::CheckedTranslated,
             )
         };
-        Self {
+        let coordinator = match Coordinator::start(port, mode) {
+            Ok(coordinator) => coordinator,
+            Err(error) => {
+                let failure = memory.take_native_failure();
+                assert_eq!(pool.running(), 0);
+                drop(machine);
+                drop(pool);
+                // Construction rollback must have released every lease and
+                // table pin. An activation failure retains them deliberately:
+                // shutdown then fails, so this must not hide that failure.
+                let retired = memory.shutdown();
+                let conflict = cfg!(windows)
+                    && native
+                    && error == Error::Memory(nw_memory::Error::Host(487))
+                    && failure.as_ref().is_some_and(|f| {
+                        f.primary.raw_os_error() == Some(487) && f.cleanup.is_empty()
+                    })
+                    && retired.is_ok();
+                assert!(
+                    conflict,
+                    "fixture startup failed: {error:?}; native: {failure:?}; retirement: {retired:?}"
+                );
+                return Err(error);
+            }
+        };
+        Ok(Self {
             memory,
             initial_data,
             machine,
-            coordinator: Coordinator::start(port, mode).unwrap(),
+            coordinator,
             pool: Arc::new(Mutex::new(pool)),
             base,
             kernel: Kernel::new(false),
-        }
+        })
     }
 
     fn dispatcher(&self, services: &[Service], trap: bool) -> Dispatcher {
@@ -792,3 +855,162 @@ mod thread_hook;
 mod first_launch;
 #[path = "machine_services/sleep_equeue.rs"]
 mod sleep_equeue;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod native_admission {
+    use super::*;
+    use nw_host::{Backing, native::NativeSpace, native::Region};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    // Hold actual foreign mappings where each fixture would place its pool.
+    // A code/data reservation precedes that collision, exercising rollback.
+    fn occupied(count: usize) -> (Vec<u64>, NativeSpace) {
+        let backing = Backing::new(65536).unwrap();
+        for _ in 0..SETUP_ATTEMPTS {
+            let bases: Vec<_> = (0..count).map(|_| next_base()).collect();
+            let regions = bases
+                .iter()
+                .map(|&base| Region {
+                    address: (base + 0x100000) as usize,
+                    len: 65536,
+                    offset: 0,
+                    backing: backing.clone(),
+                    protection: nw_host::Protection::ReadWrite,
+                })
+                .collect();
+            match NativeSpace::new(regions) {
+                Ok(mut space) => {
+                    space.set_active(true).unwrap();
+                    space
+                        .write((bases[0] + 0x100000) as usize, &[0x5a])
+                        .unwrap();
+                    return (bases, space);
+                }
+                Err(failure) => {
+                    assert_eq!(failure.primary.raw_os_error(), Some(487));
+                    assert!(failure.cleanup.is_empty(), "{failure:?}");
+                }
+            }
+        }
+        panic!("could not reserve fixture collision sentinels")
+    }
+
+    fn check_foreign_and_rollback(bases: &[u64], foreign: &NativeSpace) {
+        let backing = Backing::new(65536).unwrap();
+        for &base in bases {
+            let mut byte = [0];
+            foreign.read((base + 0x100000) as usize, &mut byte).unwrap();
+            assert_eq!(byte, [0x5a], "foreign bytes changed");
+            NativeSpace::new(vec![Region {
+                address: base as usize,
+                len: 65536,
+                offset: 0,
+                backing: backing.clone(),
+                protection: nw_host::Protection::Read,
+            }])
+            .unwrap()
+            .close()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn occupied_native_startup_rebuilds_before_any_guest_execution() {
+        for conflicts in [1, 2, 4] {
+            let (bases, foreign) = occupied(conflicts);
+            let mut candidates = bases.iter().copied();
+            let mut builds = 0;
+            let s = Setup::new_from(
+                true,
+                1,
+                0,
+                &0u64.to_le_bytes(),
+                || candidates.next().unwrap_or_else(next_base),
+                |_, data, _| {
+                    builds += 1;
+                    let mut code = Code::default();
+                    code.begin();
+                    code.imm(0, builds);
+                    code.save_rax(data);
+                    code.end();
+                    code
+                },
+            );
+            assert!(builds > conflicts as u64 && builds <= SETUP_ATTEMPTS as u64);
+            assert!(!bases.contains(&s.base));
+            assert_eq!(s.pool.lock().unwrap().running(), 0);
+            let mut participant = s.coordinator.enter().unwrap();
+            let mut initial = [0; 8];
+            participant
+                .read(GuestVa(s.base + PAGE), &mut initial)
+                .unwrap();
+            participant.exit();
+            assert_eq!(initial, [0; 8], "setup executed guest instructions");
+            check_foreign_and_rollback(&bases, &foreign);
+            assert_eq!(s.run(s.dispatcher(&[], false), RUN), Ok(builds));
+            assert_eq!(
+                s.word(0),
+                builds,
+                "rebuilt code used the final data address"
+            );
+            s.done(None);
+            foreign.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn native_startup_conflicts_exhaust_the_fixed_attempt_budget() {
+        let (bases, foreign) = occupied(SETUP_ATTEMPTS);
+        let mut candidates = bases.iter().copied();
+        let mut builds = 0;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Setup::new_from(
+                true,
+                1,
+                0,
+                &[],
+                || candidates.next().expect("attempt bound exceeded"),
+                |_, _, _| {
+                    builds += 1;
+                    Code(vec![0xc3])
+                },
+            )
+        }));
+        let panic = result.err().expect("occupied addresses must not admit");
+        assert!(
+            panic
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("admission exhausted")
+        );
+        assert_eq!(builds, SETUP_ATTEMPTS);
+        check_foreign_and_rollback(&bases, &foreign);
+        foreign.close().unwrap();
+    }
+
+    #[test]
+    fn other_native_startup_errors_do_not_select_another_address() {
+        let mut builds = 0;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Setup::new_from(
+                true,
+                1,
+                0,
+                &[],
+                || 0,
+                |_, _, _| {
+                    builds += 1;
+                    Code(vec![0xc3])
+                },
+            )
+        }));
+        let panic = result.err().expect("zero native base must not admit");
+        assert!(
+            panic
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("fixture startup failed")
+        );
+        assert_eq!(builds, 1);
+    }
+}

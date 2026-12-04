@@ -425,22 +425,42 @@ fn draws_run_in_command_order_and_a_later_flip_presents_them() {
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn concurrent_readers_see_whole_frames_in_command_order() {
-    use std::sync::Arc;
+    use nw_memory::Error as MemoryError;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct StopReader<'a>(&'a AtomicBool);
+    impl Drop for StopReader<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let m = memory();
+    let target = m
+        .resolve(ByteRange::new(GuestVa(TARGET), (PIXELS * 4) as u64).unwrap())
+        .unwrap();
     let mut ran = 0;
     for (device, mut scheduler) in schedulers(&m) {
         let mut executor = Executor::new(scheduler.device_waves());
         clear_target(&m);
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_reader = StopReader(&stop);
+        let read_gate = Arc::new(Mutex::new(()));
         let reader = {
-            let (m, stop) = (m.clone(), stop.clone());
+            let (m, stop, read_gate) = (m.clone(), stop.clone(), read_gate.clone());
             std::thread::spawn(move || {
                 let mut seen = 0usize;
                 while !stop.load(Ordering::Acquire) {
                     let mut b = vec![0; PIXELS * 4];
-                    if m.read_exact(GuestVa(TARGET), &mut b).is_err() {
-                        continue;
+                    let result = {
+                        let _read = read_gate.lock().unwrap();
+                        m.read_exact(GuestVa(TARGET), &mut b)
+                    };
+                    match result {
+                        Ok(()) => {}
+                        Err(MemoryError::Busy) => continue,
+                        Err(error) => panic!("read failed: {error:?}"),
                     }
                     let words: Vec<u32> = b
                         .as_chunks::<4>()
@@ -459,6 +479,7 @@ fn concurrent_readers_see_whole_frames_in_command_order() {
             })
         };
         let mut skipped = false;
+        let mut refused_admissions = 0;
         for k in 0..100 {
             let (first, last, pixel) = if k % 2 == 0 {
                 (GREEN, RED, RGBA_RED)
@@ -467,7 +488,30 @@ fn concurrent_readers_see_whole_frames_in_command_order() {
             };
             let words = [listed(first, 0, false, 1), listed(last, 0, false, 1)].concat();
             let decoded = decode_graphics(&m, &words);
+            // Hold one read through the first admission to exercise the
+            // nonblocking ownership collision regardless of thread timing.
+            let held_read = (k == 0).then(|| m.try_lease_read(target).unwrap());
+            let before = scheduler.stats();
             let result = executor.execute(&mut scheduler, &decoded);
+            drop(held_read);
+            let result = if matches!(
+                &result,
+                Err(Error::Schedule {
+                    error: ScheduleError::Memory(MemoryError::Busy),
+                    ..
+                })
+            ) {
+                // A concurrent CPU reader may prevent publication admission.
+                // Only retry when no earlier work was scheduled or published,
+                // even uncertainly, and no canonical publication remains.
+                let _pause_reader = read_gate.lock().unwrap();
+                assert_eq!(scheduler.stats(), before);
+                assert_eq!(m.pending_operations(), Ok(0));
+                refused_admissions += 1;
+                executor.execute(&mut scheduler, &decoded)
+            } else {
+                result
+            };
             if unsupported(&result) {
                 skipped = true;
                 break;
@@ -475,13 +519,17 @@ fn concurrent_readers_see_whole_frames_in_command_order() {
             result.unwrap_or_else(|e| panic!("device {device} frame {k}: {e:?}"));
             assert_eq!(read(&m, TARGET, PIXELS), expected(pixel), "frame {k}");
         }
-        stop.store(true, Ordering::Release);
+        drop(stop_reader);
         let seen = reader.join().unwrap();
         if skipped {
             eprintln!("device {device}: skipped");
             continue;
         }
         assert!(seen > 0);
+        assert!(
+            refused_admissions > 0,
+            "the held reader refused an admission"
+        );
         assert!(scheduler.validation_messages().is_empty());
         scheduler.finish().unwrap();
         eprintln!("device {device}: passed, {seen} reads");

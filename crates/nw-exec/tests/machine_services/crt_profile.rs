@@ -50,7 +50,7 @@ fn call_rel(asm: &mut Code, target: usize) {
 /// `_start`: keeps RDI/RSI, calls the cleanup in RSI and main's DT_INIT
 /// itself, then main stores `argv[0]` (and, with `rewrite`, argc 7) in the
 /// block and reads both back through the getters.
-fn crt(companion: Companion, rewrite: bool) -> impl FnOnce(u64, u64, u64) -> Code {
+fn crt(companion: Companion, rewrite: bool) -> impl FnMut(u64, u64, u64) -> Code {
     move |base, data, _| {
         let mut asm = Code::default();
         asm.begin();
