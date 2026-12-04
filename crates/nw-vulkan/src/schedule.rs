@@ -1221,6 +1221,11 @@ impl Scheduler {
     pub fn device_waves(&self) -> nw_shader::wave::DeviceWaves {
         self.core.driver.device_waves()
     }
+    /// Whether the device can present a display buffer of each provider pixel
+    /// format, indexed by `format as usize`.
+    pub(crate) fn display_formats(&self) -> [bool; crate::provider::PixelFormat::ALL.len()] {
+        self.core.driver.display_formats()
+    }
     pub fn poll(&mut self) -> Result<Stats, Error> {
         self.core.poll()
     }

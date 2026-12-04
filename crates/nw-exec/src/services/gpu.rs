@@ -387,7 +387,9 @@ fn guest_range(error: MemoryError) -> Option<Errno> {
 
 /// A provider error as the guest's answer, or the session's stop:
 /// - a bad handle, index, attribute set or range is a guest error, and so
-///   is a busy buffer (transient) and a stale one (unmapped or remapped);
+///   is a format the device cannot display (`EINVAL`, as for any refused
+///   attribute), a busy buffer (transient) and a stale one (unmapped or
+///   remapped);
 /// - an unreadable submitted command buffer is a bad pointer: decoding
 ///   refuses it before anything runs (`submit` turns it into a stop);
 /// - any other command the decoder or executor does not run is a refusal
@@ -397,7 +399,7 @@ fn guest_error(error: provider::Error) -> Answer {
     use provider::Error as E;
     Ok(Err(match error {
         E::InvalidDisplay => Errno::EBADF,
-        E::InvalidBuffer | E::InvalidAttributes => Errno::EINVAL,
+        E::InvalidBuffer | E::InvalidAttributes | E::UnsupportedFormat(_) => Errno::EINVAL,
         E::BufferInUse => Errno::EBUSY,
         E::StaleBuffer => Errno::ESTALE,
         E::Capacity => Errno::EAGAIN,

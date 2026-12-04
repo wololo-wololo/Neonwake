@@ -16,7 +16,7 @@ requirement matrix's decision ([Binding](#binding)).
 | Handler | Work done |
 | --- | --- |
 | `open_display`, `close_display`, `is_open` | Handles 1–4 (`MAX_DISPLAYS`). A closed handle stays invalid until a later open returns it. |
-| `register_buffer(display, index, address, attributes)` | Checks the attributes: RGBA8 or BGRA8, 1–8192 pixels, pitch at least the width. Resolves the whole range to one mapping and takes a nonblocking read lease, released at once, so the range is readable now; no lease is held while registered. Records the mapping identity. Indices 0–15 (`MAX_BUFFERS`); an occupied index is `BufferInUse`. |
+| `register_buffer(display, index, address, attributes)` | Checks the attributes: one of the [pixel formats](#pixel-formats), 1–8192 pixels, pitch at least the width, and a format the device can present (`supports`, else `UnsupportedFormat`). The range is pitch × height × the format's bytes per pixel. Resolves the whole range to one mapping and takes a nonblocking read lease, released at once, so the range is readable now; no lease is held while registered. Records the mapping identity. Indices 0–15 (`MAX_BUFFERS`); an occupied index is `BufferInUse`. |
 | `unregister_buffer`, `attributes` | Checked against the display and index |
 | `submit(queue, commands, dwords)` | Decodes the commands from canonical memory and executes them in order (`Executor::execute_presenting`). Every earlier submission has published, so this is their fetch point. A flip in the commands is `show` at its place: after every earlier command published, before any later one runs. Returns the submission number and its report: dispatches, transfers, interrupting releases and flips. A refused flip is `Execute(Flip { command, error })`. |
 | `completed(id)` | True for every submission number returned. A submission is complete before `submit` returns. A provider-side query: no guest service exposes it, since no decoded call site asks. |
@@ -27,6 +27,33 @@ requirement matrix's decision ([Binding](#binding)).
 
 Errors are typed (`provider::Error`). Malformed commands fail with the
 decoder's reason. Execution refusals carry the refused command's index.
+
+### Pixel formats
+
+Each `PixelFormat` is a little-endian memory layout, named by its channels
+from the lowest address or bit, and maps to the Vulkan format that reads
+the same bytes:
+
+| `PixelFormat` | Layout | Bytes per pixel | Vulkan format |
+| --- | --- | --- | --- |
+| `Rgba8` | 8-bit R, G, B, A in byte order | 4 | `R8G8B8A8_UNORM` |
+| `Bgra8` | 8-bit B, G, R, A in byte order | 4 | `B8G8R8A8_UNORM` |
+| `Rgb10A2` | one 32-bit word: 10-bit unsigned normalized R in bits 0–9, G 10–19, B 20–29, 2-bit A 30–31 | 4 | `A2B10G10R10_UNORM_PACK32` |
+| `Rgba16f` | IEEE half-float R, G, B, A in that order | 8 | `R16G16B16A16_SFLOAT` |
+
+Vulkan names a packed format's components from the most significant bit,
+so the 10:10:10:2 layout with R in the low bits is `A2B10G10R10`, not
+`A2R10G10B10` (which would swap R and B). Byte-order formats are named
+from the lowest address, as `PixelFormat` is.
+
+A device can present a format when its optimal-tiling features include
+`DISPLAY_FEATURES`: transfer destination (the buffer's bytes are copied
+into an image of the format), blit source (that image is blitted, with
+conversion, into the presentation image's 8-bit format) and transfer
+source (the usage a blit source image needs). The scheduler queries each
+format once, when it creates the device; `Provider::supports` reads the
+answer. Vulkan requires all four formats to have these features, so a
+conforming device supports every one, and the refusal is a guard.
 
 ## Guest services
 
@@ -118,7 +145,7 @@ Answers:
 | Provider result | Answer |
 | --- | --- |
 | Invalid display handle (never opened, closed, negative) | `EBADF` |
-| Another user, bus type, index or parameter; invalid index or empty slot, set, count, bad attributes or attribute record; a negative flip index other than -1 | `EINVAL` |
+| Another user, bus type, index or parameter; invalid index or empty slot, set, count, bad attributes or attribute record; a format the device cannot present; a negative flip index other than -1 | `EINVAL` |
 | The auxiliary output (bus type 1) | `ENODEV` |
 | The output status of an open display | `EOPNOTSUPP` |
 | Occupied index; buffer under a CPU writer's lease | `EBUSY` |
@@ -226,6 +253,49 @@ detection, and the answer is pinned by the error table test.
   `gpu` feature, where the services stay in the catalog so a scope's
   admission does not depend on a build feature; a second install is refused
   by `a_second_provider_is_not_installed`).
+- Decision: the 10:10:10:2 format is `A2B10G10R10_UNORM_PACK32`, because
+  its layout puts R in the low bits and Vulkan names packed components
+  from the most significant bit; `A2R10G10B10` would show R and B swapped
+  (enforced by `each_format_presents_the_colors_its_layout_names`, which
+  copies each format's authored guest bytes into an image of its Vulkan
+  format, blits it to RGBA8 as a presentation does, and compares the
+  colors the layout names on every device; swapping the components or
+  reading the half floats as `UNORM` fails it).
+- Decision: every buffer size is pitch × height × the format's bytes per
+  pixel (4, or 8 for half floats), because the registered range must be
+  the bytes a presentation reads, and nothing else in the provider or the
+  services sizes a buffer (enforced by
+  `a_buffer_is_pitch_times_height_times_its_formats_bytes_per_pixel`,
+  `every_format_registers_at_its_own_size_renders_flips_and_reads_back`,
+  which registers exactly the rows a 4 KiB mapping holds for each format
+  and refuses one more, and
+  `packed_and_half_float_buffers_register_at_their_size_render_and_flip`,
+  where a buffer that fits at 4 bytes a pixel is `EFAULT` at 8).
+- Decision: a device must have transfer destination, transfer source and
+  blit source for a format with optimal tiling, because those are exactly
+  the operations of the planned presentation path (copy the buffer into an
+  optimal image, then blit it to the presentation image), which
+  `each_format_presents_the_colors_its_layout_names` models under
+  validation; sampling is not required, since that path samples nothing
+  (enforced by `display_formats_need_transfer_both_ways_and_blit_source`).
+  Presentation to a host window is not implemented yet; when it is,
+  `DISPLAY_FEATURES` must be revisited against what it really does.
+- Decision: `MAX_FORMATS` stays 4, because one word per provider format
+  covers the binding's needs today; a binding that pairs several words
+  (other tilings or colour spaces of one layout) with one format would
+  need it raised, and the format word lookup stays O(`MAX_FORMATS`)
+  (enforced by `pixel_format_words_are_bounded_distinct_and_non_zero`).
+- Decision: an unsupported format is refused at registration
+  (`UnsupportedFormat`, answered `EINVAL` like any refused attribute),
+  not when the binding is installed or the attribute record is filled,
+  because registration is the call that names the display, and so the
+  device, that would hold the buffer; a refusal registers nothing
+  (enforced by
+  `a_format_the_device_cannot_present_is_refused_and_registers_nothing`,
+  which forces one format unsupported, and
+  `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`).
+  Support is queried once per format when the device is created, so a
+  registration checks it in O(1).
 - Decision: no service for tessellation ring setup, flip events, flip rate
   or buffer attribute changes, because their shapes are not decoded. This is
   an absence, not a check: `gpu_services_form_display_submission_and_command_families`
@@ -237,6 +307,17 @@ The services follow the decoded call sites, but the imports are bound by
 the private requirement matrix: the import identities and pixel-format
 words stay out of the repository. Until it binds them, a call to one of the
 imports is a first-stop refusal.
+
+A launch maps its display format words at install time: it passes
+`install_gpu` one `(word, PixelFormat)` pair per word, pairing each word
+with the format whose [layout](#pixel-formats) the word names. A word for
+a packed 10:10:10:2 unsigned-normalized layout with R in the low bits pairs
+with `Rgb10A2`; a word for four half floats, R first, pairs with
+`Rgba16f`. When the binding infers a word's layout from the word's encoding
+rather than from a decoded consumer of the buffer, it records the pairing
+as inferred, and the first presented frame is what confirms it: a wrong
+component order shows as swapped colors, not as a refusal. A word the
+binding does not pair is refused by the attribute service (`EINVAL`).
 
 The first frame also depends on work outside these services:
 
@@ -442,6 +523,7 @@ buffer with the same object layout) and the other library calls.
 | Operation | Cost |
 | --- | --- |
 | Display and buffer lookups | O(1) |
+| Format support | One device query per format at device creation; O(1) per registration |
 | Opening a display | O(4) |
 | Format word lookup | O(`MAX_FORMATS`) |
 | Registration and flip | O(log M) for M mappings, plus one nonblocking read lease, per buffer |
@@ -482,6 +564,27 @@ Displays and buffers are fixed arrays, so nothing grows per frame.
 
 `crates/nw-vulkan/tests/submission.rs` adds
 `a_flip_without_a_display_is_refused_after_the_work_before_it`.
+- `every_format_registers_at_its_own_size_renders_flips_and_reads_back`:
+  for each pixel format, the rows a 4 KiB mapping holds at its documented
+  bytes per pixel register and one more row is refused (the
+  format-specific check); then a 16x8 buffer of its size is rendered by a
+  submission, read back and flipped with a newer version (format-agnostic
+  steps).
+
+`crates/nw-vulkan/src/provider_tests.rs` pins the formats:
+
+- Without a device: `a_buffer_is_pitch_times_height_times_its_formats_bytes_per_pixel`,
+  `display_formats_need_transfer_both_ways_and_blit_source` and
+  `guest_bytes_take_each_formats_own_size` (the authored guest encoding).
+- `each_format_presents_the_colors_its_layout_names` (GPU): every device
+  reports the display features for all four formats; each format's
+  authored bytes are copied into an image of its Vulkan format, blitted to
+  `R8G8B8A8_UNORM` and read back as the layout's colors, within one 8-bit
+  step, with no validation message.
+- `a_format_the_device_cannot_present_is_refused_and_registers_nothing`
+  (GPU): with one format forced unsupported, its registration is
+  `UnsupportedFormat` and registers nothing; another format still
+  registers.
 
 `crates/nw-exec/src/services/dispatch_gpu_tests.rs` runs the guest
 services end to end: guest threads call through a canonical coordinator
@@ -503,6 +606,11 @@ validation and synchronization validation on, and no validation message.
   entries, unmapped and oversized buffers, all-or-none registration,
   double registration, bad flip indices, flips under two modes, another
   set, and display capacity.
+- `packed_and_half_float_buffers_register_at_their_size_render_and_flip`:
+  authored 10:10:10:2 and half-float words bound like the 8-bit ones; a
+  buffer of each is registered, rendered by a compute submission, read
+  back and flipped, and a buffer 512 bytes before its mapping's end
+  registers at 4 bytes a pixel and is `EFAULT` at 8.
 - `a_refused_submission_record_or_queue_stops_the_session_before_anything_runs`:
   a bad compute queue, non-zero flags, a null or unmapped record and an
   unmapped command buffer each stop the session with nothing published.

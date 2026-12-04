@@ -64,6 +64,17 @@ fn the_attribute_record_carries_the_call_and_reads_back_as_provider_attributes()
         attributes(&f, &plain).unwrap().map(|a| a.format),
         Some(PixelFormat::Rgba8)
     );
+    // Every provider format binds the same way; the record names only the
+    // word, so the format's size is the provider's.
+    let words: Vec<_> = (0x51..).zip(PixelFormat::ALL).collect();
+    let every = Formats::new(&words).unwrap();
+    for (word, format) in words {
+        let record = attribute_record(&every, [word as i64, 0, 16, 8, 0, 0, 0]).unwrap();
+        assert_eq!(
+            attributes(&every, &record).unwrap().map(|a| a.format),
+            Some(format)
+        );
+    }
     let max = i64::from(MAX_EXTENT);
     for refused in [
         [0x1234, 0, 16, 8, 0, 0, 0],      // unbound word
@@ -159,6 +170,9 @@ fn resource_errors_are_guest_codes_and_refused_commands_stop_the_session() {
     assert_eq!(guest(E::InvalidDisplay), Errno::EBADF);
     assert_eq!(guest(E::InvalidBuffer), Errno::EINVAL);
     assert_eq!(guest(E::InvalidAttributes), Errno::EINVAL);
+    for format in PixelFormat::ALL {
+        assert_eq!(guest(E::UnsupportedFormat(format)), Errno::EINVAL);
+    }
     assert_eq!(guest(E::BufferInUse), Errno::EBUSY);
     assert_eq!(guest(E::InvalidRange(MemoryError::Busy)), Errno::EBUSY);
     assert_eq!(guest(E::StaleBuffer), Errno::ESTALE);

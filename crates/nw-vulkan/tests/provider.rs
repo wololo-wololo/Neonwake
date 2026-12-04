@@ -89,7 +89,8 @@ fn memory() -> Memory {
         .unwrap();
     }
     m.write_exact(GuestVa(CODE), &bytes(&program())).unwrap();
-    let source: Vec<u32> = (0..PIXELS).map(|i| 0xFF00_0000 | i).collect();
+    // Enough source for the widest format's frame.
+    let source: Vec<u32> = (0..2 * PIXELS).map(|i| 0xFF00_0000 | i).collect();
     m.write_exact(GuestVa(SOURCE), &bytes(&source)).unwrap();
     m
 }
@@ -97,11 +98,17 @@ fn memory() -> Memory {
 /// The frame's commands: shade the frame buffer from the source with
 /// `addend`, then release a flag with an interrupt.
 fn commands(addend: u32, flag: u32) -> Vec<u32> {
-    let v = |base| buffer_descriptor(base, 4, PIXELS, 0x1101_6FAC);
+    shade(PIXELS, addend, flag)
+}
+
+/// Commands that shade `words` (a multiple of 64) dwords of the frame from
+/// the source with `addend`, then release a flag with an interrupt.
+fn shade(words: u32, addend: u32, flag: u32) -> Vec<u32> {
+    let v = |base| buffer_descriptor(base, 4, words, 0x1101_6FAC);
     [
         compute_program(CODE, [64, 1, 1], 0, rsrc2(9, [true, false, false], 1, 0)),
         user_data(&[&v(SOURCE)[..], &v(FRAME)[..], &[addend]].concat()),
-        dispatch([2, 1, 1], false),
+        dispatch([words / 64, 1, 1], false),
         release(FLAG, flag),
     ]
     .concat()
@@ -417,6 +424,73 @@ fn a_refused_in_stream_flip_stops_the_submission_at_the_flip() {
         match p.submit(Queue::Compute, GuestVa(COMMANDS), 7) {
             Err(Error::Decode(e)) => assert!(matches!(e.reason, Reason::WrongQueue { .. })),
             other => panic!("{other:?}"),
+        }
+        assert!(p.scheduler().validation_messages().is_empty());
+        p.scheduler().finish().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn every_format_registers_at_its_own_size_renders_flips_and_reads_back() {
+    let m = memory();
+    for mut p in providers(&m) {
+        let display = p.open_display().unwrap();
+        let mut last = None;
+        // Bytes per pixel from each documented layout, not from the provider.
+        let formats = [
+            (PixelFormat::Rgba8, 4),
+            (PixelFormat::Bgra8, 4),
+            (PixelFormat::Rgb10A2, 4),
+            (PixelFormat::Rgba16f, 8),
+        ];
+        assert_eq!(formats.map(|(f, _)| f), PixelFormat::ALL);
+        for (index, (format, per_pixel)) in (0u32..).zip(formats) {
+            assert!(p.supports(format), "{format:?}");
+            let attributes = Attributes {
+                format,
+                ..ATTRIBUTES
+            };
+            // The 4 KiB mapping holds exactly `rows` rows of 16 pixels of this
+            // format, and not one more.
+            let rows = 4096 / (16 * per_pixel);
+            let fits = Attributes {
+                height: rows,
+                ..attributes
+            };
+            assert_eq!(
+                p.register_buffer(display, 8 + index, GuestVa(FRAME), fits),
+                Ok(()),
+                "{format:?}"
+            );
+            let over = Attributes {
+                height: rows + 1,
+                ..attributes
+            };
+            assert!(
+                matches!(
+                    p.register_buffer(display, 12 + index, GuestVa(FRAME), over),
+                    Err(Error::InvalidRange(_))
+                ),
+                "{format:?}"
+            );
+            p.register_buffer(display, index, GuestVa(FRAME), attributes)
+                .unwrap();
+            assert_eq!(p.attributes(display, index), Ok(attributes));
+            // Render the whole 16x8 buffer, `per_pixel` bytes a pixel.
+            let words = PIXELS * per_pixel / 4;
+            let addend = 100 + index;
+            let id = submit(&mut p, &m, &shade(words, addend, index + 1)).unwrap();
+            let expected: Vec<u32> = (0..words).map(|i| (0xFF00_0000 | i) + addend).collect();
+            assert_eq!(read(&m, FRAME, words as usize), expected, "{format:?}");
+            assert_eq!(read(&m, FLAG, 1), [index + 1]);
+            let flip = p.flip(display, index, u64::from(index)).unwrap();
+            assert_eq!(flip.after, id);
+            let shown = flip.shown.unwrap();
+            assert_eq!(shown.index, index);
+            assert!(last < Some(shown.version), "{format:?} shows newer bytes");
+            last = Some(shown.version);
+            assert_eq!(p.flip_status(display).unwrap().1, Some(flip));
         }
         assert!(p.scheduler().validation_messages().is_empty());
         p.scheduler().finish().unwrap();
