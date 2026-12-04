@@ -66,8 +66,9 @@ scope: files; events; mutexes; and the combined threads/keys/errno family. Mixed
 guest/catalog candidates reject. Family completeness compares one fixed-width
 service bit set per scope against a compile-time table, O(1) per group; a build
 assertion fails if `Service::ALL` stops being dense or outgrows that width, so a
-new service cannot overflow it; a variant left out of `Service::ALL` past the
-width is refused with `Limit`, never wrapped onto another service's bit. Each
+new service cannot overflow it; a variant left out of `Service::ALL` is
+refused with `Limit`, never wrapped onto another service's bit nor looked up
+past the table. Each
 family is named by one of its own members (its leader), not a hand-picked
 number, so branches adding families cannot collide; the build assertion also
 fails if a leader is outside its family. This conservative policy does not prove a
