@@ -346,8 +346,20 @@ fn crt_cleanup_must_be_callable_on_the_machine_running_the_session() {
             Err(StartupError::Execution(Error::MissingFunction))
         );
         assert_eq!(life.state(), State::Initializing);
-        assert_eq!(s.word(COMPANION_ARGS), u64::from_le_bytes([0xa5; 8]));
-        assert_eq!(s.word(MAIN_INITS), 0);
+        // Preflight failed before the driver took ownership, so inspect
+        // through a participant rather than bypassing the canonical port.
+        let mut observer = s.coordinator.enter().unwrap();
+        let mut arguments = [0; 8];
+        let mut inits = [0; 8];
+        observer
+            .read(GuestVa(s.base + PAGE + COMPANION_ARGS), &mut arguments)
+            .unwrap();
+        observer
+            .read(GuestVa(s.base + PAGE + MAIN_INITS), &mut inits)
+            .unwrap();
+        assert_eq!(arguments, [0xa5; 8]);
+        assert_eq!(inits, [0; 8]);
+        drop(observer);
         s.coordinator.cancel();
     }
 }
