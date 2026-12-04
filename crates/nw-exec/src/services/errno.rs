@@ -19,6 +19,8 @@ impl Errno {
     /// No such process: a thread handle that names no live or joinable
     /// thread.
     pub const ESRCH: Self = Self(3);
+    /// Input/output error: an audio output device failed or was lost.
+    pub const EIO: Self = Self(5);
     /// Device not configured: a user or input call before its service was
     /// initialized.
     pub const ENXIO: Self = Self(6);
