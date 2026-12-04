@@ -7,7 +7,7 @@
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
 use super::clock;
-use super::errno::{self, Errno};
+use super::errno::{self, Bridge, Convention, Errno};
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
 use super::process_exit::ProcessExit;
@@ -95,7 +95,7 @@ pub enum Service {
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
     /// FreeBSD amd64 `open(path, int flags, ...) -> int`: [`Self::FileOpen`]
-    /// under the POSIX error convention (see [`Self::posix_file`]).
+    /// under the POSIX error convention (see [`Self::file_bridge`]).
     PosixOpen,
     /// FreeBSD `close(int) -> int`: [`Self::FileClose`], POSIX convention.
     PosixClose,
@@ -108,6 +108,20 @@ pub enum Service {
     /// FreeBSD `lseek(int, off_t, int) -> off_t`: [`Self::FileSeek`],
     /// POSIX convention.
     PosixLseek,
+    /// Kernel `open(path, int flags, mode) -> int`: [`Self::FileOpen`] under
+    /// the SCE status convention (see [`Self::file_bridge`]).
+    KernelOpen,
+    /// Kernel `close(int) -> int`: [`Self::FileClose`], SCE status.
+    KernelClose,
+    /// Kernel `read(int, void *, size_t) -> ssize_t`: [`Self::FileRead`],
+    /// SCE status.
+    KernelRead,
+    /// Kernel `pread(int, void *, size_t, off_t) -> ssize_t`:
+    /// [`Self::FilePread`], SCE status.
+    KernelPread,
+    /// Kernel `lseek(int, off_t, int) -> off_t`: [`Self::FileSeek`], SCE
+    /// status.
+    KernelLseek,
 }
 
 const I32: Arg = Arg::Int {
@@ -172,7 +186,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 40] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -208,21 +222,37 @@ impl Service {
         Self::PosixRead,
         Self::PosixPread,
         Self::PosixLseek,
+        Self::KernelOpen,
+        Self::KernelClose,
+        Self::KernelRead,
+        Self::KernelPread,
+        Self::KernelLseek,
     ];
 
-    /// The authored file service a POSIX-convention file service runs, or
-    /// `None`. Both share one provider: descriptors, cursors, read-only
-    /// capabilities and canonical copy-out are the same. Only the error
-    /// answer differs: `-1` in the declared result width, with the code in
-    /// the calling thread's errno word (FreeBSD libc `__error()`), instead
-    /// of the negated code. Success never touches errno. O(1).
-    pub fn posix_file(self) -> Option<Self> {
+    /// The authored file service a bridged file service runs, and how the
+    /// bridge answers errors, or `None`. Both share one provider:
+    /// descriptors, cursors, read-only capabilities and canonical copy-out
+    /// are the same, and so is a success value. Only the error answer
+    /// differs from the authored negated code:
+    /// - [`Bridge::Posix`]: `-1` in the declared result width, with the code
+    ///   in the calling thread's errno word (FreeBSD libc `__error()`);
+    /// - [`Bridge::Status`]: the code's SCE status ([`Errno::status`]), with
+    ///   no errno write.
+    ///
+    /// O(1).
+    pub(crate) fn file_bridge(self) -> Option<(Self, Bridge)> {
+        use Bridge::{Posix, Status};
         Some(match self {
-            Self::PosixOpen => Self::FileOpen,
-            Self::PosixClose => Self::FileClose,
-            Self::PosixRead => Self::FileRead,
-            Self::PosixPread => Self::FilePread,
-            Self::PosixLseek => Self::FileSeek,
+            Self::PosixOpen => (Self::FileOpen, Posix),
+            Self::PosixClose => (Self::FileClose, Posix),
+            Self::PosixRead => (Self::FileRead, Posix),
+            Self::PosixPread => (Self::FilePread, Posix),
+            Self::PosixLseek => (Self::FileSeek, Posix),
+            Self::KernelOpen => (Self::FileOpen, Status),
+            Self::KernelClose => (Self::FileClose, Status),
+            Self::KernelRead => (Self::FileRead, Status),
+            Self::KernelPread => (Self::FilePread, Status),
+            Self::KernelLseek => (Self::FileSeek, Status),
             _ => return None,
         })
     }
@@ -239,11 +269,17 @@ impl Service {
             Self::FileOpen => signature(&[PATH, U32], STATUS),
             // C `int` flags; a mode in the variadic third register is never
             // consumed, since creation is EROFS on the read-only mounts.
-            Self::PosixOpen => signature(&[PATH, I32], STATUS),
-            Self::FileClose | Self::PosixClose => signature(&[I32], STATUS),
-            Self::FileRead | Self::PosixRead => signature(&[I32, DESTINATION, U64], SIZE),
-            Self::FilePread | Self::PosixPread => signature(&[I32, DESTINATION, U64, I64], SIZE),
-            Self::FileSeek | Self::PosixLseek => signature(&[I32, I64, I32], SIZE),
+            Self::PosixOpen | Self::KernelOpen => signature(&[PATH, I32], STATUS),
+            Self::FileClose | Self::PosixClose | Self::KernelClose => signature(&[I32], STATUS),
+            Self::FileRead | Self::PosixRead | Self::KernelRead => {
+                signature(&[I32, DESTINATION, U64], SIZE)
+            }
+            Self::FilePread | Self::PosixPread | Self::KernelPread => {
+                signature(&[I32, DESTINATION, U64, I64], SIZE)
+            }
+            Self::FileSeek | Self::PosixLseek | Self::KernelLseek => {
+                signature(&[I32, I64, I32], SIZE)
+            }
             Self::FileStat => signature(&[I32, RECORD], STATUS),
             Self::PathStat => signature(&[PATH, RECORD], STATUS),
             Self::EventCreate => signature(&[HANDLE_OUT, U32, U32], STATUS),
@@ -827,11 +863,16 @@ impl Dispatcher {
         coordinator.check_service(sealed, &self.owner)?;
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
-        // A POSIX file service runs its authored provider and answers errors
-        // through the caller's errno word, which outlives a blocked call.
-        let (service, posix) = match service.posix_file() {
-            Some(file) => (file, Some(GuestVa(self.sync.threads.errno(participant)?))),
-            None => (service, None),
+        // A bridged file service runs its authored provider and answers
+        // errors in its own convention; a POSIX caller's errno word outlives
+        // a blocked call.
+        let (service, convention) = match service.file_bridge() {
+            Some((file, Bridge::Posix)) => (
+                file,
+                Convention::Posix(GuestVa(self.sync.threads.errno(participant)?)),
+            ),
+            Some((file, Bridge::Status)) => (file, Convention::Status),
+            None => (service, Convention::Negated),
         };
         let answer = match service {
             Service::StaticTlsGetAddr => {
@@ -891,7 +932,7 @@ impl Dispatcher {
                     Plan::Answer(answer) => answer,
                     Plan::Later(call) => {
                         let token = coordinator.block(sealed, participant)?;
-                        return self.reads.start(&mut self.files, call, token, posix);
+                        return self.reads.start(&mut self.files, call, token, convention);
                     }
                     Plan::Now(_) => return Err(Error::Host),
                 }
@@ -917,7 +958,7 @@ impl Dispatcher {
                             offset,
                             whence,
                             token,
-                            posix,
+                            convention,
                         );
                     }
                 }
@@ -992,7 +1033,7 @@ impl Dispatcher {
                 self.call(access, service, &signature, &request, participant)
             })?,
         };
-        let rax = errno::answer(coordinator, sealed, posix, answer)?;
+        let rax = errno::answer(coordinator, sealed, convention, answer)?;
         coordinator.respond(sealed, participant, signature.ret.reply(rax))
     }
 
@@ -1077,7 +1118,12 @@ impl Dispatcher {
             | Service::PosixClose
             | Service::PosixRead
             | Service::PosixPread
-            | Service::PosixLseek => Err(Error::Host),
+            | Service::PosixLseek
+            | Service::KernelOpen
+            | Service::KernelClose
+            | Service::KernelRead
+            | Service::KernelPread
+            | Service::KernelLseek => Err(Error::Host),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
         }
     }

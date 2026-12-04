@@ -601,7 +601,7 @@ fabricated offset is not.
 `PosixOpen`, `PosixClose`, `PosixRead`, `PosixPread` and `PosixLseek` have
 the FreeBSD amd64 libc signatures of `open`, `close`, `read`, `pread` and
 `lseek`. `open` flags are a C `int`, and its variadic mode is never consumed
-because creation is EROFS. `Service::posix_file` maps each one to its authored
+because creation is EROFS. `Service::file_bridge` maps each one to its authored
 service, so descriptors, cursors, the offset lock, read-only capabilities,
 prefix copy-out and error order are shared, not duplicated. Only the error
 answer differs, as in the FreeBSD `read(2)`/`open(2)` RETURN VALUES: `-1` in
@@ -614,6 +614,40 @@ catalog family. Stat has no POSIX form: FreeBSD `struct stat` is not the
 authored 16-byte record, and no layout is invented. Binding a console import
 to these services is still the private requirement matrix's decision; this
 admits no import by name.
+
+#### SCE status convention for files (#132)
+
+`KernelOpen`, `KernelClose`, `KernelRead`, `KernelPread` and `KernelLseek`
+are the kernel file API: the same signatures as the POSIX services (`int`
+results for open and close, `ssize_t`/`off_t` for read, pread and seek).
+`Service::file_bridge` maps them onto the same authored services, so only the
+error answer differs again: the error's SCE kernel status, `0x8002_0000 |
+code` as a negative 32-bit `int`, sign-extended to 64 bits (`Errno::status`).
+No errno word is written, and a blocked read or seek carries the convention to
+its completion like the POSIX one. Success values are unchanged (a descriptor,
+`0` for close, a count or an offset).
+
+- Decision: one status per FreeBSD code, `0x8002_0000 | code`, for codes
+  `1..=94` only, because the public SCE kernel error table and FreeBSD
+  `errno.h` give each of those numbers the same name and diverge from 95
+  (FreeBSD `ENOTRECOVERABLE`) (enforced by
+  `errno_status_follows_the_public_kernel_table_through_ecapmode_only`).
+- Decision: an error without a confirmed status refuses the call with
+  `UnsupportedProfile` instead of inventing a status, because a wrong status
+  is a silent wrong answer (enforced by
+  `a_status_answer_refuses_an_error_without_a_confirmed_status`). The file
+  services produce no such code.
+- Decision: the status is sign-extended in every result width, because
+  callers test an `int` result by its sign and use a 64-bit read or seek
+  result whole, so the same negative value must reach both (enforced by
+  `kernel_file_services_answer_the_sce_status_and_never_touch_errno`).
+- Decision: no kernel stat, because the console stat record is not the
+  authored 16-byte record, and call-site evidence covers only a few of its
+  fields, not the whole layout. Those imports stay first-stop refusals.
+
+The five form one catalog family, apart from the POSIX one. As with the POSIX
+services, binding an import to them is the private requirement matrix's
+decision.
 
 ### Contract
 

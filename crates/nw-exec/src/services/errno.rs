@@ -3,32 +3,68 @@
 //! Source: FreeBSD `sys/sys/errno.h` (the guest's error numbering). Only the
 //! codes a provider returns are listed. A provider answers a guest error as
 //! the negated code in RAX (see [`Errno::ret`]); success is a non-negative
-//! value. No host error is ever mapped here: host failures end the session
-//! with `Coordinator::abort`.
+//! value. A bridge onto a provider answers in its own convention instead
+//! (see [`answer`]). No host error is ever mapped here: host failures end
+//! the session with `Coordinator::abort`.
 use super::{ArgError, Fault};
 use crate::Error;
 use crate::coordinator::{Coordinator, MemoryPort, Sealed};
 use nw_memory::GuestVa;
 
-/// The RAX value of a finished call: its value, or the negated code of its
-/// error. Under the POSIX convention (`posix` is the calling thread's errno
-/// word) an error instead writes the four-byte code there and answers `-1`;
-/// success never touches the word. A failed errno write is a host failure.
+/// How a bridge onto an authored service answers an error (see
+/// `Service::file_bridge`); the authored services themselves answer the
+/// negated code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bridge {
+    /// FreeBSD libc: `-1`, with the code in the caller's errno word.
+    Posix,
+    /// Kernel API: the code's SCE status ([`Errno::status`]), no errno write.
+    Status,
+}
+
+/// The error convention of one call, resolved when it arrives and kept with
+/// it while it is blocked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Convention {
+    /// The negated code ([`Errno::ret`]).
+    Negated,
+    /// `-1`, with the code written to this errno word ([`Bridge::Posix`]).
+    Posix(GuestVa),
+    /// The code's SCE status ([`Bridge::Status`]).
+    Status,
+}
+
+/// The RAX value of a finished call: its value, or its error under
+/// `convention`. Success never touches an errno word. A failed errno write is
+/// a host failure, and an error with no confirmed SCE status refuses the
+/// call (`UnsupportedProfile`) rather than invent one.
 pub(super) fn answer<P: MemoryPort>(
     coordinator: &Coordinator<P>,
     sealed: &mut Sealed,
-    posix: Option<GuestVa>,
+    convention: Convention,
     result: Result<u64, Errno>,
 ) -> Result<u64, Error> {
-    match (result, posix) {
-        (Ok(value), _) => Ok(value),
-        (Err(errno), None) => Ok(errno.ret()),
-        (Err(errno), Some(at)) => coordinator.service(sealed, |access| {
+    let errno = match result {
+        Ok(value) => return Ok(value),
+        Err(errno) => errno,
+    };
+    match convention {
+        Convention::Negated => Ok(errno.ret()),
+        Convention::Posix(at) => coordinator.service(sealed, |access| {
             access.write(at, &errno.0.to_le_bytes())?;
             Ok(u64::MAX) // -1, re-extended from the declared result width.
         }),
+        Convention::Status => errno.status().ok_or(Error::UnsupportedProfile),
     }
 }
+
+/// The SCE kernel error facility: a status is this base ORed with a FreeBSD
+/// code, as a negative 32-bit `int`.
+const SCE_KERNEL_ERROR: u32 = 0x8002_0000;
+/// The last code whose SCE status is confirmed: up to ECAPMODE (94) the
+/// FreeBSD numbering and the public SCE kernel error table name the same
+/// error. From 95 they diverge (FreeBSD ENOTRECOVERABLE, SCE ENOBLK).
+const LAST_STATUS: i32 = 94;
 
 /// A guest-visible error number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +123,16 @@ impl Errno {
     /// Narrower results are re-extended by `Ret::reply`.
     pub fn ret(self) -> u64 {
         (-i64::from(self.0)) as u64
+    }
+
+    /// The RAX value of this error as an SCE kernel status: `0x8002_0000 |
+    /// code` as a negative `int`, sign-extended to 64 bits so an `int` and an
+    /// `ssize_t`/`off_t` result carry the same value. `None` for a code
+    /// without a confirmed status (outside `1..=94`). O(1).
+    pub fn status(self) -> Option<u64> {
+        (1..=LAST_STATUS)
+            .contains(&self.0)
+            .then(|| i64::from((SCE_KERNEL_ERROR | self.0 as u32) as i32) as u64)
     }
 
     /// The code of an argument the marshalling layer refused: a bad pointer

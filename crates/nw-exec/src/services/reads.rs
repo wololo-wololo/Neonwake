@@ -10,13 +10,12 @@
 //! with [`Coordinator::complete`] once it is whole, at the end of the file,
 //! or at the first unwritable byte. Seeks that wait behind a read at the
 //! descriptor offset are answered here too.
-use super::errno::{self, Errno};
+use super::errno::{self, Convention, Errno};
 use super::files::{Files, ReadCall, copy_prefix, fill};
 use super::{Ret, Width};
 use crate::Error;
 use crate::coordinator::{Coordinator, MemoryPort, Notifier, Sealed, WaitToken};
 use nw_kernel::{FileHandle, Services};
-use nw_memory::GuestVa;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -215,8 +214,8 @@ fn work(shared: &Shared, services: &Services) {
 
 struct Read {
     token: WaitToken,
-    /// The caller's errno word under the POSIX convention (`errno::answer`).
-    posix: Option<GuestVa>,
+    /// The caller's error convention, with its errno word under POSIX.
+    convention: Convention,
     call: ReadCall,
     /// Start offset, once known (a descriptor-offset read may wait).
     start: u64,
@@ -270,9 +269,9 @@ pub(super) struct Reads {
     ready: VecDeque<Slice>,
     free: Vec<Vec<u8>>,
     allocated: usize,
-    /// Blocked seeks waiting behind a read, by id, with the caller's errno
-    /// word under the POSIX convention.
-    seeks: BTreeMap<u64, (WaitToken, Option<GuestVa>)>,
+    /// Blocked seeks waiting behind a read, by id, with the caller's error
+    /// convention.
+    seeks: BTreeMap<u64, (WaitToken, Convention)>,
     /// Seeks that ran, awaiting their answer in a sealed epoch.
     seeks_ready: VecDeque<(u64, Result<u64, Errno>)>,
     #[cfg(test)]
@@ -390,7 +389,7 @@ impl Reads {
         files: &mut Files,
         call: ReadCall,
         token: WaitToken,
-        posix: Option<GuestVa>,
+        convention: Convention,
     ) -> Result<(), Error> {
         let id = self.next;
         self.next += 1;
@@ -399,7 +398,7 @@ impl Reads {
             id,
             Read {
                 token,
-                posix,
+                convention,
                 call,
                 start: 0,
                 total: 0,
@@ -430,12 +429,12 @@ impl Reads {
         offset: i64,
         whence: i64,
         token: WaitToken,
-        posix: Option<GuestVa>,
+        convention: Convention,
     ) -> Result<(), Error> {
         let id = self.next;
         self.next += 1;
         files.queue_seek(file, id, offset, whence)?;
-        self.seeks.insert(id, (token, posix));
+        self.seeks.insert(id, (token, convention));
         #[cfg(test)]
         if self.hooks.release_on_seek {
             self.hooks.held = false;
@@ -611,11 +610,11 @@ impl Reads {
                 continue;
             }
             self.seeks_ready.remove(index);
-            let (token, posix) = self.seeks.remove(&id).ok_or(Error::Host)?;
+            let (token, convention) = self.seeks.remove(&id).ok_or(Error::Host)?;
             // Revalidate before the errno write, as `copy` does before its
             // copy: a session cancelled since the seek ran writes nothing.
             coordinator.check_completion(sealed, &token)?;
-            let answer = errno::answer(coordinator, sealed, posix, result)?;
+            let answer = errno::answer(coordinator, sealed, convention, result)?;
             coordinator
                 .complete(sealed, token, SIZE.reply(answer))
                 .map_err(|(_, error)| error)?;
@@ -673,7 +672,7 @@ impl Reads {
         if let Some((next, start)) = next {
             self.begin(files, next, start)?;
         }
-        let answer = errno::answer(coordinator, sealed, read.posix, result)?;
+        let answer = errno::answer(coordinator, sealed, read.convention, result)?;
         coordinator
             .complete(sealed, read.token, SIZE.reply(answer))
             .map_err(|(_, error)| error)?;

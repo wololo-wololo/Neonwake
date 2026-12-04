@@ -46,8 +46,8 @@ const SLICED: ReadLimits = ReadLimits {
 };
 const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
-/// The services this catalog covers: files, sync, then the POSIX files.
-const SERVICES: [Service; 21] = [
+/// The services this catalog covers: files, sync, then the POSIX and kernel files.
+const SERVICES: [Service; 26] = [
     Service::FileOpen,
     Service::FileClose,
     Service::FileRead,
@@ -69,6 +69,11 @@ const SERVICES: [Service; 21] = [
     Service::PosixRead,
     Service::PosixPread,
     Service::PosixLseek,
+    Service::KernelOpen,
+    Service::KernelClose,
+    Service::KernelRead,
+    Service::KernelPread,
+    Service::KernelLseek,
 ];
 const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-fopen--",
@@ -92,6 +97,11 @@ const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-pread--",
     b"nid-ppread-",
     b"nid-plseek-",
+    b"nid-kopen--",
+    b"nid-kclose-",
+    b"nid-kread--",
+    b"nid-kpread-",
+    b"nid-klseek-",
 ];
 const TRAP: &[u8] = b"nid-trap---";
 /// The import id of the weak trap binding (after one per service).
@@ -493,7 +503,7 @@ fn the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs() {
         },
     )
     .unwrap();
-    // This catalog covers the file, sync and POSIX file services.
+    // This catalog covers the file, sync, POSIX and kernel file services.
     for (k, service) in SERVICES.iter().copied().enumerate() {
         assert_eq!(d.service(ImportId(k as u32)), Some(service));
     }
@@ -2091,26 +2101,6 @@ fn posix_file_services_answer_minus_one_and_set_only_the_callers_errno() {
         failed(Errno::ENAMETOOLONG),
     ];
     assert_eq!(steps, expected);
-    // Same provider and signature, except C `int` open flags.
-    for service in Service::ALL {
-        let Some(file) = service.posix_file() else {
-            continue;
-        };
-        let (posix, authored) = (service.signature(), file.signature());
-        assert_eq!(posix.ret, authored.ret);
-        if service == Service::PosixOpen {
-            assert_eq!(posix.args[0], authored.args[0]);
-            assert_eq!(
-                posix.args[1],
-                Arg::Int {
-                    width: Width::W32,
-                    signed: true
-                }
-            );
-        } else {
-            assert_eq!(posix.args, authored.args);
-        }
-    }
     assert_eq!(read, SMALL[..4]);
     assert_eq!(pread, SMALL[..4]);
     assert_eq!(tail, SMALL[4..]);
@@ -2235,4 +2225,186 @@ fn a_posix_seek_answered_after_cancellation_writes_no_errno() {
     let mut word = [0; 8];
     d.memory.read_exact(GuestVa(errno), &mut word).unwrap();
     assert_eq!(u64::from_le_bytes(word), ERRNO_SENTINEL);
+}
+
+#[test]
+fn every_file_bridge_runs_its_authored_service_with_its_signature() {
+    let mut bridged = Vec::new();
+    for service in Service::ALL {
+        let Some((file, bridge)) = service.file_bridge() else {
+            continue;
+        };
+        bridged.push((file, bridge));
+        // Same provider and result; C `int` open flags.
+        let (own, authored) = (service.signature(), file.signature());
+        assert_eq!(own.ret, authored.ret, "{service:?}");
+        if file == Service::FileOpen {
+            assert_eq!(own.args[0], authored.args[0]);
+            let int = Arg::Int {
+                width: Width::W32,
+                signed: true,
+            };
+            assert_eq!(own.args[1..], [int]);
+        } else {
+            assert_eq!(own.args, authored.args, "{service:?}");
+        }
+    }
+    // Each convention bridges exactly the five descriptor services.
+    let files = [
+        Service::FileOpen,
+        Service::FileClose,
+        Service::FileRead,
+        Service::FilePread,
+        Service::FileSeek,
+    ];
+    for bridge in [Bridge::Posix, Bridge::Status] {
+        let mut covered: Vec<_> = bridged
+            .iter()
+            .filter(|(_, b)| *b == bridge)
+            .map(|(file, _)| *file)
+            .collect();
+        covered.sort_by_key(|s| *s as usize);
+        assert_eq!(covered, files, "{bridge:?}");
+    }
+}
+
+#[test]
+fn errno_status_follows_the_public_kernel_table_through_ecapmode_only() {
+    // Independent values from the public SCE kernel error table.
+    for (errno, status) in [
+        (Errno::EPERM, 0x8002_0001_u32),
+        (Errno::ENOENT, 0x8002_0002),
+        (Errno::EBADF, 0x8002_0009),
+        (Errno::EFAULT, 0x8002_000e),
+        (Errno::EINVAL, 0x8002_0016),
+        (Errno::EROFS, 0x8002_001e),
+        (Errno::EAGAIN, 0x8002_0023),
+        (Errno::EOPNOTSUPP, 0x8002_002d),
+        (Errno::ENAMETOOLONG, 0x8002_003f),
+        (Errno::EOVERFLOW, 0x8002_0054),
+        (Errno::ENOTCAPABLE, 0x8002_005d),
+        (Errno(94), 0x8002_005e), // ECAPMODE, the last shared name.
+    ] {
+        // A negative `int`, sign-extended for 64-bit results.
+        let rax = 0xffff_ffff_0000_0000 | u64::from(status);
+        assert_eq!(errno.status(), Some(rax), "{errno:?}");
+    }
+    // FreeBSD 95 is ENOTRECOVERABLE, the table's 95 is another error; 0 and
+    // negatives are not codes.
+    for errno in [
+        Errno(0),
+        Errno::ENOTRECOVERABLE,
+        Errno(96),
+        Errno(-1),
+        Errno(i32::MIN),
+        Errno(i32::MAX),
+    ] {
+        assert_eq!(errno.status(), None, "{errno:?}");
+    }
+}
+
+#[test]
+fn a_status_answer_refuses_an_error_without_a_confirmed_status() {
+    let mut d = Driver::new(false);
+    let mut sealed = d.seal_idle();
+    let coordinator = &d.coordinator;
+    let mut answer = |result| errno::answer(coordinator, &mut sealed, Convention::Status, result);
+    assert_eq!(answer(Ok(7)), Ok(7));
+    assert_eq!(answer(Err(Errno::ENOENT)), Ok(0xffff_ffff_8002_0002));
+    assert_eq!(
+        answer(Err(Errno::ENOTRECOVERABLE)),
+        Err(Error::UnsupportedProfile)
+    );
+    d.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(d.end(), 0);
+}
+
+#[test]
+fn kernel_file_services_answer_the_sce_status_and_never_touch_errno() {
+    let mut d = Driver::new(false);
+    let (steps, read, pread, tail) = d.solo(|g| {
+        let mut steps = vec![
+            g.posix_open(Service::KernelOpen, b"/app/missing", 0),
+            g.posix_open(Service::KernelOpen, b"/app/small.txt", 1),
+            g.posix(Service::KernelOpen, &[0, 0]),
+            g.posix_open(
+                Service::KernelOpen,
+                b"/app/small.txt",
+                0xffff_ffff_0000_0000,
+            ),
+        ];
+        let fd = steps[3].0 as u64;
+        for (service, args) in [
+            (Service::KernelRead, &[fd, ROM, 4][..]),
+            (Service::KernelRead, &[fd, BUF, 4]),
+            (Service::KernelPread, &[fd, BUF, 4, u64::MAX]),
+            (Service::KernelPread, &[fd, BUF + 8, 4, 0]),
+            (Service::KernelLseek, &[fd, 0, 99]),
+            (Service::KernelLseek, &[fd, u64::MAX, SEEK_SET as u64]),
+            (Service::KernelLseek, &[fd, 0, SEEK_CUR as u64]),
+            (Service::KernelRead, &[fd, BUF + 16, 4096]),
+            (Service::KernelRead, &[fd, BUF, 4096]),
+            (Service::KernelClose, &[fd]),
+            (Service::KernelClose, &[fd]),
+            (Service::KernelClose, &[u64::MAX]),
+        ] {
+            steps.push(g.posix(service, args));
+        }
+        g.fill(DATA, PATH_MAX as usize + 8, b'a');
+        steps.push(g.posix(Service::KernelOpen, &[DATA, 0]));
+        let tail = g.read(BUF + 16, SMALL.len() - 4);
+        (steps, g.read(BUF, 4), g.read(BUF + 8, 4), tail)
+    });
+    let fd = steps[3].0;
+    assert!(fd >= 0);
+    let len = SMALL.len() as i64;
+    let ok = |value| (value, ERRNO_SENTINEL);
+    // A negative `int` status in RAX; errno keeps its sentinel.
+    let failed = |status: u32| (i64::from(status as i32), ERRNO_SENTINEL);
+    let expected = [
+        failed(0x8002_0002), // ENOENT
+        failed(0x8002_001e), // EROFS
+        failed(0x8002_000e), // EFAULT
+        ok(fd),
+        failed(0x8002_000e),
+        ok(4),
+        failed(0x8002_0016), // EINVAL
+        ok(4),
+        failed(0x8002_0016),
+        failed(0x8002_0016),
+        // The failed read, pread and seeks left the cursor where it was.
+        ok(4),
+        ok(len - 4),
+        ok(0),
+        ok(0),
+        failed(0x8002_0009), // EBADF
+        failed(0x8002_0009),
+        failed(0x8002_003f), // ENAMETOOLONG
+    ];
+    assert_eq!(steps, expected);
+    assert_eq!(read, SMALL[..4]);
+    assert_eq!(pread, SMALL[..4]);
+    assert_eq!(tail, SMALL[4..]);
+    assert_eq!(d.end(), 0);
+    assert_eq!(d.kernel.services().open_files(), Ok(0));
+}
+
+#[test]
+fn a_blocked_kernel_read_reports_a_fault_as_a_status_at_completion() {
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    // Asynchronous, and off the end of BUF: the mapped prefix is copied and
+    // counted, then the EFAULT status arrives at completion.
+    let end = BUF + BUF_LEN as u64;
+    let (read, errno, offset) = d.solo(move |g| {
+        let fd = g.open(b"/app/sub/big.bin", 0) as u64;
+        let (read, errno) = g.posix(Service::KernelRead, &[fd, end - 4096, 8192]);
+        let offset = g
+            .call(Service::KernelLseek, &[fd, 0, SEEK_CUR as u64])
+            .unwrap();
+        (read, errno, offset)
+    });
+    let efault = i64::from(0x8002_000e_u32 as i32);
+    assert_eq!((read, errno, offset), (efault, ERRNO_SENTINEL, 4096));
+    assert_eq!(d.end(), 0);
+    assert_big(&d.memory, end - 4096, 4096);
 }
