@@ -69,6 +69,18 @@ impl Setup {
         c.resume(sealed).map_err(|e| e.1).unwrap();
         value
     }
+    /// Another owner's read lease of `mapping`, taken in a sealed epoch and
+    /// held while the guest runs. Panics if the guest cannot resume with it.
+    fn owner_lease(&self, mapping: Mapping) -> nw_memory::CpuLease {
+        let c = &self.coordinator;
+        let quiet = c.quiesce(Duration::from_secs(5)).unwrap();
+        let mut sealed = c.seal(quiet).map_err(|e| e.1).unwrap();
+        let lease = c
+            .refreeze(&mut sealed, |m| Ok(m.try_lease_read(mapping)?))
+            .unwrap();
+        c.resume(sealed).map_err(|e| e.1).unwrap();
+        lease
+    }
     fn mapping_at(&self, at: u64) -> Mapping {
         self.memory.resolve(range(at, 1)).unwrap()
     }
@@ -444,6 +456,13 @@ fn aliases_and_split_pieces_are_one_backing_with_one_version() {
     );
     assert_eq!(s.version_at(arena + VM_PAGE), s.version_at(arena + 0x10000));
     assert_eq!(s.version_at(arena + VM_PAGE).0, backing);
+    // One ordered version stream: a write through the alias of the first
+    // page advances the version seen through the read-only second page.
+    let (_, version) = s.version_at(arena + VM_PAGE);
+    s.memory
+        .write_exact(GuestVa(arena + 0x10000), &7u64.to_le_bytes())
+        .unwrap();
+    assert!(s.version_at(arena + VM_PAGE).1 > version);
     assert_eq!(s.guest_word(arena + VM_PAGE), SECOND);
     s.done(None);
 }
@@ -725,11 +744,9 @@ fn edits_while_another_owner_pins_the_table_stop_with_busy_unchanged() {
     }
 }
 
-/// Why no guest call meets another owner's lease or pending publication:
-/// the coordinator cannot resume guest execution while one is held, so the
-/// lease probe in `Vm::apply` is reached only by owners outside the session
-/// (docs/DIRECT_MEMORY_ACCEPTANCE.md). Once the lease is gone, the same
-/// edit runs.
+/// A lease that conflicts with the CPU epoch (here a read lease on a
+/// read/write alias) keeps the coordinator from resuming guest execution
+/// at all, so no guest call meets it; once it is gone, the same edit runs.
 #[test]
 fn another_owners_lease_keeps_the_guest_from_running_until_released() {
     let s = Setup::new(false, 1, SERVICES.len(), &[], |base, data, _| {
@@ -756,6 +773,105 @@ fn another_owners_lease_keeps_the_guest_from_running_until_released() {
     assert_eq!((s.word(RESULT), s.word(MARKER)), (0, MARK));
     assert_eq!(s.state().0[0].4, Protection::Read);
     s.done(None);
+}
+
+/// A lease that does not conflict with the CPU epoch does not stop the
+/// guest: another owner read-leases a read-only alias, and the guest's
+/// unmap of it meets the lease probe in `Vm::apply`. The session stops with
+/// `Busy` before any step: the alias keeps its handle and nothing changes.
+#[test]
+fn a_guest_edit_of_a_read_leased_read_only_alias_stops_with_busy_unchanged() {
+    let s = Setup::new(false, 1, SERVICES.len(), &[], |base, data, _| {
+        program(
+            base + ARENA_OFFSET,
+            data,
+            |_| {},
+            |arena, data, c| c.service(Service::MemoryUnmap, &[arena, VM_PAGE], data + RESULT),
+        )
+    });
+    let mut vm = s.vm();
+    assert_eq!(vm.allocate(0, DIRECT, VM_PAGE, VM_PAGE, 3), Ok(Ok(0)));
+    let area = Area::new(VM_PAGE, Kind::Direct { phys: 0 }, PROT_CPU_READ, 3, false);
+    let (at, change) = vm
+        .plan_place(Some(s.arena()), area, VM_PAGE, false)
+        .unwrap();
+    s.owner_edit(|memory| vm.apply(memory, change)?.map_err(|_| Error::Host));
+    let alias = s.mapping_at(at);
+    let lease = s.owner_lease(alias);
+    let before = s.state();
+    let result = s.memory_session(vm);
+    assert_eq!(s.mapping_at(at), alias, "handle kept");
+    drop(lease);
+    s.stopped(result, Error::Busy, &before);
+}
+
+/// A failure after earlier steps of an edit, reached by guest calls. The
+/// guest maps a two-page flexible area, then maps a direct page over its
+/// second page. Another owner maps the direct backing read-only outside the
+/// arena and read-leases it, which the CPU epoch allows and the audit does
+/// not see. `Vm::apply` unmaps the flexible area and maps its kept first
+/// page, then meets the lease when it maps the direct page. It undoes the
+/// kept piece and maps the whole area again at its backing, offset and
+/// protection: the session stops with `Busy`, canonical memory stays open
+/// and unchanged, the area's bytes are kept, no address is written and no
+/// backing is leaked or made.
+#[test]
+fn a_busy_step_after_earlier_steps_restores_the_split_area() {
+    let s = Setup::new(false, 1, SERVICES.len(), &[], |base, data, _| {
+        let flexible = base + ARENA_OFFSET + 0x10000;
+        program(
+            base + ARENA_OFFSET,
+            data,
+            |code| {
+                code.store(data + 8, flexible);
+                code.service(
+                    Service::FlexibleMap,
+                    &[data + 8, 2 * VM_PAGE, 3, FIXED],
+                    data + 0x110,
+                );
+                code.store(flexible, 0x55);
+                code.store(flexible + VM_PAGE, 0x66);
+                code.store(data + 0x10, flexible + VM_PAGE);
+            },
+            |_, data, c| {
+                c.service(
+                    Service::DirectMap,
+                    &[data + 0x10, VM_PAGE, 1, FIXED, 0, 0],
+                    data + RESULT,
+                )
+            },
+        )
+    });
+    let mut vm = s.vm();
+    assert_eq!(vm.allocate(0, DIRECT, VM_PAGE, VM_PAGE, 3), Ok(Ok(0)));
+    let direct = vm.allocations().next().unwrap().1.backing;
+    s.owner_edit(|m| Ok(m.map(range(OUTSIDE, VM_PAGE), direct, 0, Protection::Read)?));
+    let lease = s.owner_lease(s.mapping_at(OUTSIDE));
+    let start = s.memory.allocated_bytes().unwrap();
+    let result = s.memory_session(vm);
+    drop(lease);
+    let flexible = s.arena() + 0x10000;
+    let entries = s.state().0;
+    assert_eq!(entries.len(), 1);
+    let (at, len, backing, offset, protection) = entries[0];
+    assert_eq!(
+        (at, len, offset, protection),
+        (flexible, 2 * VM_PAGE, 0, Protection::ReadWrite)
+    );
+    assert_ne!(backing, direct);
+    assert_eq!(
+        (s.guest_word(flexible), s.guest_word(flexible + VM_PAGE)),
+        (0x55, 0x66)
+    );
+    assert_eq!(s.word(0x110), 0);
+    assert_eq!(s.word(0x10), flexible + VM_PAGE, "no address written");
+    assert_eq!(
+        s.entries_in(OUTSIDE, VM_PAGE),
+        [(OUTSIDE, VM_PAGE, direct, 0, Protection::Read)]
+    );
+    // Only the flexible area's own backing was added.
+    let after = (entries, start + 2 * VM_PAGE as usize);
+    s.stopped(result, Error::Busy, &after);
 }
 
 /// Another owner freed the backing of a direct allocation the service still
@@ -955,11 +1071,15 @@ fn capacity_refusals_stop_with_nothing_changed() {
     // pages free their backing only when none of it stays mapped.
     const BUDGET: u64 = 0x4_0000;
     assert_eq!(config(0).flexible_size, BUDGET);
-    let cases: [(&str, Error, u64, Prelude); 2] = [
+    // Expected areas: start after the arena, length and backing offset.
+    type Areas = &'static [(u64, u64, usize)];
+    const P: u64 = VM_PAGE;
+    let cases: [(&str, Error, u64, Areas, Prelude); 2] = [
         (
             "budget",
             Error::UnsupportedProfile,
             BUDGET,
+            &[(0, BUDGET, 0)],
             |_, data, code| {
                 code.service(
                     Service::FlexibleMap,
@@ -972,6 +1092,7 @@ fn capacity_refusals_stop_with_nothing_changed() {
             "held backings",
             Error::Limit,
             BUDGET + BUDGET - VM_PAGE,
+            &[(14 * P, P, 14 * P as usize), (15 * P, P, 15 * P as usize)],
             |arena, data, code| {
                 code.service(
                     Service::FlexibleMap,
@@ -996,7 +1117,7 @@ fn capacity_refusals_stop_with_nothing_changed() {
             },
         ),
     ];
-    for (name, error, held, setup) in cases {
+    for (name, error, held, areas, setup) in cases {
         let s = Setup::new(false, 1, SERVICES.len(), &[], |base, data, _| {
             program(
                 base + ARENA_OFFSET,
@@ -1019,6 +1140,16 @@ fn capacity_refusals_stop_with_nothing_changed() {
         }
         assert_eq!(s.memory.allocated_bytes().unwrap(), start + held as usize);
         let after = s.state();
+        let arena = s.arena();
+        assert_eq!(
+            after
+                .0
+                .iter()
+                .map(|e| (e.0 - arena, e.1, e.3))
+                .collect::<Vec<_>>(),
+            areas,
+            "{name}"
+        );
         s.stopped(result, error, &after);
     }
 }
