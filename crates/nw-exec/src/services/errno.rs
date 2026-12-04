@@ -63,7 +63,9 @@ pub(super) fn answer<P: MemoryPort>(
 const SCE_KERNEL_ERROR: u32 = 0x8002_0000;
 /// The last code whose SCE status is confirmed: up to ECAPMODE (94) the
 /// FreeBSD numbering and the public SCE kernel error table name the same
-/// error. From 95 they diverge (FreeBSD ENOTRECOVERABLE, SCE ENOBLK).
+/// error. From 95 they diverge (FreeBSD ENOTRECOVERABLE, SCE ENOBLK). A
+/// file provider code above this would refuse kernel file calls: confirm its
+/// status first, and add it to the file codes in the status test.
 const LAST_STATUS: i32 = 94;
 
 /// A guest-visible error number.
