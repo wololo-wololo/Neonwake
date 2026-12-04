@@ -162,13 +162,14 @@ fixtures and no title was executed.
   the psABI leaves RAX's upper half undefined for an `int` and array entries
   return nothing (enforced by the `UpperHalf` case and the array entry that
   returns 1 in `crt_profile_runs_the_companion_once_and_getters_share_the_writable_block`).
-  A mismatch is `Error::InitStatus` (`init-status-unexpected`) and the entry
+  A mismatch is `Error::InitStatus` (`init-status`) and the entry
   never starts.
-- Decision: the CRT entry profile (`EntryRequest::crt_process`) puts a
-  callable cleanup in RSI, never null, because the CRT registers that
-  register with the guest C library's `atexit` without a null test. The
-  value is a `machine::Cleanup`, which only `Machine::cleanup` creates: a
-  nonzero address in retained code that is not an import slot (enforced by
+- Decision: the CRT entry is built only by `InitializedEntry::crt` (the
+  request constructor is crate-private), and it puts a callable cleanup in
+  RSI, never null, because the CRT registers that register with the guest C
+  library's `atexit` without a null test. `crt` checks the address against
+  the Machine that runs the session: nonzero, in retained code and not an
+  import slot, else `MissingFunction` before anything runs (enforced by
   `cleanup_is_callable_code_never_null_data_or_an_import_slot`). A host with no
   cleanup of its own places `machine::CLEANUP_STUB`, one authored `ret`, in an
   executable range it owns and retains for the Machine. The stub changes no
@@ -182,9 +183,10 @@ fixtures and no title was executed.
 - Decision: the CRT entry block is argc then the inline argv vector at +8,
   with an empty envp and auxv, on the writable thread stack, because the CRT
   reads a 32-bit argc at +0 and argv at +8, passes main a null envp (main
-  replaces it), and main stores its own `argv[0]` even when argc is 0. With no
-  envp, the word after that slot is a zero terminator for every argc, so the
-  vector stays terminated after main's store (enforced by
+  replaces it), and main stores its own `argv[0]` even when argc is 0. For
+  argc 0 that store overwrites argv's terminator, and the empty envp's
+  terminator at +16 still ends the vector; for argc 1 or more the terminator
+  is untouched (enforced by
   `crt_profile_runs_the_companion_once_and_getters_share_the_writable_block`
   with argc 0 and 1).
 - Decision: add the `ProcessArgc`/`ProcessArgv` services (family led by

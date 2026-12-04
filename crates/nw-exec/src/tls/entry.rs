@@ -95,22 +95,19 @@ impl<'a> EntryRequest<'a> {
     /// registers 0. The block holds argc (whose low 32 bits the CRT reads)
     /// and the inline argv vector at +8, then an empty envp and auxv. The CRT
     /// passes main a null envp, and main stores its own `argv[0]` even when
-    /// argc is 0: the block is on the writable stack, and with no envp the
-    /// word after that slot is a zero terminator either way, so the vector
-    /// stays terminated. The argument getter services answer from this same
-    /// block. Main's DT_INIT is the CRT's, so a lifecycle must leave it out
-    /// (`InitializedEntry::crt`).
-    pub fn crt_process(
-        target: GuestVa,
-        argv: &'a [&'a [u8]],
-        cleanup: crate::machine::Cleanup,
-    ) -> Self {
+    /// argc is 0: the block is on the writable stack. For argc 0 that store
+    /// overwrites argv's terminator, and the empty envp's terminator at +16
+    /// still ends the vector; for argc 1 or more the terminator is untouched.
+    /// The argument getter services answer from this same block. Only
+    /// `InitializedEntry::crt` builds it, after checking that `cleanup` is
+    /// callable and that the lifecycle leaves main's DT_INIT to the CRT.
+    pub(crate) fn crt_process(target: GuestVa, argv: &'a [&'a [u8]], cleanup: GuestVa) -> Self {
         Self {
             target,
             kind: EntryKind::Call,
             args: [
                 Arg::Block,
-                Arg::Value(cleanup.address().0),
+                Arg::Value(cleanup.0),
                 Arg::Value(0),
                 Arg::Value(0),
                 Arg::Value(0),

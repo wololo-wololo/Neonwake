@@ -151,7 +151,7 @@ impl Error {
             Self::KeyDestructor(_) => "key-destructor",
             Self::CallbackDepth => "callback-depth",
             Self::ExitInDestructor => "exit-in-destructor",
-            Self::InitStatus => "init-status-unexpected",
+            Self::InitStatus => "init-status",
         }
     }
 }

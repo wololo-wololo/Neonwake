@@ -37,20 +37,25 @@ pub struct InitializedEntry<'a> {
     pub profiles: &'a [Option<init::CallerProfile>],
 }
 impl<'a> InitializedEntry<'a> {
-    /// The main-CRT startup (#140): [`EntryRequest::crt_process`] after the
-    /// loader-owned initializers. The CRT calls main's DT_INIT itself, so a
-    /// lifecycle that would also run it (any main owner but
-    /// [`init::MainOwner::EntryOwnsInitFini`]) is
-    /// [`init::Error::MainOwnership`]. O(1).
+    /// The main-CRT startup (#140), the only way to build its entry: the
+    /// block and registers of `EntryRequest::crt_process`, run after the
+    /// loader-owned initializers. `cleanup` must be callable on `machine`,
+    /// the Machine that runs the session (`machine::CLEANUP_STUB` is the
+    /// authored no-op), else [`Error::MissingFunction`]. The CRT calls main's
+    /// DT_INIT itself, so a lifecycle that would also run it (any main owner
+    /// but [`init::MainOwner::EntryOwnsInitFini`]) is
+    /// [`init::Error::MainOwnership`]. O(log R) for R code ranges.
     pub fn crt(
+        machine: &Machine,
         target: GuestVa,
         argv: &'a [&'a [u8]],
-        cleanup: crate::machine::Cleanup,
+        cleanup: GuestVa,
         lifecycle: &'a mut init::Lifecycle,
         profiles: &'a [Option<init::CallerProfile>],
-    ) -> Result<Self, init::Error> {
+    ) -> Result<Self, StartupError> {
+        machine.check_cleanup(cleanup)?;
         if lifecycle.main_owner() != init::MainOwner::EntryOwnsInitFini {
-            return Err(init::Error::MainOwnership);
+            return Err(StartupError::Initialization(init::Error::MainOwnership));
         }
         Ok(Self {
             entry: EntryRequest::crt_process(target, argv, cleanup),

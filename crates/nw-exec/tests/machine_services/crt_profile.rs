@@ -112,6 +112,11 @@ fn crt(companion: Companion, rewrite: bool) -> impl FnOnce(u64, u64, u64) -> Cod
     }
 }
 
+/// The fixture's authored no-op cleanup.
+fn stub(s: &Setup) -> GuestVa {
+    GuestVa(s.base + STUB as u64)
+}
+
 fn setup(native: bool, companion: Companion, rewrite: bool) -> Setup {
     let mut initial = vec![0xa5; 96];
     initial[MAIN_INITS as usize..][..8].fill(0);
@@ -162,14 +167,19 @@ fn crt_profile_runs_the_companion_once_and_getters_share_the_writable_block() {
         ] {
             for companion in [Companion::CLibrary, Companion::UpperHalf] {
                 let s = setup(native, companion, rewrite);
-                let cleanup = s.machine.cleanup(GuestVa(s.base + STUB as u64)).unwrap();
                 let mut life = lifecycle(&s, MainOwner::EntryOwnsInitFini);
                 // Only the companion's DT_INIT and array are the loader's.
                 assert_eq!(life.init_calls().len(), 2);
                 let profiles = [None, Some(CallerProfile::C_LIBRARY)];
-                let startup =
-                    InitializedEntry::crt(GuestVa(s.base), argv, cleanup, &mut life, &profiles)
-                        .unwrap();
+                let startup = InitializedEntry::crt(
+                    &s.machine,
+                    GuestVa(s.base),
+                    argv,
+                    stub(&s),
+                    &mut life,
+                    &profiles,
+                )
+                .unwrap();
                 let actual = run_initialized_machine_session(
                     &s.machine,
                     &s.coordinator,
@@ -205,11 +215,10 @@ fn crt_profile_refuses_an_unproven_caller_a_wrong_status_and_a_loader_owned_main
     for native in [false, true] {
         // A loader that would also run main's DT_INIT.
         let s = setup(native, Companion::CLibrary, false);
-        let cleanup = s.machine.cleanup(GuestVa(s.base + STUB as u64)).unwrap();
         let mut life = lifecycle(&s, MainOwner::Loader);
         assert!(matches!(
-            InitializedEntry::crt(GuestVa(s.base), &[], cleanup, &mut life, &[]),
-            Err(init::Error::MainOwnership)
+            InitializedEntry::crt(&s.machine, GuestVa(s.base), &[], stub(&s), &mut life, &[]),
+            Err(StartupError::Initialization(init::Error::MainOwnership))
         ));
         s.coordinator.cancel();
 
@@ -219,10 +228,16 @@ fn crt_profile_refuses_an_unproven_caller_a_wrong_status_and_a_loader_owned_main
             (Companion::Nonzero, [None, Some(CallerProfile::C_LIBRARY)]),
         ] {
             let s = setup(native, companion, false);
-            let cleanup = s.machine.cleanup(GuestVa(s.base + STUB as u64)).unwrap();
             let mut life = lifecycle(&s, MainOwner::EntryOwnsInitFini);
-            let startup =
-                InitializedEntry::crt(GuestVa(s.base), &[], cleanup, &mut life, &profiles).unwrap();
+            let startup = InitializedEntry::crt(
+                &s.machine,
+                GuestVa(s.base),
+                &[],
+                stub(&s),
+                &mut life,
+                &profiles,
+            )
+            .unwrap();
             let actual = run_initialized_machine_session(
                 &s.machine,
                 &s.coordinator,
@@ -260,18 +275,21 @@ fn crt_profile_refuses_an_unproven_caller_a_wrong_status_and_a_loader_owned_main
 fn cleanup_is_callable_code_never_null_data_or_an_import_slot() {
     for native in [false, true] {
         let s = setup(native, Companion::CLibrary, false);
-        let stub = GuestVa(s.base + STUB as u64);
-        assert_eq!(s.machine.cleanup(stub).map(|c| c.address()), Ok(stub));
-        for refused in [
+        let refused = |machine: &Machine, at: u64| {
+            let mut life = lifecycle(&s, MainOwner::EntryOwnsInitFini);
+            InitializedEntry::crt(machine, GuestVa(s.base), &[], GuestVa(at), &mut life, &[]).err()
+        };
+        assert_eq!(refused(&s.machine, stub(&s).0), None);
+        for at in [
             0,
             u64::from(IMPORT),
             s.base + PAGE,
             s.base + STUB as u64 + CLEANUP_STUB.len() as u64,
         ] {
             assert_eq!(
-                s.machine.cleanup(GuestVa(refused)),
-                Err(Error::MissingFunction),
-                "{refused:#x}"
+                refused(&s.machine, at),
+                Some(StartupError::Execution(Error::MissingFunction)),
+                "{at:#x}"
             );
         }
         s.coordinator.cancel();
@@ -291,7 +309,10 @@ fn cleanup_is_callable_code_never_null_data_or_an_import_slot() {
         memory.write_exact(GuestVa(0), &CLEANUP_STUB).unwrap();
         memory.protect(map, Protection::Read).unwrap();
         let low = Machine::from_ranges(&memory, &[range(0, 1)], &[]).unwrap();
-        assert_eq!(low.cleanup(GuestVa(0)), Err(Error::MissingFunction));
+        assert_eq!(
+            refused(&low, 0),
+            Some(StartupError::Execution(Error::MissingFunction))
+        );
     }
 }
 

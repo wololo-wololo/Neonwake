@@ -148,7 +148,9 @@ pub enum Error {
     Limit,
     /// The set does not contain exactly one `Role::Main` module.
     MainModule,
-    /// Entry-owned main init/fini combined with nonempty standard main arrays.
+    /// Entry-owned main init/fini combined with nonempty standard main
+    /// arrays; or a CRT entry (`InitializedEntry::crt`) whose lifecycle is
+    /// not entry-owned, so the loader would run main's DT_INIT a second time.
     MainOwnership,
     /// Invalid shared-module preinit delegation, or no nonempty preinit/DT_INIT.
     PreinitOwnership { module: usize },
