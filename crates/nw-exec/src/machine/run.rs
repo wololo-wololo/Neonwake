@@ -205,7 +205,7 @@ impl Machine {
                 }
                 if let Some(&import) = self.imports.get(&GuestVa(r.rip)) {
                     trace.phase = Phase::Import;
-                    if import.0 >= self.traps_from {
+                    if self.traps_from.is_some_and(|first| import.0 >= first.0) {
                         return Err(Error::MissingImport);
                     }
                     reply = Some((

@@ -28,7 +28,7 @@ use windows_sys::Win32::{
             CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
+            QueryInformationJobObject, SetInformationJobObject,
         },
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_NOWAIT,
@@ -229,6 +229,40 @@ fn open_inheritable(name: &[u16], access: u32) -> io::Result<OwnedHandle> {
     // SAFETY: CreateFileW transferred ownership of a live CloseHandle-managed
     // handle on success. No other Rust object owns this handle.
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// Refuse an internal worker invocation whose immediate Job lacks the
+/// supervisor's process, kill-on-close and committed-memory limits.
+pub fn require_current_worker_limits(max_memory: usize) -> io::Result<()> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: Null queries the caller's immediate Job. The sized, initialized
+    // output remains writable for the call and no return-length output is needed.
+    if unsafe {
+        QueryInformationJobObject(
+            null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let required = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    if limits.BasicLimitInformation.LimitFlags & required != required
+        || limits.BasicLimitInformation.ActiveProcessLimit != 1
+        || limits.ProcessMemoryLimit == 0
+        || limits.ProcessMemoryLimit > max_memory
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "worker Job limits are missing",
+        ));
+    }
+    Ok(())
 }
 
 fn job(process_memory: Option<usize>) -> io::Result<OwnedHandle> {

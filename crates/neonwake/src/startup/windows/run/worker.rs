@@ -5,7 +5,7 @@ use super::record::{
 };
 use super::{
     BUDGET_DEFAULT_MAX, GUARD_BYTES, HEADROOM, POOL_BASE, POOL_RESERVED, POOL_SLOTS, PROGRAM,
-    QUIESCENCE, RUN_TIMEOUT, STACK_BYTES, STOP_BASE,
+    QUIESCENCE, RUN_TIMEOUT, STACK_BYTES, STOP_BASE, WORKER_MEMORY,
 };
 use crate::startup::windows::{
     MAX_MODULES, PROVIDERS, Reason, SERVICE_BASE, plan_inputs, providers, read_inputs,
@@ -31,6 +31,9 @@ use nw_memory::{ByteRange, GuestVa};
 use std::{ffi::OsString, io::Write, num::NonZeroU64, process::ExitCode, time::Instant};
 
 pub(crate) fn worker(args: &[OsString]) -> ExitCode {
+    if nw_host::worker::require_current_worker_limits(WORKER_MEMORY).is_err() {
+        return ExitCode::from(2);
+    }
     let parsed = (|| {
         let [main, delegate, budget, rest @ ..] = args else {
             return None;
@@ -479,14 +482,18 @@ fn classify(
                 cause => cause.to_string(),
             };
             let execution = failure.execution.map(|g| g.failure);
-            // An admission-phase precheck fetched nothing; it is not a reached
-            // instruction (startup admission already checks the entry).
+            // Setup, the first safepoint and a zero-budget entry can fail
+            // before a fetch. A retired instruction or the immediate
+            // fetch/decode/instruction phase supplies guest evidence.
             record.flags |= progress(
                 record.counts[7],
                 initialized,
                 matches!(failure.cause, StartupError::Execution(_)),
                 execution
-                    .filter(|f| f.phase != Phase::Admission)
+                    .filter(|f| {
+                        f.steps != 0
+                            || matches!(f.phase, Phase::Fetch | Phase::Decode | Phase::Instruction)
+                    })
                     .map(|f| f.steps),
             );
             if let Some(f) = execution {

@@ -235,6 +235,17 @@ impl MemoryPort for CheckedCanonicalPort {
         self.access(epoch)?;
         Ok(self.snapshot()?.range_has_aliases(range)?)
     }
+    fn copy_backwards(
+        &self,
+        epoch: u64,
+        src: nw_memory::ByteRange,
+        dst: nw_memory::ByteRange,
+    ) -> Result<bool, Error> {
+        self.access(epoch)?;
+        self.snapshot()?
+            .copy_backwards(src, dst)?
+            .ok_or(Error::UnsupportedProfile)
+    }
 
     fn read(&mut self, epoch: u64, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         self.check(epoch, address, out.len(), false)?;

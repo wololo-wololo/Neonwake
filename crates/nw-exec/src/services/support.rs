@@ -26,7 +26,7 @@ use crate::{
     coordinator::{MemoryPort, ServiceAccess},
 };
 use nw_kernel::{Error as ClockError, GuestClock, clock::Domain};
-use nw_memory::GuestVa;
+use nw_memory::{ByteRange, GuestVa};
 
 /// Read chunks never cross a boundary of this alignment. It is the smallest
 /// page the guest address space maps, so a chunk lies in one page.
@@ -104,7 +104,10 @@ fn length<P: MemoryPort>(
 
 /// Copies `len` bytes whose source was already read (or checked) and whose
 /// destination was already checked, in chunks, in the direction that is
-/// correct for overlapping ranges. O(len) time, O(min(len, CHUNK)) memory.
+/// correct for overlapping ranges. One chunk snapshots its whole source.
+/// Larger copies first prove a safe direction across canonical aliases.
+/// O(len) byte work and O(min(len, CHUNK)) payload memory, plus the
+/// bounded mapping metadata walk for larger copies.
 fn copy<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     dst: u64,
@@ -114,8 +117,12 @@ fn copy<P: MemoryPort>(
     if len == 0 {
         return Ok(());
     }
+    let backward = len > CHUNK as u64
+        && access.copy_backwards(
+            ByteRange::new(GuestVa(src), len)?,
+            ByteRange::new(GuestVa(dst), len)?,
+        )?;
     let mut buf = vec![0; len.min(CHUNK as u64) as usize];
-    let backward = dst > src && dst - src < len;
     let mut done = 0;
     while done < len {
         let n = (len - done).min(CHUNK as u64);

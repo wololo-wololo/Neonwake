@@ -229,11 +229,12 @@ pub(in crate::container) fn object_candidate<'a>(
         .flatten()
         .filter(|i| i.family == NamespaceFamily::Newer)
 }
-/// A validated object region: its page-rounded guest range and each
-/// declaration's offset from the region start.
-pub(super) struct Region {
+/// A checked object region and the declarations used for its layout, binding,
+/// and initialization.
+pub(in crate::container) struct Region<'a> {
     pub range: ByteRange,
     pub offsets: Vec<u64>,
+    pub declarations: Vec<ObjectDecl<'a>>,
 }
 /// Explicit future stack/TLS/other reservations. These are retained layout
 /// declarations, not allocated backing. Later runtime placement must honor them.
@@ -382,13 +383,13 @@ impl Layout {
     /// `Ok(None)` when the resolver declares none or no object base was
     /// selected; binding an object then refuses with `Layout`. O(J) for J
     /// declarations, with the count and byte caps checked before allocation.
-    pub(super) fn objects<R: Resolver>(
+    pub(super) fn objects<'r, R: Resolver>(
         &self,
-        resolver: &R,
+        resolver: &'r R,
+        count: usize,
         plan: &SparseProcessPlan<'_>,
         services: Option<ByteRange>,
-    ) -> Result<Option<Region>, Error> {
-        let count = resolver.object_count();
+    ) -> Result<Option<Region<'r>>, Error> {
         if count > MAX_OBJECTS {
             return Err(Error::Limit);
         }
@@ -396,6 +397,7 @@ impl Layout {
             return Ok(None);
         };
         let mut offsets = reserve(count).map_err(|_| Error::Allocation)?;
+        let mut declarations = reserve(count).map_err(|_| Error::Allocation)?;
         let mut used = 0u64;
         for index in 0..count {
             let d = resolver.object(index).ok_or(Error::Identity)?;
@@ -404,12 +406,8 @@ impl Layout {
             }
             match d.init {
                 ObjectInit::Bytes(bytes) if bytes.len() as u64 == d.size => {}
-                ObjectInit::Pointer { target, offset }
-                    if d.size == 8
-                        && d.align >= 8
-                        && target != index
-                        && target < count
-                        && resolver.object(target).is_some_and(|t| offset < t.size) => {}
+                ObjectInit::Pointer { target, .. }
+                    if d.size == 8 && d.align >= 8 && target != index && target < count => {}
                 _ => return Err(Error::Layout),
             }
             let offset = used
@@ -421,6 +419,14 @@ impl Layout {
                 .filter(|end| *end <= MAX_OBJECT_BYTES)
                 .ok_or(Error::Limit)?;
             offsets.push(offset);
+            declarations.push(d);
+        }
+        for declaration in &declarations {
+            if let ObjectInit::Pointer { target, offset } = declaration.init
+                && offset >= declarations[target].size
+            {
+                return Err(Error::Layout);
+            }
         }
         let len = used.next_multiple_of(super::super::LAYOUT_PAGE);
         let range = ByteRange::new(base, len).map_err(|_| Error::Layout)?;
@@ -441,7 +447,11 @@ impl Layout {
         {
             return Err(Error::Layout);
         }
-        Ok(Some(Region { range, offsets }))
+        Ok(Some(Region {
+            range,
+            offsets,
+            declarations,
+        }))
     }
 }
 pub(super) fn unused_layout() -> Layout {

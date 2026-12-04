@@ -186,13 +186,18 @@ pub(super) fn admit_parameters(
             let Some(min_end) = start.checked_add(PREFIX_BYTES as u64) else {
                 return refuse(ParameterError::Extent);
             };
-            if find_view(m, start, min_end).is_none() {
+            let Some(prefix_view) = find_view(m, start, min_end) else {
                 return refuse(ParameterError::Extent);
-            }
-            let mut prefix = [0; PREFIX_BYTES];
-            image
+            };
+            // Keep the size and the rest of the prefix in one generation of
+            // the final linked mapping, including when its backing is writable.
+            let lease = image
                 .memory()
-                .read_exact(GuestVa(start), &mut prefix[..8])
+                .try_lease_read(prefix_view.mapping)
+                .map_err(|_| Error::Parameters(ParameterError::Unreadable))?;
+            let mut prefix = [0; PREFIX_BYTES];
+            lease
+                .read(GuestVa(start), &mut prefix[..8])
                 .map_err(|_| Error::Parameters(ParameterError::Unreadable))?;
             let size = u64::from_le_bytes([
                 prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], prefix[6],
@@ -209,10 +214,10 @@ pub(super) fn admit_parameters(
             let Some(view) = find_view(m, start, end) else {
                 return refuse(ParameterError::Extent);
             };
-            image
-                .memory()
-                .read_exact(GuestVa(start + 8), &mut prefix[8..])
+            lease
+                .read(GuestVa(start + 8), &mut prefix[8..])
                 .map_err(|_| Error::Parameters(ParameterError::Unreadable))?;
+            drop(lease);
             let relocations = module.metadata().relocations();
             let count =
                 relocated_fields(relocations, bias, start, end).map_err(Error::Parameters)?;

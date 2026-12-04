@@ -116,6 +116,11 @@ pub trait MemoryPort: Send {
     fn range_has_aliases(&self, _epoch: u64, _range: ByteRange) -> Result<bool, Error> {
         Err(Error::UnsupportedProfile)
     }
+    /// Direction for a chunked copy, based on the frozen canonical ranges.
+    /// Refuses when a safe direction cannot be established.
+    fn copy_backwards(&self, _epoch: u64, _src: ByteRange, _dst: ByteRange) -> Result<bool, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// One indivisible scalar transaction. The coordinator holds its mutex for
     /// the complete operation; unsupported ports reject before touching bytes.
     fn atomic(
@@ -1444,6 +1449,15 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
         }
         state.port.range_has_aliases(self.epoch, range)
     }
+    /// Direction for a chunked service copy. Both complete ranges must
+    /// have passed `check`, the destination with write access.
+    pub(crate) fn copy_backwards(&self, src: ByteRange, dst: ByteRange) -> Result<bool, Error> {
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.copy_backwards(self.epoch, src, dst)
+    }
 }
 impl<P: MemoryPort> Drop for ServiceAccess<'_, P> {
     /// A service that unwinds leaves access lent: end the session.
@@ -2043,6 +2057,25 @@ impl MemoryPort for ModelPort {
             _ => return Err(Error::OutOfOrder),
         };
         Ok(space.range_has_aliases(range)?)
+    }
+    fn copy_backwards(&self, epoch: u64, src: ByteRange, dst: ByteRange) -> Result<bool, Error> {
+        let space = match &self.state {
+            PortState::Sealed {
+                space,
+                epoch: current,
+                lent: true,
+            } => {
+                if *current != epoch {
+                    return Err(Error::StaleCapability);
+                }
+                space
+            }
+            PortState::Closed => return Err(Error::Closed),
+            _ => return Err(Error::OutOfOrder),
+        };
+        space
+            .copy_backwards(src, dst)?
+            .ok_or(Error::UnsupportedProfile)
     }
     fn claim_stack_frame(&self, epoch: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
         self.resolve(epoch, address, 16, true)?;

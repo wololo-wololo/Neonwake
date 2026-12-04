@@ -13,13 +13,15 @@ use self::record::{
 };
 use crate::startup::windows::{MAX_MODULES, PROVIDERS};
 use nw_exec::init::MainOwner;
-use nw_host::worker::{ExitObservation, Limits, OutputState, Stop, run_worker_with_memory};
+use nw_host::{
+    evidence::PendingEvidence,
+    worker::{ExitObservation, Limits, OutputState, Stop, run_worker_with_memory},
+};
 use nw_loader::container::sparse::LAYOUT_PAGE;
 use std::{
     ffi::{OsStr, OsString},
-    fs::{File, OpenOptions},
-    io::{ErrorKind, Write},
-    path::{Path, absolute},
+    io::ErrorKind,
+    path::absolute,
     process::ExitCode,
     time::Duration,
 };
@@ -147,42 +149,6 @@ fn unreported(reason: &str) -> ExitCode {
     ExitCode::from(3)
 }
 
-/// The private evidence file, created new before the worker launches so that
-/// every refusal of its path happens while nothing has executed. Removed on
-/// drop unless a record was written to it.
-struct Evidence<'a> {
-    path: &'a Path,
-    file: Option<File>,
-    written: bool,
-}
-impl<'a> Evidence<'a> {
-    fn create(path: &'a Path) -> Result<Self, &'static str> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|error| match error.kind() {
-                ErrorKind::AlreadyExists => "evidence-exists",
-                ErrorKind::NotFound => "evidence-directory-unavailable",
-                _ => "evidence-unavailable",
-            })?;
-        Ok(Self {
-            path,
-            file: Some(file),
-            written: false,
-        })
-    }
-}
-impl Drop for Evidence<'_> {
-    fn drop(&mut self) {
-        if !self.written {
-            // Close the handle before unlinking: Windows refuses removing an open file.
-            drop(self.file.take());
-            let _ = std::fs::remove_file(self.path);
-        }
-    }
-}
-
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let Some(options) = parse(args) else {
         eprintln!(
@@ -206,9 +172,15 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     };
     // Create the evidence file before anything runs: an existing file, a
     // missing directory or any other refusal of the path never follows a run.
-    let mut evidence = match evidence.as_deref().map(Evidence::create).transpose() {
+    let evidence = match evidence.as_deref().map(PendingEvidence::create).transpose() {
         Ok(evidence) => evidence,
-        Err(reason) => return unavailable(reason),
+        Err(error) => {
+            return unavailable(match error.kind() {
+                ErrorKind::AlreadyExists => "evidence-exists",
+                ErrorKind::NotFound => "evidence-directory-unavailable",
+                _ => "evidence-unavailable",
+            });
+        }
     };
     let Ok(executable) = std::env::current_exe() else {
         return unavailable("worker-path-unavailable");
@@ -273,16 +245,15 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         };
         return unreported(reason);
     };
-    if let Some(evidence) = &mut evidence {
-        let Some(file) = evidence.file.as_mut() else {
-            return unreported("evidence-write-failed");
-        };
-        if write_evidence(file, &record).is_err() {
-            return unreported("evidence-write-failed");
-        }
-        evidence.written = true;
+    let has_evidence = evidence.is_some();
+    if let Some(evidence) = evidence
+        && evidence
+            .commit(encode_evidence(&record).as_bytes())
+            .is_err()
+    {
+        return unreported("evidence-write-failed");
     }
-    print_public(&record, manifest.is_some(), evidence.is_some());
+    print_public(&record, manifest.is_some(), has_evidence);
     ExitCode::from(3)
 }
 
@@ -340,9 +311,8 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
     );
 }
 
-/// The private coordinates and the public fields, into the evidence file the
-/// parent created new before the run.
-fn write_evidence(file: &mut File, record: &Record) -> std::io::Result<()> {
+/// The private coordinates and public fields of one completed worker report.
+fn encode_evidence(record: &Record) -> String {
     let p = &record.private;
     let opt = |v: u64| {
         if v == NONE {
@@ -351,7 +321,7 @@ fn write_evidence(file: &mut File, record: &Record) -> std::io::Result<()> {
             v.to_string()
         }
     };
-    let text = format!(
+    format!(
         "{{\"stage\":\"{}\",\"class\":\"{}\",\"reason\":\"{}\",\"phase\":\"{}\",\"flags\":{},\"options\":{},\"delegated\":{},\"counts\":{:?},\"elapsed_ms\":{},\"first_module\":{},\"first_offset\":{},\"stop_module\":{},\"stop_offset\":{},\"deferred_row_module\":{},\"deferred_row_symbol\":{},\"deferred_identity\":\"{}\"}}\n",
         record.stage.label(),
         record.class.label(),
@@ -369,9 +339,7 @@ fn write_evidence(file: &mut File, record: &Record) -> std::io::Result<()> {
         opt(p[4]),
         opt(p[5]),
         record.identity,
-    );
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
+    )
 }
 
 #[cfg(test)]
@@ -436,7 +404,7 @@ mod tests {
         let id = std::process::id();
         let path = root.join(format!("nw-evidence-replacement-{id}.json"));
         let renamed = root.join(format!("nw-evidence-renamed-{id}.json"));
-        let evidence = Evidence::create(&path).unwrap();
+        let evidence = PendingEvidence::create(&path).unwrap();
         std::fs::rename(&path, &renamed).unwrap();
         std::fs::write(&path, b"replacement").unwrap();
 
@@ -457,7 +425,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         {
-            let guard = Evidence::create(&path).unwrap();
+            let guard = PendingEvidence::create(&path).unwrap();
             assert!(path.exists());
             drop(guard);
         }

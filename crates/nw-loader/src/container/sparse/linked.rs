@@ -342,11 +342,14 @@ impl<'a> SparseProcessPlan<'a> {
         }
         charge(
             &mut usage.workspace_bound,
-            object_count * (size_of::<u64>() + size_of::<Option<R::Token>>()),
+            object_count
+                * (size_of::<u64>()
+                    + size_of::<Option<R::Token>>()
+                    + size_of::<services::ObjectDecl<'_>>()),
             limits.workspace,
         )?;
         let region = service_layout
-            .objects(&services, &self, service_range)
+            .objects(&services, object_count, &self, service_range)
             .map_err(Error::Services)?;
         let mut object_tokens = reserve(object_count)?;
         object_tokens.resize(object_count, None);
@@ -404,11 +407,7 @@ impl<'a> SparseProcessPlan<'a> {
             .bind_services(&services, service_range, &mut service_tokens)
             .map_err(Error::Services)?;
         bindings
-            .bind_objects(
-                &services,
-                region.as_ref().map(|r| (r.range.start(), &r.offsets[..])),
-                &mut object_tokens,
-            )
+            .bind_objects(&services, region.as_ref(), &mut object_tokens)
             .map_err(Error::Services)?;
         // Storage exists only when an import uses it. It is charged against the
         // mapping, mapped-window and logical limits before any allocation.
@@ -623,40 +622,20 @@ impl<'a> SparseProcessPlan<'a> {
                             let backing = memory.allocate(region.range.len() as usize)?;
                             let mapping =
                                 memory.map(region.range, backing, 0, Protection::ReadWrite)?;
-                            for (index, offset) in region.offsets.iter().enumerate() {
-                                let decl = services
-                                    .object(index)
-                                    .ok_or(Error::Services(services::Error::Identity))?;
+                            for (offset, decl) in region.offsets.iter().zip(&region.declarations) {
                                 let at = GuestVa(region.range.start().0 + offset);
-                                // Re-check what layout validated, so a resolver
-                                // that answers differently now can neither
-                                // write past the region nor index out of range.
-                                let changed = Error::Services(services::Error::Layout);
+                                // The layout checked these same declarations,
+                                // including the bounds of pointer targets.
                                 match decl.init {
-                                    services::ObjectInit::Bytes(bytes)
-                                        if decl.size > 0
-                                            && bytes.len() as u64 == decl.size
-                                            && offset
-                                                .checked_add(decl.size)
-                                                .is_some_and(|end| end <= region.range.len()) =>
-                                    {
+                                    services::ObjectInit::Bytes(bytes) => {
                                         memory.write_exact(at, bytes)?
                                     }
-                                    services::ObjectInit::Pointer { target, offset }
-                                        if decl.size == 8 =>
-                                    {
-                                        let value = region
-                                            .offsets
-                                            .get(target)
-                                            .and_then(|t| region.range.start().0.checked_add(*t))
-                                            .and_then(|t| t.checked_add(offset))
-                                            .filter(|v| {
-                                                *v < region.range.start().0 + region.range.len()
-                                            })
-                                            .ok_or(changed)?;
+                                    services::ObjectInit::Pointer { target, offset } => {
+                                        let value = region.range.start().0
+                                            + region.offsets[target]
+                                            + offset;
                                         memory.write_exact(at, &value.to_le_bytes())?
                                     }
-                                    _ => return Err(changed),
                                 }
                             }
                             Some(ObjectStorage {
@@ -725,6 +704,7 @@ impl<'a> SparseProcessPlan<'a> {
                 cause: e.cause,
                 cleanup: e.cleanup,
             })?;
+        let object_offsets = region.map(|r| r.offsets).unwrap_or_default();
         Ok(DiagnosticLinkedImage {
             storage,
             usage,
@@ -737,7 +717,7 @@ impl<'a> SparseProcessPlan<'a> {
             service_range,
             service_tokens,
             objects,
-            object_offsets: region.map(|r| r.offsets).unwrap_or_default(),
+            object_offsets,
             object_tokens,
             deferred_range,
             deferred_rows,

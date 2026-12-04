@@ -387,7 +387,29 @@ impl<'a> StartupOwner<'a> {
         {
             return Err(crate::Error::Range);
         }
-        self.read(GuestVa(parameter.range().start().0 + offset), out)
+        let address = GuestVa(parameter.range().start().0 + offset);
+        let mapping_error = |error| match error {
+            nw_memory::Error::StaleMapping => crate::Error::StaleCapability,
+            error => error.into(),
+        };
+        let Some(coordinator) = &self.coordinator else {
+            // The mapping read lease excludes replacements through all aliases.
+            let lease = self
+                .memory()
+                .try_lease_read(parameter.mapping())
+                .map_err(mapping_error)?;
+            return Ok(lease.read(address, out)?);
+        };
+        let mut participant = coordinator.enter()?;
+        // Mapping edits require quiescence. This participant remains admitted
+        // through the generation check and the read in the same CPU epoch.
+        let result = self
+            .memory()
+            .protection(parameter.mapping())
+            .map_err(mapping_error)
+            .and_then(|_| participant.read(address, out));
+        participant.exit();
+        result
     }
     /// A canonical read. Before the session epoch it is a plain storage copy.
     /// Once [`Self::dispatcher`] started the coordinator, whose CPU epoch owns

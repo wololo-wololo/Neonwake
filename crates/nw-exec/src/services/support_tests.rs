@@ -514,6 +514,56 @@ fn copy_uses_canonical_overlap_when_guest_ranges_are_disjoint() {
 }
 
 #[test]
+fn copy_snapshots_small_nonmonotonic_aliases_and_refuses_large_ones() {
+    const WHOLE: u64 = 0x10_0000;
+    const SRC: u64 = 0x20_0000;
+    const DST: u64 = 0x30_0000;
+    for half in [CHUNK / 2, CHUNK] {
+        let memory = memory();
+        let backing = memory.allocate((2 * half) as usize).unwrap();
+        let map = |at, len, offset| {
+            memory
+                .map(
+                    ByteRange::new(GuestVa(at), len).unwrap(),
+                    backing,
+                    offset,
+                    Protection::ReadWrite,
+                )
+                .unwrap();
+        };
+        map(WHOLE, 2 * half, 0);
+        map(SRC, half, 0);
+        map(SRC + half, half, half);
+        map(DST, half, half);
+        map(DST + half, half, 0);
+        let mut initial = vec![0x31; (2 * half) as usize];
+        initial[half as usize..].fill(0xc7);
+        let mut driver = Driver::with_memory(Some(WALL_NS), memory);
+        let input = initial.clone();
+        let perform = move |guest: &mut Guest| {
+            guest.put(WHOLE, &input);
+            guest.call(Service::MemCopy, &[DST, SRC, 2 * half])
+        };
+        if half == CHUNK {
+            assert_eq!(
+                driver.aborts(perform),
+                (Error::UnsupportedProfile, Err(Error::Closed))
+            );
+            assert!(
+                driver.peek(WHOLE, initial.len()) == initial,
+                "rejected copy wrote bytes"
+            );
+        } else {
+            let (result, observed) =
+                driver.solo(move |guest| (perform(guest), guest.bytes(WHOLE, (2 * half) as usize)));
+            assert_eq!(result, Ok(DST as i64));
+            initial.rotate_left(half as usize);
+            assert!(observed == initial, "snapshot failed to swap the spans");
+        }
+    }
+}
+
+#[test]
 fn scans_end_at_the_last_byte_of_a_sub_page_mapping() {
     // The page holding SUB is only partly mapped, so a read to the page end
     // fails; the scan must still succeed up to the last mapped byte.

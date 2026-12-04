@@ -26,6 +26,11 @@ service. Whether the title's calls take the qualified paths is L2/L4 evidence.
 - Scans read forward in page-bounded chunks. A chunk that cannot be read whole
   is reread byte by byte, so no byte past the one a native scan stops at
   decides the outcome.
+- A copy of at most 64 KiB reads its entire source before writing. Larger
+  copies inspect the frozen canonical ranges before choosing a direction.
+  Disjoint backing ranges copy forward, contiguous aliases use backing
+  offsets, and an alias-free union of overlapping guest ranges uses guest
+  address order. Other complex canonical overlaps stop before writing.
 - A path whose result the public sources do not agree on stops the session
   with `UnsupportedProfile` (first-stop refusal). No code is guessed for it.
 - No provider blocks, waits for time or holds a wait token. Each call answers
@@ -33,13 +38,13 @@ service. Whether the title's calls take the qualified paths is L2/L4 evidence.
 
 ## Services
 
-`Service::SUPPORT` lists 15 abstract services, kept apart from `Service::ALL`
-and `Service::NETWORK`, so tables indexed by the core services stay unchanged.
+`Service::SUPPORT` lists 15 abstract services, kept apart from the core,
+network and save-data service lists, so their indices stay unchanged.
 The manifest selects them by name like any other service (`Service::each()`
-covers all three lists). Binding a console identity to one is the private
+covers all four lists). Binding a console identity to one is the private
 manifest's decision. None of them shares state, so each is its own
-single-service catalog family. The family mask is 128 bits wide and now holds
-98 services; a compile-time assertion keeps the count within it.
+single-service catalog family. A compile-time assertion keeps the service
+count within the two-word family mask.
 
 | Family | Service | Signature | Behaviour |
 | --- | --- | --- | --- |
@@ -156,8 +161,13 @@ exceeds `catalog_bound_symbol_requirements`. It is 0 without providers. A
 
 For a call over n guest bytes (h haystack and m needle bytes for `StrFind`):
 
-- `MemCopy`, `MemFill`, `StrCopyBounded`: O(n) time, O(min(n, 64 KiB)) host
-  memory, one guest read and write per chunk.
+- `MemCopy`, `MemFill`, `StrCopyBounded`: O(n) byte work,
+  O(min(n, 64 KiB)) payload memory, at most one guest read and write per
+  chunk. Larger copies also check the existing frozen address table, with
+  M mappings and S spans touched by the two ranges. The two-single-mapping
+  case takes O(log M) time and needs no metadata allocation. Split ranges
+  take O(log M + S log S) time and O(S) metadata at worst. The port caps the
+  frozen mapping count before enumerating it.
 - `StrLength`, `StrCompare(Bounded)`, `StrAppendBounded`,
   `StrToUnsignedLong`: O(n) time, one 4 KiB buffer, one guest read per page
   (two accesses per byte where a page is only partly accessible).
@@ -172,8 +182,9 @@ For a call over n guest bytes (h haystack and m needle bytes for `StrFind`):
   symbols.
 
 The guest controls n, as with a native call. The host cost per byte is a
-bounded constant, and the only host allocation that grows with guest input is
-capped (64 KiB copy chunk, 576 KiB for the needle and its table).
+bounded constant, and guest-dependent host allocations are capped (64 KiB
+copy chunk, bounded frozen mapping metadata, and 576 KiB for the needle
+and its table).
 
 ## Validation
 
@@ -185,7 +196,10 @@ over the model-port coordinator:
 - a fault on any source or destination writes nothing, including faults past
   the first 64 KiB chunk, and errno stays untouched when the end pointer
   faults;
-- overlapping copies larger than a chunk match `memmove` in both directions;
+- overlapping copies larger than a chunk match `memmove` in both directions,
+  including disjoint guest aliases on overlapping backing bytes. A small
+  swap through split aliases succeeds, and a larger swap is refused without
+  changing the backing.
 - scans that end at the last mapped byte succeed, also in a mapping shorter
   than a page;
 - the needle cap, unsupported bases and every refused random and clock path

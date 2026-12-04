@@ -324,7 +324,7 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
     pub(in crate::container) fn bind_objects<R: super::sparse::linked::services::Resolver>(
         &mut self,
         resolver: &R,
-        region: Option<(nw_memory::GuestVa, &[u64])>,
+        region: Option<&super::sparse::linked::services::Region<'_>>,
         tokens: &mut [Option<R::Token>],
     ) -> Result<(), super::sparse::linked::services::Error> {
         use super::sparse::linked::services::{Error, object_candidate};
@@ -339,20 +339,20 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
                 continue;
             };
             let slot = resolver.object_index(token)?;
-            let size = resolver.object(slot).ok_or(Error::Identity)?.size;
+            let stored = tokens.get_mut(slot).ok_or(Error::Identity)?;
+            let region = region.ok_or(Error::Layout)?;
+            let size = region.declarations.get(slot).ok_or(Error::Identity)?.size;
             if req.source.size != 0 && req.source.size != size {
                 return Err(Error::Signature);
             }
-            let (base, offsets) = region.ok_or(Error::Layout)?;
-            let offset = *offsets.get(slot).ok_or(Error::Identity)?;
-            let stored = tokens.get_mut(slot).ok_or(Error::Identity)?;
+            let offset = *region.offsets.get(slot).ok_or(Error::Identity)?;
             if stored.is_some_and(|previous| previous != token) {
                 return Err(Error::Identity);
             }
             *stored = Some(token);
             *binding = Resolution::Object {
                 slot,
-                address: nw_memory::GuestVa(base.0 + offset),
+                address: nw_memory::GuestVa(region.range.start().0 + offset),
                 size,
             };
         }

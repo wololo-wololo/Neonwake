@@ -5,6 +5,8 @@
 mod tests;
 mod windows;
 
+pub use windows::require_current_worker_limits;
+
 use std::{
     ffi::OsStr,
     io,

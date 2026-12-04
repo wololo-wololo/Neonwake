@@ -139,6 +139,51 @@ impl MappingSnapshot {
         }))
     }
 
+    /// Direction for a chunked copy of two equal-length guest ranges. A
+    /// single contiguous span on each backing gives a direction by offset.
+    /// Disjoint canonical ranges may copy forward. For overlapping guest
+    /// ranges that span mappings, an alias-free union also gives a direction.
+    /// Returns `None` if those checks cannot prove a safe direction.
+    ///
+    /// O(log M) time and no allocation for two single-mapping ranges.
+    /// Otherwise O(log M + S log S) time and O(S) metadata for S spans.
+    /// This grants no byte ownership.
+    pub fn copy_backwards(&self, src: ByteRange, dst: ByteRange) -> Result<Option<bool>, Error> {
+        if src.len() != dst.len() {
+            return Err(Error::OutOfBounds);
+        }
+        let s = self.linear_backing(src)?;
+        let d = self.linear_backing(dst)?;
+        if let (Some((sb, start, end)), Some((db, target, _))) = (s, d) {
+            return Ok(Some(sb == db && start < target && target < end));
+        }
+        if !self.overlaps(src, dst)? {
+            return Ok(Some(false));
+        }
+        let src_end = src.start().0 + src.len();
+        let dst_end = dst.start().0 + dst.len();
+        if src.start().0 < dst_end && dst.start().0 < src_end {
+            let start = src.start().min(dst.start());
+            let union = ByteRange::new(start, src_end.max(dst_end) - start.0)?;
+            if !self.range_has_aliases(union)? {
+                return Ok(Some(dst.start() > src.start()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn linear_backing(&self, range: ByteRange) -> Result<Option<(BackingId, u64, u64)>, Error> {
+        let mut spans = self.canonical_spans(range)?;
+        let (backing, start, mut end) = spans.next().ok_or(Error::OutOfBounds)?;
+        for (next_backing, next_start, next_end) in spans {
+            if next_backing != backing || next_start != end {
+                return Ok(None);
+            }
+            end = next_end;
+        }
+        Ok(Some((backing, start, end)))
+    }
+
     /// Project a fully checked readable range to its half-open backing
     /// intervals in guest address order.
     fn canonical_spans(

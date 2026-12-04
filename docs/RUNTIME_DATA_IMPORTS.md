@@ -101,9 +101,10 @@ The region is allocated only if at least one object actually binds. It is one
 canonical backing, mapped read-write at the region base, and written with
 canonical `Memory::write_exact` (the path relocation patches use) after the
 linked image's other storage is reserved and before TLS and relocation patches.
-The writer re-checks byte lengths and pointer targets with checked indexing and
-refuses (`Layout`) rather than write past the region or panic if a resolver
-answers differently; it does not re-prove a changed declaration's exact size. The extra backing, mapping,
+Layout freezes each resolver declaration once. Binding and storage creation
+use those same sizes, alignments, and initializers. Pointer initializers
+are checked against the exact target declaration before storage exists.
+Declaration metadata is charged to the workspace. The extra backing, mapping,
 mapped-view and logical bytes are charged against the existing mapping,
 window and capacity limits before allocation; `memory_capacity` is raised only
 within `logical_limit`. `LinkedImage::object_storage()` exposes the range,
