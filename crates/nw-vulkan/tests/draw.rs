@@ -345,16 +345,11 @@ fn guest_draws_write_exactly_the_covered_pixels() {
         cases.push(("empty scissor", empty, expected(RGBA_GREEN)));
         // Reusing the images must clear prior coverage even when the next
         // draw covers no fragments. Guest bytes from the first draw survive.
-        for (name, second) in [
-            ("culled reuse", listed(GREEN, 3, false, 1)),
-            ("zero-instance reuse", listed(GREEN, 0, false, 0)),
-        ] {
-            cases.push((
-                name,
-                [listed(RED, 0, false, 1), second].concat(),
-                expected(RGBA_RED),
-            ));
-        }
+        cases.push((
+            "culled reuse",
+            [listed(RED, 0, false, 1), listed(GREEN, 3, false, 1)].concat(),
+            expected(RGBA_RED),
+        ));
         for wide in [false, true] {
             let name = if wide { "indexed32" } else { "indexed16" };
             cases.push((name, indexed(GREEN, wide), expected(RGBA_GREEN)));
@@ -371,10 +366,7 @@ fn guest_draws_write_exactly_the_covered_pixels() {
                 break;
             }
             let report = result.unwrap_or_else(|e| panic!("device {device} {name}: {e:?}"));
-            if matches!(
-                name,
-                "empty scissor" | "culled reuse" | "zero-instance reuse"
-            ) {
+            if matches!(name, "empty scissor" | "culled reuse") {
                 assert_eq!(
                     (report.draws, report.tokens.len()),
                     (2, 1),

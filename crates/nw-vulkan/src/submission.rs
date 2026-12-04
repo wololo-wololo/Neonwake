@@ -35,6 +35,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod tests;
+
 /// Code bytes captured for a program whose length only its decode finds:
 /// the compiler's 16,384-instruction budget, cut at the end of its mapping.
 pub const MAX_PROGRAM_BYTES: u64 = 64 * 1024;

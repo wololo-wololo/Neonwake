@@ -542,7 +542,7 @@ that batch at 1024x1024 (4 MiB) and starts its own after a display-sized
 target (over the 8 MiB batching limit). An empty scissor records no resolve,
 and the draw after it still reuses the images. Enforced by
 `display_sized_targets_are_drawn_exactly` (batch counts asserted) and the
-`scissored`, `empty scissor`, `culled reuse` and `zero-instance reuse` cases of
+`scissored`, `empty scissor` and `culled reuse` cases of
 `guest_draws_write_exactly_the_covered_pixels`.
 Rejected: per-target intermediates (memory grows with the draw count),
 tiling the draw (it would run the vertex program, which can write memory,

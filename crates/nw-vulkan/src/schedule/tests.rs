@@ -1892,6 +1892,10 @@ fn odd_sized_draw_preserves_exact_coverage() {
             continue;
         };
         let mut draw = guest_triangle();
+        // Even a referenced draw must ignore unrelated side-table geometry
+        // when the driver allocates its shared images.
+        let mut unused = draw.clone();
+        unused.scissor = [0, 0, u32::MAX, u32::MAX];
         for culled in [false, true] {
             memory.write_exact(start, &[0xa5; 8]).unwrap();
             draw.cull_front = culled;
@@ -1901,7 +1905,7 @@ fn odd_sized_draw_preserves_exact_coverage() {
                 &[Operation::GuestDraw { draw: 0 }],
                 Vec::new(),
                 Vec::new(),
-                vec![draw.clone()],
+                vec![draw.clone(), unused.clone()],
             ) {
                 Ok(token) => token,
                 Err(Error::Unsupported) if !culled => break,
