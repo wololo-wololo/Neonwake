@@ -26,7 +26,7 @@ fixtures in `attributes.rs`, `sparse/linked/weak.rs`, `catalog/coverage.rs` and
 | Unknown bits | Covered | every reserved bit 16..47 in both directions, every single flag bit, zero, `0x1f`, `0xffff`, other direction's value, unknown tags, orphan IDs |
 | Missing strong symbols | Covered | a strong reference in a proven scope stays `MissingProvider`, a hidden definition is not absence evidence, unresolved strong references refuse the patch plan |
 | Weak relocation results: absent weak | Covered by #191 | targets prefilled with a sentinel read zero after linking for 64-bit, GLOB_DAT and JUMP_SLOT; nonzero addends refuse |
-| Weak relocation results: other uses of an absent weak | **Gap** | no fixture for an absent weak symbol used by a relocation kind outside 64-bit/GLOB_DAT/JUMP_SLOT; the refusal path is untested |
+| Weak relocation results: other uses of an absent weak | **Gap (narrowed during implementation)** | inspection admits only kinds 0, 1, 6, 7, 8 and 16..18; `NONE` and `RELATIVE` need symbol zero and TLS kinds a TLS symbol, so a function symbol can only be used by 64-bit, GLOB_DAT or JUMP_SLOT. The reachable refused use is a nonzero addend, covered for each kind; the gap is that this check runs only inside the patch plan |
 | Weak relocation results: bound weak rows | **Gap** | resolutions are checked, but no fixture reads the value written for a weak reference bound to its candidate, or for a reference to a non-preemptible weak definition |
 
 ### Item 2: independent reporting of the unchanged-profile attempt
@@ -70,10 +70,13 @@ fixtures in `attributes.rs`, `sparse/linked/weak.rs`, `catalog/coverage.rs` and
 3. The weak gate is computed by a function that takes the strict plan's result,
    so tests can supply each refusal; a test fails if a refusal is reported as
    zero or as `classified`.
-4. Fixtures: absent weak uses through every other admissible relocation kind
-   and TLS kinds refuse in both the gate and the link; written values for a
+4. Fixtures: the absent-weak use check agrees with the link for every admitted
+   kind and addend, and refuses beside an unrelated unresolved row that stops
+   the patch plan first (other kinds cannot reach it; see the table); written
+   values for a
    weak reference bound to a protected weak or global candidate and for a
-   reference to a protected weak definition of the same module; an
+   reference to a protected weak definition of the same module, and the
+   service entry written for a catalog-bound weak reference; an
    integration test where a dependency is missing and an absent weak use is
    inadmissible, reported as `absent-weak-use` while the reason stays
    `missing-dependency`.
@@ -89,3 +92,11 @@ Console meaning of individual attribute flag bits, interposition, symbol
 versioning and module attributes stay unproven and refused. `Limit` from the
 strict plan is not reachable through `startup-check` today (preflight already
 enforces the same symbol limit); it is still reported rather than hidden.
+
+## Result
+
+Implemented as planned. The previously silent case is now a typed gate: a
+strict-plan refusal is `weak-binding-limit` or `weak-binding-allocation`, and an
+inadmissible absent-weak use is `absent-weak-use` while the dependency gate still
+refuses. Validation and the private repeat of the unchanged-profile attempt are
+recorded with the pull request; private details stay in ignored `local/`.
