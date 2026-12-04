@@ -117,8 +117,9 @@ pub enum Service {
     /// `(handle, state out, STATE_LEN bytes) -> 0` (#136). Errors
     /// (answered, the site skips the frame): [`Local::read`].
     InputRead,
-    /// `(handle, information out) -> 0` (#136): always refused, because
-    /// the information record is unproven beyond one field read.
+    /// `(handle, information out)` (#136): always refused before any byte
+    /// is touched, because neither the record nor the call the site makes
+    /// after a 0 answer is proven.
     InputInformation,
     /// `() -> 0` (#136): the host shows no splash screen, so none remains
     /// after the call. Arguments are not read.
@@ -248,7 +249,8 @@ impl Service {
     /// Whether this service answers a decoded console call site whose error
     /// convention is unproven: every error, a bad-argument fault included,
     /// is then refused (`Error::UnsupportedProfile`) rather than answered
-    /// with an invented code. Success is 0, which those sites ignore.
+    /// with an invented code. Success, where there is one, is 0. The open
+    /// and read sites branch on any failure, so those errors are answered.
     fn refuses_errors(self) -> bool {
         matches!(
             self,
