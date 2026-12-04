@@ -207,3 +207,46 @@ fn binding_error_discards_provisional_outputs_before_prefix_flush() {
     }
     assert!(ran > 0, "no device published the copy prefix");
 }
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn successful_binding_reuse_publishes_the_new_write_once() {
+    let mut ran = 0;
+    for device in 0..crate::discover().unwrap().len() {
+        let f = Fixture::new();
+        f.memory
+            .protect(f.memory.resolve(f.a).unwrap(), Protection::ReadWrite)
+            .unwrap();
+        let Ok(mut scheduler) = Scheduler::new(f.memory.clone(), device, 2, 64 << 20) else {
+            continue;
+        };
+        let before = [f.version(f.a), f.version(f.b), f.version(f.c)];
+        let mut executor = Executor::new(scheduler.device_waves());
+        let mut batch = Batch::default();
+        let mut report = Report::default();
+        f.queue_copy(&mut scheduler, &mut executor, &mut batch, &mut report);
+        let indices = executor
+            .bind_ranges(&mut scheduler, &mut batch, 1, &[(f.a, true)], &mut report)
+            .unwrap();
+        batch.operations.push(Operation::Fill {
+            target: indices[0],
+            value: 0x8765_4321,
+        });
+        executor
+            .flush(&mut scheduler, &mut batch, 2, &mut report)
+            .unwrap();
+        assert_eq!(report.tokens.len(), 1);
+        assert_eq!(scheduler.stats().published, 1);
+        assert_eq!(f.word(f.a), 0x8765_4321);
+        assert_eq!(f.word(f.b), SOURCE, "copy reads before the later fill");
+        assert_eq!(f.version(f.a), (before[0].0, before[0].1 + 1));
+        assert_eq!(f.version(f.b), (before[1].0, before[1].1 + 1));
+        assert_eq!(f.version(f.c), before[2]);
+        assert_eq!(f.memory.stats().unwrap().pending_publications, 0);
+        assert!(scheduler.validation_messages().is_empty());
+        scheduler.finish().unwrap();
+        assert_eq!(scheduler.retained_device_objects(), 0);
+        ran += 1;
+    }
+    assert!(ran > 0, "no device published the read-to-write transition");
+}
