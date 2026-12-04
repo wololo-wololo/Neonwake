@@ -8,7 +8,9 @@
 //! [`Executor`]; it is complete only once its effects are published. A
 //! registered display buffer is a checked canonical range; a flip is
 //! accepted only for a registered, still-mapped buffer, after every earlier
-//! submission published, and records the backing version it shows.
+//! submission published, and records the backing version it shows. A flip
+//! a submission carries ([`nw_gpu::builder`]) is the same flip, performed
+//! once every earlier command of that submission published.
 //!
 //! Not done: presenting a flipped buffer to a host window, vblank timing
 //! and asynchronous completion (submissions complete before they return).
@@ -86,7 +88,9 @@ pub struct Flip {
     pub shown: Option<Shown>,
     /// The caller's flip argument, returned unchanged.
     pub argument: u64,
-    /// The submission count when the flip was accepted.
+    /// The submission count when the flip was accepted. A flip a submission
+    /// carries counts that submission, whose earlier commands published
+    /// before it and whose later ones run after it.
     pub after: u64,
 }
 
@@ -106,11 +110,13 @@ struct Display {
     last: Option<Flip>,
 }
 
+type Displays = [Option<Display>; MAX_DISPLAYS];
+
 /// One queue's submission and display state.
 pub struct Provider {
     scheduler: Scheduler,
     executor: Executor,
-    displays: [Option<Display>; MAX_DISPLAYS],
+    displays: Displays,
     /// Submissions accepted, each complete before `submit` returned.
     submitted: u64,
 }
@@ -148,26 +154,18 @@ impl Provider {
     /// Closes a display, dropping its registrations. A closed handle is
     /// invalid until it is returned by a later open.
     pub fn close_display(&mut self, display: u32) -> Result<(), Error> {
-        let slot = self.slot(display)?;
+        let slot = slot(&self.displays, display)?;
         self.displays[slot] = None;
         Ok(())
     }
 
     /// Whether `display` is an open display's handle. O(1).
     pub fn is_open(&self, display: u32) -> bool {
-        self.slot(display).is_ok()
-    }
-
-    fn slot(&self, display: u32) -> Result<usize, Error> {
-        let slot = (display as usize).wrapping_sub(1);
-        match self.displays.get(slot) {
-            Some(Some(_)) => Ok(slot),
-            _ => Err(Error::InvalidDisplay),
-        }
+        slot(&self.displays, display).is_ok()
     }
 
     fn display(&mut self, display: u32) -> Result<&mut Display, Error> {
-        let slot = self.slot(display)?;
+        let slot = slot(&self.displays, display)?;
         self.displays[slot].as_mut().ok_or(Error::InvalidDisplay)
     }
 
@@ -227,8 +225,12 @@ impl Provider {
 
     /// Decodes the `dwords` of commands at `commands` from canonical memory
     /// and executes them in order. Every earlier submission has published,
-    /// so this is the commands' fetch point. Returns the submission number
-    /// and what it did; on failure nothing after the refused command ran.
+    /// so this is the commands' fetch point. A flip the commands carry is
+    /// [`Provider::show`] at its place in that order; its refusal is
+    /// [`submission::Error::Flip`]. Returns the submission number and what
+    /// it did; on failure nothing after the refused command ran, and the
+    /// number is not issued: the next submission takes it, so a flip the
+    /// refused submission performed counts that next submission too.
     pub fn submit(
         &mut self,
         queue: Queue,
@@ -237,12 +239,32 @@ impl Provider {
     ) -> Result<(u64, Report), Error> {
         let decoded =
             decode::decode(self.memory(), queue, commands, dwords).map_err(Error::Decode)?;
-        let report = self
-            .executor
-            .execute(&mut self.scheduler, &decoded)
+        let Self {
+            scheduler,
+            executor,
+            displays,
+            submitted,
+        } = self;
+        let after = *submitted + 1;
+        let report = executor
+            .execute_presenting(scheduler, &decoded, |memory, command, flip| {
+                show(
+                    memory,
+                    displays,
+                    flip.display,
+                    flip.index,
+                    flip.argument,
+                    after,
+                )
+                .map(drop)
+                .map_err(|error| submission::Error::Flip {
+                    command,
+                    error: Box::new(error),
+                })
+            })
             .map_err(Error::Execute)?;
-        self.submitted += 1;
-        Ok((self.submitted, report))
+        *submitted = after;
+        Ok((after, report))
     }
 
     /// Whether submission `id` completed: every accepted submission did
@@ -256,46 +278,30 @@ impl Provider {
     /// remapped since registration, and with [`Error::InvalidRange`] while
     /// it can't be read (`Busy` under a CPU writer's lease). O(log M).
     pub fn flip(&mut self, display: u32, index: u32, argument: u64) -> Result<Flip, Error> {
-        let slot = self.slot(display)?;
-        let registered = self.displays[slot]
-            .as_ref()
-            .and_then(|d| d.buffers.get(index as usize).copied().flatten())
-            .ok_or(Error::InvalidBuffer)?;
-        let current = self.memory().resolve(registered.range);
-        if current.ok() != Some(registered.mapping) {
-            return Err(Error::StaleBuffer);
-        }
-        // Only a retired mapping is stale; a busy one (a CPU writer holds it)
-        // is a transient refusal, not a changed buffer.
-        let lease = self
-            .memory()
-            .try_lease_read(registered.mapping)
-            .map_err(|e| match e {
-                nw_memory::Error::StaleMapping => Error::StaleBuffer,
-                e => Error::InvalidRange(e),
-            })?;
-        let (_, version) = lease.backing_version().map_err(Error::InvalidRange)?;
-        self.record(slot, Some(Shown { index, version }), argument)
+        // No index above `i32::MAX` is registered.
+        let index = i32::try_from(index).unwrap_or(i32::MIN);
+        self.show(display, index, argument)
     }
 
     /// Flips `display` to no buffer (a blank output), after every earlier
     /// submission. O(1).
     pub fn blank(&mut self, display: u32, argument: u64) -> Result<Flip, Error> {
-        let slot = self.slot(display)?;
-        self.record(slot, None, argument)
+        self.show(display, BLANK, argument)
     }
 
-    /// Records an accepted flip of the open display in `slot`.
-    fn record(&mut self, slot: usize, shown: Option<Shown>, argument: u64) -> Result<Flip, Error> {
-        let flip = Flip {
-            shown,
+    /// [`Provider::flip`] for an index of at least 0, [`Provider::blank`]
+    /// for -1, and [`Error::InvalidBuffer`] for any other index of an open
+    /// display. The display is checked first. O(log M).
+    pub fn show(&mut self, display: u32, index: i32, argument: u64) -> Result<Flip, Error> {
+        let memory = self.scheduler.memory();
+        show(
+            memory,
+            &mut self.displays,
+            display,
+            index,
             argument,
-            after: self.submitted,
-        };
-        let d = self.displays[slot].as_mut().ok_or(Error::InvalidDisplay)?;
-        d.flips += 1;
-        d.last = Some(flip);
-        Ok(flip)
+            self.submitted,
+        )
     }
 
     /// Flips accepted on `display` and the last one.
@@ -303,4 +309,66 @@ impl Provider {
         let d = self.display(display)?;
         Ok((d.flips, d.last))
     }
+}
+
+/// The buffer index of a blank flip.
+const BLANK: i32 = -1;
+
+/// The slot of open display `display`. O(1).
+fn slot(displays: &Displays, display: u32) -> Result<usize, Error> {
+    let slot = (display as usize).wrapping_sub(1);
+    match displays.get(slot) {
+        Some(Some(_)) => Ok(slot),
+        _ => Err(Error::InvalidDisplay),
+    }
+}
+
+/// Flips `display` to buffer `index` (-1: blank) and records the flip as
+/// accepted after `after` submissions. See [`Provider::show`]. O(log M).
+fn show(
+    memory: &Memory,
+    displays: &mut Displays,
+    display: u32,
+    index: i32,
+    argument: u64,
+    after: u64,
+) -> Result<Flip, Error> {
+    let slot = slot(displays, display)?;
+    let d = displays[slot].as_mut().ok_or(Error::InvalidDisplay)?;
+    let shown = match index {
+        BLANK => None,
+        ..BLANK => return Err(Error::InvalidBuffer),
+        _ => {
+            let registered = d
+                .buffers
+                .get(index as usize)
+                .copied()
+                .flatten()
+                .ok_or(Error::InvalidBuffer)?;
+            if memory.resolve(registered.range).ok() != Some(registered.mapping) {
+                return Err(Error::StaleBuffer);
+            }
+            // Only a retired mapping is stale; a busy one (a CPU writer holds
+            // it) is a transient refusal, not a changed buffer.
+            let lease = memory
+                .try_lease_read(registered.mapping)
+                .map_err(|e| match e {
+                    nw_memory::Error::StaleMapping => Error::StaleBuffer,
+                    e => Error::InvalidRange(e),
+                })?;
+            let (_, version) = lease.backing_version().map_err(Error::InvalidRange)?;
+            Some(Shown {
+                index: index as u32,
+                version,
+            })
+        }
+    };
+    let flip = Flip {
+        shown,
+        argument,
+        after,
+    };
+    d.flips += 1;
+    d.last = Some(flip);
+    Ok(flip)
 }

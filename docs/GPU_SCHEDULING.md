@@ -372,7 +372,8 @@ quarantine policy. Those failure paths lack dedicated fault injection here.
 
 ## Ordered guest submissions (#142)
 
-`nw_vulkan::submission::Executor::execute(&mut scheduler, &decoded)` runs one
+`nw_vulkan::submission::Executor::execute(&mut scheduler, &decoded)` (or
+`execute_presenting`, which also performs flips through a display) runs one
 [decoded](GPU_COMMANDS.md) submission on the scheduler's queue against
 canonical memory, in command order. It replaces none of the contract above.
 It adds two operations and the code that turns commands into them:
@@ -404,6 +405,7 @@ For each command, the executor:
 | `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order |
 | `Wait` | The batch is flushed and published, then the condition is checked on canonical memory. A false condition is `WaitUnsatisfied`: nothing on this queue can make it true. |
 | `Draw` | Refused (`Unsupported`). Graphics launches are a later slice. |
+| `Flip` | The batch is flushed and published, then the caller's display performs the flip (`execute_presenting`'s `present`) before any later command runs. Reported in `Report::flips`. A display refusal is `Error::Flip`; `execute` has no display and refuses every flip (`Unsupported`). |
 
 Authority is per operation. Register state comes from the command's own
 position. Code and descriptor words are read only after every earlier

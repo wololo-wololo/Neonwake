@@ -506,7 +506,7 @@ fn leaders() -> impl Iterator<Item = Service> {
 }
 
 #[test]
-fn display_submission_sleep_and_event_queue_services_form_their_families() {
+fn gpu_services_form_display_submission_and_command_families() {
     use Service::*;
     let members = |leader| {
         Service::ALL
@@ -541,6 +541,19 @@ fn display_submission_sleep_and_event_queue_services_form_their_families() {
     assert_eq!(
         members(EventQueueCreate),
         [EventQueueCreate, EventQueueDelete, EventQueueWait]
+    );
+    // The command-buffer builders are a library of their own; the other
+    // builder calls, the compute ones among them, have no service yet.
+    assert_eq!(
+        members(GpuCommandFlip),
+        [
+            GpuCommandFlip,
+            GpuCommandWaitSafe,
+            GpuCommandEvent,
+            GpuCommandNop,
+            GpuCommandStall,
+            GpuCommandSetNop
+        ]
     );
 }
 

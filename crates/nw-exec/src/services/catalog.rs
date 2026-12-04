@@ -178,6 +178,8 @@ pub(super) const fn family(service: Service) -> Service {
         GpuSubmitDraw | GpuSubmitCompute | GpuDebugRegister => GpuSubmitDraw,
         SleepMicros => SleepMicros,
         EventQueueCreate | EventQueueDelete | EventQueueWait => EventQueueCreate,
+        GpuCommandFlip | GpuCommandWaitSafe | GpuCommandEvent | GpuCommandNop | GpuCommandStall
+        | GpuCommandSetNop => GpuCommandFlip,
     }
 }
 const TOTAL_SERVICES: usize = Service::ALL.len() + Service::NETWORK.len();

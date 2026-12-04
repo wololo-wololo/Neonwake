@@ -387,3 +387,38 @@ fn work_the_scheduler_still_holds_publishes_before_memory_is_read() {
         assert!(scheduler.validation_messages().is_empty());
     }
 }
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn a_flip_without_a_display_is_refused_after_the_work_before_it() {
+    let m = memory();
+    for (device, mut scheduler) in schedulers(&m) {
+        let mut executor = Executor::new(scheduler.device_waves());
+        m.write_exact(GuestVa(A), &bytes(&[0; 2])).unwrap();
+        let flip = nw_gpu::builder::Flip {
+            display: 1,
+            index: 0,
+            mode: 0,
+            argument: 0,
+        };
+        let words = [
+            write_data(A, &[1]),
+            flip.encode().to_vec(),
+            write_data(A + 4, &[2]),
+        ]
+        .concat();
+        m.write_exact(GuestVa(COMMANDS), &bytes(&words)).unwrap();
+        let decoded = decode(&m, Queue::Graphics, GuestVa(COMMANDS), words.len() as u32).unwrap();
+        assert_eq!(
+            executor.execute(&mut scheduler, &decoded),
+            Err(Error::Unsupported {
+                command: 1,
+                what: "flip without a display",
+            }),
+            "device {device}"
+        );
+        assert_eq!(read(&m, A, 2), [1, 0], "only the write before it ran");
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+}

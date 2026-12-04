@@ -4,10 +4,12 @@
 submission and display providers call. They run on the
 [ordered executor](GPU_SCHEDULING.md#ordered-guest-submissions-142). The
 handlers perform the work. Eleven abstract guest services marshal guest
-arguments and records into them ([Guest services](#guest-services)). Their
-shapes come from the decoded call sites of the target's display and driver
-imports; binding the imports to them is the private requirement matrix's
-decision ([Binding](#binding)).
+arguments and records into them ([Guest services](#guest-services)), and
+three command-buffer builders append flips and events to a guest draw
+command buffer ([Command-buffer builders](#command-buffer-builders)). Their
+shapes come from the decoded call sites of the target's display, driver
+and command-buffer imports; binding the imports to them is the private
+requirement matrix's decision ([Binding](#binding)).
 
 ## What is implemented
 
@@ -16,10 +18,11 @@ decision ([Binding](#binding)).
 | `open_display`, `close_display`, `is_open` | Handles 1–4 (`MAX_DISPLAYS`). A closed handle stays invalid until a later open returns it. |
 | `register_buffer(display, index, address, attributes)` | Checks the attributes: RGBA8 or BGRA8, 1–8192 pixels, pitch at least the width. Resolves the whole range to one mapping and takes a nonblocking read lease, released at once, so the range is readable now; no lease is held while registered. Records the mapping identity. Indices 0–15 (`MAX_BUFFERS`); an occupied index is `BufferInUse`. |
 | `unregister_buffer`, `attributes` | Checked against the display and index |
-| `submit(queue, commands, dwords)` | Decodes the commands from canonical memory and executes them in order (`Executor::execute`). Every earlier submission has published, so this is their fetch point. Returns the submission number and its report: dispatches, transfers and interrupting releases. |
+| `submit(queue, commands, dwords)` | Decodes the commands from canonical memory and executes them in order (`Executor::execute_presenting`). Every earlier submission has published, so this is their fetch point. A flip in the commands is `show` at its place: after every earlier command published, before any later one runs. Returns the submission number and its report: dispatches, transfers, interrupting releases and flips. A refused flip is `Execute(Flip { command, error })`. |
 | `completed(id)` | True for every submission number returned. A submission is complete before `submit` returns. A provider-side query: no guest service exposes it, since no decoded call site asks. |
 | `flip(display, index, argument)` | Accepted only for a registered buffer whose range still resolves to the mapping it was registered with: unmap or remap makes it `StaleBuffer`. A buffer a CPU writer's lease holds is `InvalidRange(Busy)`, not stale. Records the argument, the submission count before the flip and the buffer shown with its canonical backing version, which includes every earlier submission's writes. |
 | `blank(display, argument)` | A flip that shows no buffer, recorded like any other flip. |
+| `show(display, index, argument)` | `flip` for an index of at least 0, `blank` for -1, `InvalidBuffer` for any other index; the display is checked first. Shared by the flip service and flips in the commands. A flip in a submission's commands records that submission's number as its count; a direct flip records the count of completed submissions. |
 | `flip_status(display)` | Flip count and the last flip |
 
 Errors are typed (`provider::Error`). Malformed commands fail with the
@@ -31,7 +34,9 @@ decoder's reason. Execution refusals carry the refused command's index.
 that `Dispatcher::install_gpu` installs (`gpu` feature); the debug
 registration needs none. They form two catalog families, each admitted
 only complete in one module/library scope: the display family, led by
-`DisplayOpen`, and the submission family, led by `GpuSubmitDraw`.
+`DisplayOpen`, and the submission family, led by `GpuSubmitDraw`. The
+three command-buffer builders are a third family, described
+[below](#command-buffer-builders).
 
 `install_gpu(provider, formats)` also takes the binding's pixel-format
 words: each 64-bit guest format word the attribute service accepts and the
@@ -120,7 +125,7 @@ Answers:
 | Buffer unmapped or remapped since registration | `ESTALE` |
 | Unmapped, empty, overflowing or forbidden buffer, entries or record | `EFAULT` |
 | Display capacity | `EAGAIN` |
-| Any refused submission: a bad record, flags or queue, an unreadable command buffer, a decode refusal, or a command the executor does not run (draws, unsatisfied waits, unmodelled launches, GPU-detected guest faults) | the session stops: `UnsupportedProfile` |
+| Any refused submission: a bad record, flags or queue, an unreadable command buffer, a decode refusal, or a command the executor does not run (draws, unsatisfied waits, unmodelled launches, GPU-detected guest faults, a flip the display refuses) | the session stops: `UnsupportedProfile` |
 | Scheduler failure or timeout | the session stops: `Host`, admission closed |
 | Memory failure other than the above (also in decoding or a shader fetch) | the session stops: `Memory` |
 | No provider installed (or no `gpu` feature) | the session stops: `UnsupportedProfile` |
@@ -197,7 +202,7 @@ detection, and the answer is pinned by the error table test.
 - Decision: two families, display and submission, each named by its first
   member, because they are separate provider groups and a scope must supply
   a family whole (enforced by
-  `gpu_services_form_a_display_and_a_submission_family`,
+  `gpu_services_form_display_submission_and_command_families`,
   `every_family_is_admitted_only_complete_in_one_scope`).
 - Decision: a failed submission that cannot prove its work drained closes
   memory admission, rather than entering a coordinator GPU phase, because
@@ -223,7 +228,7 @@ detection, and the answer is pinned by the error table test.
   by `a_second_provider_is_not_installed`).
 - Decision: no service for tessellation ring setup, flip events, flip rate
   or buffer attribute changes, because their shapes are not decoded. This is
-  an absence, not a check: `gpu_services_form_a_display_and_a_submission_family`
+  an absence, not a check: `gpu_services_form_display_submission_and_command_families`
   pins both families' members, so adding one is a visible change.
 
 ### Binding
@@ -236,9 +241,10 @@ imports is a first-stop refusal.
 The first frame also depends on work outside these services:
 
 - Per-frame flips come from the GPU command stream: the decoded flip-submit
-  call sites are at shutdown only (a blank flip). A flip packet in a draw
-  command buffer is the ordered executor's to decode and run (#142/#163);
-  until it does, a submission carrying one stops the session.
+  call sites are at shutdown only (a blank flip). The flip builder appends
+  them to the draw command buffer and the executor performs them in order
+  ([Command-buffer builders](#command-buffer-builders)); the compute
+  builders and the other library calls have no service yet.
 - Draw packets are refused by the executor (#163).
 - The present loop waits on a flip event through the kernel event queue;
   flip events have no service yet.
@@ -250,6 +256,187 @@ Also not done:
 - Asynchronous completion and completion events.
 - More than one queue of each kind.
 
+## Command-buffer builders
+
+The draw command buffer is built by a library whose calls are host
+imports, so what a builder appends is the repository's encoding, read only
+by the decoder and the executor. Where a hardware packet means what the
+call asks, that packet is written. Six builder services
+(`nw_exec::services::commands`) form their own catalog family, led by
+`GpuCommandFlip`. They write guest memory only, so they need no provider
+and run without the `gpu` feature.
+
+| Service | Signature | Work |
+| --- | --- | --- |
+| `GpuCommandFlip` | `(command buffer, i32 display, i32 buffer or -1, i32 mode, i64 argument) -> packet` | Appends a flip (7 dwords) |
+| `GpuCommandWaitSafe` | `(command buffer, i32 display, i32 buffer) -> packet` | Appends nothing |
+| `GpuCommandEvent` | `(command buffer, u32 event, u32 0) -> packet` | Appends an `EVENT_WRITE` (2 dwords): `CS_PARTIAL_FLUSH` (7), `VS_PARTIAL_FLUSH` (0xf) or `PS_PARTIAL_FLUSH` (0x10) with event index 4, or `FLUSH_AND_INV_DB_META` (0x2c) or `FLUSH_AND_INV_CB_META` (0x2e) with index 0 |
+| `GpuCommandStall` | `(command buffer) -> packet` | Appends a `PFP_SYNC_ME` (2 dwords) |
+| `GpuCommandNop` | `(command buffer, u32 dwords) -> packet` | Appends NOPs filling exactly `dwords` dwords (none for 0) |
+| `GpuCommandSetNop` | `(u64 address, u32 dwords) -> address` | Writes NOPs filling exactly `dwords` dwords at a dword-aligned address; no command buffer |
+
+- Command buffer: the guest allocates and initialises its own
+  `COMMAND_BUFFER_LEN` (0x38) byte object, little-endian: begin (`u64` at
+  0), end (`u64` at 8), cursor (`u64` at 0x10, the next dword's address),
+  current chunk end (`u64` at 0x18), an out-of-space callback (a guest
+  function, `u64` at 0x20), its user data (`u64` at 0x28) and a count of
+  reserved dwords (`u32` at 0x30). The guest reads the cursor itself: it
+  pads a chunk with `((chunk end - cursor) >> 2) - reserved` NOP dwords
+  (clamped at 0) and submits from the begin with the dwords up to the
+  cursor. The object is checked readable and writable by marshalling and
+  read and written through service access, never staged.
+- A builder reads only the cursor, the chunk end and the reserved count.
+  It writes its packet at the cursor, advances the cursor by exactly the
+  packet's length and answers the cursor before the call: the address of
+  the packet it wrote (of an empty one for no packet). Begin, end, the
+  callback, its user data and the reserved count are never written.
+- A packet must end at or before the chunk end less the reserved dwords.
+  When it does not, the session stops: the library would call the guest's
+  out-of-space callback, and a service cannot call guest code.
+- Padding (`nw_gpu::builder::nops`): NOPs of at most 0x4000 dwords, the
+  one-dword NOP (`0xFFFF1000`) for a single dword. Only each NOP's header
+  and first payload dword (0) are written; the rest keeps its bytes, which
+  the command processor skips.
+- Flip packet (`nw_gpu::builder`): a type-3 `NOP` of 7 dwords whose payload
+  is the signature `NWFL` (0x4E57464C), the display, the buffer index, the
+  mode and the argument (low dword first). The command processor skips a
+  NOP, so it carries host data as drivers' NOP-embedded markers do. The
+  decoder turns it into `Op::Flip` on the graphics queue only; a signed NOP
+  of any other length is malformed.
+- The executor flushes and publishes every earlier command, then calls
+  `show` with the flip's display, index and argument; no later command runs
+  before it. The flip mode is carried, not interpreted, as for
+  `DisplaySubmitFlip`. The flip status service reports it like any other
+  flip.
+- Submission: `GpuSubmitDraw` reads the commands' address and dwords from
+  the guest's submission record, so a built buffer is submitted unchanged.
+
+A builder answers an address or stops the session (`UnsupportedProfile`)
+with guest memory unchanged: a null, unmapped or read-only object or packet
+range, a misaligned cursor or NOP address, a non-empty packet past the chunk end less
+the reserved dwords (or a reserve larger than the address below the chunk
+end), a packet that would overwrite its own object, an event outside the
+set or a non-zero last event argument.
+
+Not served, so a call is a first-stop refusal: the compute command-buffer
+builders (event write and acquire memory on an asynchronous compute
+buffer with the same object layout) and the other library calls.
+
+### Builder decisions
+
+- Decision: builders use the guest's own 0x38-byte command-buffer object,
+  because the guest allocates and initialises it and reads its cursor
+  itself to pad and to size its submission; a model of our own would leave
+  the guest's cursor stale. Only the cursor is written (enforced by
+  `builders_append_their_packets_and_advance_the_cursor`, which compares
+  the whole object, with the callback and user data set, before and after).
+- Decision: a builder answers the address of the packet it wrote, because
+  the guest stores builder answers; a call that writes nothing answers the
+  cursor, the address of an empty packet. `GpuCommandSetNop` answers its
+  address. The set-NOP answer is not decoded, only its arguments (enforced
+  by `builders_append_their_packets_and_advance_the_cursor` and
+  `set_nop_writes_nops_at_an_address_and_answers_it`).
+- Decision: room is the chunk end less the reserved dwords, and running out
+  of it stops the session, because that is the room the guest counts, and
+  the library's answer to a full chunk is the guest's callback, guest code a
+  service cannot call. A call that writes nothing (zero padding, a wait
+  until safe) needs no room, so it is answered even when the cursor is
+  inside the reserve: the guest clamps its padding at 0 and asks for none
+  there (enforced by
+  `builders_fill_up_to_the_reserve_and_around_their_object` and
+  `builder_refusals_stop_the_session_with_nothing_written`, 30 cases).
+- Decision: a builder never answers an error; every refusal stops the
+  session, because the guest checks no builder answer as an error, and an
+  error would drop the command from the submission unseen (enforced by
+  `builder_refusals_stop_the_session_with_nothing_written`).
+- Decision: padding writes real NOPs, maximal ones then the rest, the
+  one-dword NOP for one dword, and writes each NOP's first payload dword,
+  because the decoder already walks these exactly as the command processor
+  does, and stale bytes under a NOP header could otherwise begin with the
+  flip signature and turn padding into a flip. Writing only a header and
+  one dword per 0x4000 keeps padding O(dwords / 0x4000) writes (enforced by
+  `nops_fill_exactly_the_dwords_asked`,
+  `long_padding_is_maximal_nops_then_the_rest`,
+  `every_builder_packet_decodes_as_its_command` and
+  `a_built_command_buffer_decodes_from_its_submission_record`, which pads
+  over a stale flip).
+- Decision: the parser stall is a `PFP_SYNC_ME`, the hardware packet that
+  holds the prefetch parser until the micro engine catches up, which the
+  decoder already skips on graphics: the executor fetches and runs commands
+  in order, so it is ordering only (enforced by `the_stall_is_a_pfp_sync_me`
+  and `every_builder_packet_decodes_as_its_command`).
+- Decision: the event builder accepts the compute, vertex and pixel partial
+  flushes (index 4) and the color and depth metadata flush-and-invalidate
+  events (index 0), each with a zero last argument, and the executor runs
+  them as ordering only, because an addressless event writes no guest
+  memory, every operation already waits on the accesses it conflicts with
+  and batches publish in order, and the host keeps no metadata cache
+  (draws are refused). The hardware index is the one the decoder requires,
+  so no other event mode can be written. Any other event stays refused
+  (enforced by `only_the_listed_events_have_a_packet`,
+  `addressless_flushes_require_their_engine_and_hardware_index` and
+  `builder_refusals_stop_the_session_with_nothing_written`). When draws
+  render to compressed targets, the metadata events must be revisited.
+- Decision: the compute command-buffer builders stay unserved, because the
+  acquire-memory call's two control words are not decoded and the decoder
+  runs only an all-zero `ACQUIRE_MEM`: writing that would silently drop the
+  requested range and cache actions. The compute event's types are not
+  decoded either, and on its own it does not advance the decoded sequence,
+  which calls both (enforced by
+  `gpu_services_form_display_submission_and_command_families`, which pins
+  the family to the six graphics builders).
+- Decision: the flip is a signed `NOP` packet in the command buffer,
+  performed by the executor in command order, because the per-frame present
+  writes its flip into the draw command buffer rather than calling the flip
+  service, and a NOP is skipped by any reader that does not know it, so the
+  packet cannot be mistaken for hardware work. Residual risk: a guest NOP
+  whose first payload dword happens to be the signature is now a flip (or
+  malformed) instead of being skipped; the builders' own padding never is
+  (enforced by
+  `a_flip_decodes_in_command_order_between_other_commands`,
+  `a_flip_is_graphics_only_and_never_shortened_or_padded`,
+  `a_flip_in_the_commands_shows_the_work_before_it_and_not_after`,
+  `an_in_stream_flip_records_the_version_between_the_writes_around_it` and
+  `built_flips_present_each_frame_in_command_order`).
+- Decision: a flip the display refuses (closed display, unregistered or
+  stale buffer, a negative index other than -1, or a buffer a CPU writer
+  holds, which a direct flip answers as busy) stops the session after
+  every earlier command published, because the submission has no answer to
+  carry it, even a transient one; a host memory failure stays one (enforced by
+  `a_refused_in_stream_flip_stops_the_submission_at_the_flip`,
+  `a_built_flip_the_display_refuses_stops_the_session_after_earlier_commands`
+  and `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`).
+- Decision: a flip in a submission counts that submission (`Flip::after`),
+  because its earlier commands published before it and its later ones run
+  after it. A refused submission issues no number, so a flip it performed
+  before the refusal counts the next submission's number; counting the
+  refused submission instead would report it complete (enforced by
+  `a_flip_in_the_commands_shows_the_work_before_it_and_not_after` and
+  `a_refused_in_stream_flip_stops_the_submission_at_the_flip`).
+- Decision: an in-stream flip's mode is carried, not interpreted, as for
+  the direct flip service, because flips are accepted at once and no host
+  presentation or vblank timing exists to apply it to (enforced by
+  `builders_append_their_packets_and_advance_the_cursor`, which pins the
+  mode written, and `built_flips_present_each_frame_in_command_order`, whose
+  flips are accepted at once whatever their mode).
+- Decision: `nw-gpu` is a regular `nw-exec` dependency, no longer behind
+  the `gpu` feature, because the builders encode its packets and must run
+  without a device; it has no Vulkan dependency (enforced by the builder
+  tests, which run without the feature).
+- Decision: "wait until safe for rendering" is a documented no-op that
+  appends nothing, because a flip is accepted at once, nothing is ever
+  pending, and nothing reads a buffer after its flip: the flip records the
+  backing version it shows, so rendering into the buffer again cannot
+  change what was shown (enforced by
+  `builders_append_their_packets_and_advance_the_cursor`, which pins the
+  unmoved cursor, and `built_flips_present_each_frame_in_command_order`,
+  which renders into a flipped buffer again with pending always 0). When a
+  flipped buffer is presented asynchronously (host presentation, flip
+  queues), this must become an ordered wait in the stream.
+- Decision: the builders are a family of their own, because their imports
+  belong to the command-buffer library, not the driver or display library
+  (enforced by `gpu_services_form_display_submission_and_command_families`).
+
 ## Costs
 
 | Operation | Cost |
@@ -260,7 +447,9 @@ Also not done:
 | Registration and flip | O(log M) for M mappings, plus one nonblocking read lease, per buffer |
 | Registering `count` buffers | O(count) entries copied (at most 512 bytes) and registered |
 | Unregistering a set | O(`MAX_BUFFERS`) |
-| Submission | The decoder's and executor's documented costs |
+| Submission | The decoder's and executor's documented costs; a flip in the commands adds one flush and one O(log M) flip |
+| A builder call | O(1): one 0x38-byte object read, at most a 28-byte packet and an 8-byte cursor write, each O(log M) to check |
+| Padding `n` dwords | One range check, then one write of at most 8 bytes per 0x4000 dwords: O(n / 0x4000 · log M) |
 | A guest service call | O(1) dispatch and identity check, plus marshalling and the call above |
 
 Displays and buffers are fixed arrays, so nothing grows per frame.
@@ -279,6 +468,20 @@ Displays and buffers are fixed arrays, so nothing grows per frame.
   registration, malformed commands, a buffer that was unmapped and then
   remapped (both stale), re-registration, a closed display (also for a
   blank flip), and display capacity.
+- `a_flip_in_the_commands_shows_the_work_before_it_and_not_after`: a
+  graphics submission shades a buffer, flips it, overwrites a pixel and
+  flips blank; both flips are reported at their command indices and count
+  the submission. `an_in_stream_flip_records_the_version_between_the_writes_around_it`:
+  the flip's backing version is newer than the bytes before the submission
+  and older than the write after the flip.
+- `a_refused_in_stream_flip_stops_the_submission_at_the_flip`: a closed
+  display, an unregistered index and an index below -1 stop the submission
+  at the flip with the write before it published and the one after it not;
+  a flip performed before a refused flip stays and counts the next
+  submission's number; a flip on the compute queue is refused when decoded.
+
+`crates/nw-vulkan/tests/submission.rs` adds
+`a_flip_without_a_display_is_refused_after_the_work_before_it`.
 
 `crates/nw-exec/src/services/dispatch_gpu_tests.rs` runs the guest
 services end to end: guest threads call through a canonical coordinator
@@ -319,6 +522,34 @@ validation and synchronization validation on, and no validation message.
   reports, nothing is pending, and counts only grow. Calls within one
   sealed epoch are served one at a time, so a torn record cannot occur by
   construction; the test checks ordering across epochs, not tearing.
+  `a_concurrent_status_reader_sees_built_flips_in_order` is the same with
+  each flip built into the frame's command buffer.
+- `built_flips_present_each_frame_in_command_order`: three frames over the
+  guest's own command-buffer object, each rendered, given a
+  wait-until-safe, the five events, a parser stall and a flip through the
+  builders, padded as the guest pads up to two reserved dwords, and
+  submitted with the size the cursor gives; every builder's answer is its
+  packet's address. The status shows each frame's argument and buffer
+  after its pixels, then a built blank flip.
+- `a_built_flip_the_display_refuses_stops_the_session_after_earlier_commands`.
+- Without a device: `builders_append_their_packets_and_advance_the_cursor`
+  pins every appended word, every answer, the whole object after the calls
+  and that nothing else is written (wait-until-safe and zero padding append
+  nothing; a NOP's payload past its first dword keeps its bytes; the upper
+  bits of 32-bit arguments are dropped).
+  `builder_refusals_stop_the_session_with_nothing_written` covers 30
+  refusals. `builders_fill_up_to_the_reserve_and_around_their_object` pins
+  the inclusive bounds: a packet ending exactly at the reserve, just before
+  its object or starting just after it, the guest's own padding, and empty
+  calls answered with the cursor inside the reserve.
+  `set_nop_writes_nops_at_an_address_and_answers_it` covers the raw-address
+  NOPs, `long_padding_is_maximal_nops_then_the_rest` padding longer than
+  one NOP through both NOP services, and `a_built_command_buffer_decodes_from_its_submission_record`
+  decodes what the guest would submit, padding over a stale flip.
+
+`crates/nw-gpu` pins the packets: `builder` unit tests (events, stall,
+padding lengths) and `tests/flip.rs`
+(`every_builder_packet_decodes_as_its_command`).
 
 `crates/nw-exec/src/services/gpu_tests.rs` pins the records, the compute
 queue words, the format table and the error table without a device.

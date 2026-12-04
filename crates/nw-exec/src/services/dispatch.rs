@@ -388,6 +388,25 @@ pub enum Service {
     /// `(port) -> EBADF` for a handle never issued; destroying an issued
     /// handle is not established and stops the session.
     AudioCtxPortDestroy,
+    /// `(command buffer, display, buffer index or -1 for blank, flip mode,
+    /// argument) -> packet`: appends a flip to the draw command buffer,
+    /// performed when the submission reaches it. Every builder answers the
+    /// address it wrote at (docs/GPU_PROVIDERS.md).
+    GpuCommandFlip,
+    /// `(command buffer, display, buffer index) -> packet`: appends nothing,
+    /// since no flipped buffer is ever still being shown.
+    GpuCommandWaitSafe,
+    /// `(command buffer, event, 0) -> packet`: appends an addressless event
+    /// of the modelled set.
+    GpuCommandEvent,
+    /// `(command buffer, dwords) -> packet`: appends NOPs filling exactly
+    /// `dwords` dwords (none for 0).
+    GpuCommandNop,
+    /// `(command buffer) -> packet`: appends a prefetch parser stall.
+    GpuCommandStall,
+    /// `(address, dwords) -> address`: writes NOPs filling exactly `dwords`
+    /// dwords at `address`, with no command buffer.
+    GpuCommandSetNop,
 }
 
 /// Bytes of the display buffer attribute record.
@@ -398,6 +417,8 @@ pub const BUFFER_ENTRY_LEN: u32 = 0x20;
 pub const FLIP_STATUS_LEN: u32 = 0x40;
 /// Bytes of a submission record.
 pub const SUBMISSION_LEN: u32 = 16;
+/// Bytes of the guest's command-buffer object (`services::commands`).
+pub const COMMAND_BUFFER_LEN: u32 = 0x38;
 
 const I32: Arg = Arg::Int {
     width: Width::W32,
@@ -456,6 +477,13 @@ const SUBMISSION: Arg = Arg::In {
     len: Len::Fixed(SUBMISSION_LEN),
     null: Null::Rejected,
 };
+/// A guest command-buffer object, read and advanced by the builder services
+/// through service access; checked writable, never staged.
+const COMMAND_BUFFER: Arg = Arg::Buffer {
+    len: Len::Fixed(COMMAND_BUFFER_LEN),
+    null: Null::Rejected,
+    write: true,
+};
 /// A full 64-bit value: a handle, a key value or an address.
 const WORD: Ret = Ret::Int {
     width: Width::W64,
@@ -505,7 +533,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 118] = [
+    pub const ALL: [Self; 124] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -624,6 +652,12 @@ impl Service {
         Self::AudioCtxAdvance,
         Self::AudioCtxPush,
         Self::AudioCtxPortDestroy,
+        Self::GpuCommandFlip,
+        Self::GpuCommandWaitSafe,
+        Self::GpuCommandEvent,
+        Self::GpuCommandNop,
+        Self::GpuCommandStall,
+        Self::GpuCommandSetNop,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -845,6 +879,20 @@ impl Service {
     /// established).
     fn context(self) -> bool {
         matches!(super::catalog::family(self), Self::AudioCtxInitialize)
+    }
+
+    /// Whether this is a command-buffer builder service, which writes guest
+    /// memory only and needs no provider. O(1).
+    pub const fn is_command(self) -> bool {
+        matches!(
+            self,
+            Self::GpuCommandFlip
+                | Self::GpuCommandWaitSafe
+                | Self::GpuCommandEvent
+                | Self::GpuCommandNop
+                | Self::GpuCommandStall
+                | Self::GpuCommandSetNop
+        )
     }
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -1070,6 +1118,14 @@ impl Service {
                 STATUS,
             ),
             Self::DisplayAddFlipEvent => signature(&[U64, I32, U64], STATUS),
+            // A builder answers a guest address, never an error.
+            Self::GpuCommandFlip => signature(&[COMMAND_BUFFER, I32, I32, I32, I64], WORD),
+            Self::GpuCommandWaitSafe => signature(&[COMMAND_BUFFER, I32, I32], WORD),
+            Self::GpuCommandEvent => signature(&[COMMAND_BUFFER, U32, U32], WORD),
+            Self::GpuCommandNop => signature(&[COMMAND_BUFFER, U32], WORD),
+            Self::GpuCommandStall => signature(&[COMMAND_BUFFER], WORD),
+            // The address is checked by the service, for the NOPs' length.
+            Self::GpuCommandSetNop => signature(&[U64, U32], WORD),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -2239,6 +2295,9 @@ impl Dispatcher {
                 }
                 answer
             }
+            service if service.is_command() => coordinator.service(sealed, |access| {
+                super::commands::serve(access, service, &signature, &request)
+            })?,
             _ => coordinator.service(sealed, |access| {
                 self.call(access, service, &signature, &request, participant)
             })?,
@@ -2387,7 +2446,14 @@ impl Dispatcher {
             // `serve` runs these over the wait table.
             | Service::SleepMicros
             | Service::EventQueueWait
-            | Service::DisplayAddFlipEvent => Err(Error::Host),
+            | Service::DisplayAddFlipEvent
+            // `serve` runs these through `super::commands`.
+            | Service::GpuCommandFlip
+            | Service::GpuCommandWaitSafe
+            | Service::GpuCommandEvent
+            | Service::GpuCommandNop
+            | Service::GpuCommandStall
+            | Service::GpuCommandSetNop => Err(Error::Host),
             // A debug registration has no effect and reads no argument; the
             // title checks none of its answers (docs/GPU_PROVIDERS.md).
             Service::GpuDebugRegister => Ok(Ok(0)),

@@ -246,4 +246,26 @@ fn resource_errors_are_guest_codes_and_refused_commands_stop_the_session() {
         })),
         Error::Memory(MemoryError::Shutdown)
     );
+    // A flip in the commands has no answer: every display refusal stops
+    // the session, including those a direct flip answers as guest errors,
+    // and a host memory failure stays one.
+    let flip = |error| {
+        stop(E::Execute(Execution::Flip {
+            command: 3,
+            error: Box::new(error),
+        }))
+    };
+    for refusal in [
+        E::InvalidDisplay,
+        E::InvalidBuffer,
+        E::StaleBuffer,
+        E::InvalidRange(MemoryError::Busy),
+        E::InvalidRange(MemoryError::OutOfBounds),
+    ] {
+        assert_eq!(flip(refusal), Error::UnsupportedProfile);
+    }
+    assert_eq!(
+        flip(E::InvalidRange(MemoryError::Poisoned)),
+        Error::Memory(MemoryError::Poisoned)
+    );
 }
