@@ -24,8 +24,13 @@ pub mod waits;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
-pub use dispatch::{ATTRIBUTES_LEN, DispatchError, Dispatcher, FLIP_STATUS_LEN, Service};
+pub use dispatch::{
+    ATTRIBUTE_LEN, BUFFER_ENTRY_LEN, DispatchError, Dispatcher, FLIP_STATUS_LEN, SUBMISSION_LEN,
+    Service,
+};
 pub use errno::Errno;
+#[cfg(feature = "gpu")]
+pub use gpu::MAX_FORMATS;
 pub use keys::{DESTRUCTOR_ITERATIONS, KEYS_MAX};
 pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{

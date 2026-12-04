@@ -142,7 +142,9 @@ fn submissions_render_registered_buffers_that_flip_in_order() {
             let flip = p.flip(display, 0, u64::from(frame) << 32 | 7).unwrap();
             assert_eq!(flip.after, id, "after the submission that rendered it");
             assert_eq!(flip.argument, u64::from(frame) << 32 | 7);
-            versions.push(flip.version);
+            let shown = flip.shown.unwrap();
+            assert_eq!(shown.index, 0);
+            versions.push(shown.version);
         }
         assert!(
             versions[1] > versions[0],
@@ -150,7 +152,14 @@ fn submissions_render_registered_buffers_that_flip_in_order() {
         );
         let (count, last) = p.flip_status(display).unwrap();
         assert_eq!(count, 2);
-        assert_eq!(last.map(|f| f.version), Some(versions[1]));
+        assert_eq!(
+            last.and_then(|f| f.shown).map(|s| s.version),
+            Some(versions[1])
+        );
+        // A blank flip shows no buffer and counts as a flip.
+        let blank = p.blank(display, 9).unwrap();
+        assert_eq!((blank.shown, blank.argument, blank.after), (None, 9, 2));
+        assert_eq!(p.flip_status(display).unwrap(), (3, Some(blank)));
         assert!(p.scheduler().validation_messages().is_empty());
         p.scheduler().finish().unwrap();
     }
@@ -238,6 +247,8 @@ fn invalid_and_stale_resources_are_refused() {
         // A closed display's handle is invalid.
         p.close_display(display).unwrap();
         assert_eq!(p.flip(display, 0, 0), Err(Error::InvalidDisplay));
+        assert_eq!(p.blank(display, 0), Err(Error::InvalidDisplay));
+        assert!(!p.is_open(display));
         assert_eq!(p.close_display(display), Err(Error::InvalidDisplay));
         for _ in 0..nw_vulkan::provider::MAX_DISPLAYS {
             p.open_display().unwrap();

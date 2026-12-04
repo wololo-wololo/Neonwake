@@ -1,60 +1,155 @@
-//! The GPU service records and error answers, without a device.
+//! The GPU service records and error answers, without a device. Format
+//! words are authored, not a console's.
 use super::*;
-use nw_gpu::decode::Reason;
+use nw_vulkan::provider::Shown;
+
+const RGBA: u64 = 0xA0A0_0000_0000_0001;
+const BGRA: u64 = 0xB0B0_0000_0000_0002;
+
+fn formats() -> Formats {
+    Formats::new(&[(RGBA, PixelFormat::Rgba8), (BGRA, PixelFormat::Bgra8)]).unwrap()
+}
 
 #[test]
-fn the_attribute_record_is_four_little_endian_words_with_two_formats() {
-    let record = |format: u32| -> Vec<u8> {
-        [1920u32, 1080, 2048, format]
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect()
-    };
-    let expected = |format| Attributes {
-        width: 1920,
-        height: 1080,
-        pitch: 2048,
-        format,
-    };
+fn pixel_format_words_are_bounded_distinct_and_non_zero() {
+    let rgba = (RGBA, PixelFormat::Rgba8);
+    assert!(Formats::new(&[]).is_ok());
+    assert!(Formats::new(&[rgba; 1]).is_ok());
+    assert!(matches!(
+        Formats::new(&[rgba, (BGRA, PixelFormat::Bgra8), rgba]),
+        Err(DispatchError::Duplicate(2))
+    ));
+    // Zero is an unfilled record's word, so it never names a format.
+    assert!(matches!(
+        Formats::new(&[(0, PixelFormat::Rgba8)]),
+        Err(DispatchError::Limits)
+    ));
+    let many: Vec<_> = (1..=MAX_FORMATS as u64 + 1)
+        .map(|w| (w, PixelFormat::Rgba8))
+        .collect();
+    assert!(Formats::new(&many[..MAX_FORMATS]).is_ok());
+    assert!(matches!(Formats::new(&many), Err(DispatchError::Limits)));
+    let f = formats();
     assert_eq!(
-        attributes(&record(0)),
-        Ok(Some(expected(PixelFormat::Rgba8)))
-    );
-    assert_eq!(
-        attributes(&record(1)),
-        Ok(Some(expected(PixelFormat::Bgra8)))
-    );
-    for unknown in [2, 0x100, u32::MAX] {
-        assert_eq!(attributes(&record(unknown)), Ok(None));
-    }
-    // Marshalling hands over exactly the declared length; anything else is
-    // a host bug, never a guest EINVAL.
-    assert_eq!(attributes(&record(0)[..12]), Err(Error::Host));
-    assert_eq!(attributes(&[0; 20]), Err(Error::Host));
-    assert_eq!(
-        super::super::ATTRIBUTES_LEN as usize,
-        record(0).len(),
-        "the declared record length"
+        (f.get(RGBA), f.get(BGRA), f.get(0), f.get(RGBA ^ 1)),
+        (
+            Some(PixelFormat::Rgba8),
+            Some(PixelFormat::Bgra8),
+            None,
+            None
+        )
     );
 }
 
 #[test]
-fn the_flip_status_record_holds_the_count_and_the_last_flip() {
+fn the_attribute_record_carries_the_call_and_reads_back_as_provider_attributes() {
+    let f = formats();
+    let record = attribute_record(&f, [BGRA as i64, 0, 1920, 1080, 0x20, 0, 0]).unwrap();
+    assert_eq!(record.len(), ATTRIBUTE_LEN as usize);
+    assert_eq!(record[..8], BGRA.to_le_bytes());
+    assert_eq!(record[8..12], [0; 4], "tiling");
+    assert_eq!(record[12..16], 1920u32.to_le_bytes());
+    assert_eq!(record[16..20], 1080u32.to_le_bytes());
+    assert_eq!(record[20..], 0x20u32.to_le_bytes(), "option");
+    // The pitch is the width: the call names none.
+    let expected = Attributes {
+        width: 1920,
+        height: 1080,
+        pitch: 1920,
+        format: PixelFormat::Bgra8,
+    };
+    assert_eq!(attributes(&f, &record), Ok(Some(expected)));
+    let plain = attribute_record(&f, [RGBA as i64, 0, 16, 8, 0, 0, 0]).unwrap();
+    assert_eq!(
+        attributes(&f, &plain).unwrap().map(|a| a.format),
+        Some(PixelFormat::Rgba8)
+    );
+    let max = i64::from(MAX_EXTENT);
+    for refused in [
+        [0x1234, 0, 16, 8, 0, 0, 0],      // unbound word
+        [0, 0, 16, 8, 0, 0, 0],           // no format
+        [RGBA as i64, 1, 16, 8, 0, 0, 0], // tiling
+        [RGBA as i64, 0, 16, 8, 1, 0, 0], // option
+        [RGBA as i64, 0, 16, 8, 0x40, 0, 0],
+        [RGBA as i64, 0, 16, 8, 0, 1, 0], // trailing arguments
+        [RGBA as i64, 0, 16, 8, 0, 0, 1],
+        [RGBA as i64, 0, 0, 8, 0, 0, 0], // extents
+        [RGBA as i64, 0, 16, 0, 0, 0, 0],
+        [RGBA as i64, 0, max + 1, 8, 0, 0, 0],
+        [RGBA as i64, 0, 16, max + 1, 0, 0, 0],
+    ] {
+        assert_eq!(attribute_record(&f, refused), None, "{refused:x?}");
+    }
+    // A record the attribute service did not fill registers nothing.
+    assert_eq!(attributes(&f, &[0; ATTRIBUTE_LEN as usize]), Ok(None));
+    let mut tiled = plain;
+    tiled[8] = 1;
+    assert_eq!(attributes(&f, &tiled), Ok(None));
+    // Marshalling hands over exactly the declared length; anything else is
+    // a host bug, never a guest EINVAL.
+    assert_eq!(attributes(&f, &plain[..20]), Err(Error::Host));
+}
+
+#[test]
+fn the_flip_status_record_holds_the_count_argument_pending_and_buffer() {
+    let field = |r: &[u8], at: usize, len: usize| r[at..at + len].to_vec();
     let none = flip_status(0, None);
-    assert_eq!(none[..16], [0; 16]);
-    assert_eq!(none[16..20], u32::MAX.to_le_bytes(), "no flip yet");
-    assert_eq!(none[20..], [0; 4]);
-    let flip = Flip {
-        index: 5,
+    assert_eq!(none.len(), FLIP_STATUS_LEN as usize);
+    assert_eq!(field(&none, 0x18, 8), (-1i64).to_le_bytes(), "no flip yet");
+    assert_eq!(field(&none, 0x38, 4), (-1i32).to_le_bytes(), "no buffer");
+    let zero_except = |r: &[u8; 0x40], fields: &[(usize, usize)]| {
+        r.iter()
+            .enumerate()
+            .all(|(i, &b)| b == 0 || fields.iter().any(|&(at, len)| (at..at + len).contains(&i)))
+    };
+    assert!(zero_except(&none, &[(0x18, 8), (0x38, 4)]));
+    let shown = Flip {
+        shown: Some(Shown {
+            index: 5,
+            version: 9,
+        }),
         argument: 0x1122_3344_5566_7788,
-        version: 9,
         after: 3,
     };
-    let some = flip_status(7, Some(flip));
-    assert_eq!(some[..8], 7u64.to_le_bytes());
-    assert_eq!(some[8..16], flip.argument.to_le_bytes());
-    assert_eq!(some[16..20], 5u32.to_le_bytes());
-    assert_eq!(some[20..], [0; 4], "host versions never reach the guest");
+    let some = flip_status(7, Some(shown));
+    assert_eq!(field(&some, 0, 8), 7u64.to_le_bytes());
+    assert_eq!(field(&some, 0x18, 8), shown.argument.to_le_bytes());
+    assert_eq!(field(&some, 0x34, 4), 0i32.to_le_bytes(), "nothing pending");
+    assert_eq!(field(&some, 0x38, 4), 5i32.to_le_bytes());
+    // Host versions and counts never reach the guest; no time is invented.
+    assert!(zero_except(&some, &[(0, 8), (0x18, 8), (0x38, 4)]));
+    let blank = flip_status(
+        8,
+        Some(Flip {
+            shown: None,
+            argument: 0,
+            after: 3,
+        }),
+    );
+    assert_eq!(field(&blank, 0x18, 8), [0; 8]);
+    assert_eq!(field(&blank, 0x38, 4), (-1i32).to_le_bytes(), "blank");
+}
+
+#[test]
+fn submission_records_and_compute_queues_are_checked() {
+    let record = |flags: u8, pad: u8| {
+        let mut r = [pad; SUBMISSION_LEN as usize];
+        r[..8].copy_from_slice(&0x20_0001_0000u64.to_le_bytes());
+        r[8..12].copy_from_slice(&0xfffffu32.to_le_bytes());
+        r[12] = flags;
+        r
+    };
+    let expected = Some((GuestVa(0x20_0001_0000), 0xfffff));
+    assert_eq!(submission(&record(0, 0)), Ok(expected));
+    assert_eq!(submission(&record(0, 0xEE)), Ok(expected), "padding");
+    assert_eq!(submission(&record(1, 0)), Ok(None), "flags");
+    assert_eq!(submission(&record(0, 0)[..12]), Err(Error::Host));
+    for n in [0u32, 1, 7, 0xff] {
+        assert_eq!(compute_queue(0x20 + 8 * n), Some(Queue::Compute), "{n}");
+    }
+    for word in [0, 0x1f, 0x21, 0x24, 0x20 + 8 * 0x100, u32::MAX] {
+        assert_eq!(compute_queue(word), None, "{word:#x}");
+    }
 }
 
 #[test]
@@ -86,7 +181,8 @@ fn resource_errors_are_guest_codes_and_refused_commands_stop_the_session() {
         stop(decode(None, Reason::UnsupportedOpcode(0x2D))),
         Error::UnsupportedProfile
     );
-    // The submitted buffer's own range is the guest's pointer: nothing ran.
+    // The submitted buffer's own range is a bad pointer (which `submit`
+    // turns into a stop, since the guest ignores the answer).
     let memory = |error| Reason::Memory { address: 0, error };
     assert_eq!(
         guest(decode(None, memory(MemoryError::OutOfBounds))),

@@ -417,20 +417,25 @@ fn gpu_services_form_a_display_and_a_submission_family() {
             .collect::<Vec<_>>()
     };
     // Each group is exactly the services its provider group performs; the
-    // unqualified calls (debug registrations, ring setup, vblank waits) have
-    // no service to be admitted as.
+    // unqualified calls (ring setup, flip events and rate, attribute
+    // changes) have no service to be admitted as.
     assert_eq!(
         members(DisplayOpen),
         [
             DisplayOpen,
             DisplayClose,
-            DisplayRegisterBuffer,
-            DisplayUnregisterBuffer,
-            DisplayFlip,
+            DisplayOutputStatus,
+            DisplaySetBufferAttribute,
+            DisplayRegisterBuffers,
+            DisplayUnregisterBuffers,
+            DisplaySubmitFlip,
             DisplayFlipStatus,
         ]
     );
-    assert_eq!(members(GpuSubmit), [GpuSubmit, GpuCompleted]);
+    assert_eq!(
+        members(GpuSubmitDraw),
+        [GpuSubmitDraw, GpuSubmitCompute, GpuDebugRegister]
+    );
 }
 
 #[test]

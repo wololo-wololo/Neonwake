@@ -52,11 +52,13 @@ const fn family(service: Service) -> Service {
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         DisplayOpen
         | DisplayClose
-        | DisplayRegisterBuffer
-        | DisplayUnregisterBuffer
-        | DisplayFlip
+        | DisplayOutputStatus
+        | DisplaySetBufferAttribute
+        | DisplayRegisterBuffers
+        | DisplayUnregisterBuffers
+        | DisplaySubmitFlip
         | DisplayFlipStatus => DisplayOpen,
-        GpuSubmit | GpuCompleted => GpuSubmit,
+        GpuSubmitDraw | GpuSubmitCompute | GpuDebugRegister => GpuSubmitDraw,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

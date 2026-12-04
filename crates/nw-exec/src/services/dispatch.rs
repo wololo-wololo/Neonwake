@@ -94,34 +94,47 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
-    /// `() -> display handle`, over the installed GPU provider
-    /// (docs/GPU_PROVIDERS.md).
+    /// `(user, bus type, index, parameter) -> display handle`, over the
+    /// installed GPU provider (docs/GPU_PROVIDERS.md). Only the main output
+    /// opens; the auxiliary one is `ENODEV`.
     DisplayOpen,
     /// `(display) -> 0`; the display's registrations are dropped.
     DisplayClose,
-    /// `(display, index, address, attribute record) -> 0`. The record is
-    /// [`ATTRIBUTES_LEN`] bytes: width, height, pitch in pixels and format
-    /// (0 RGBA8, 1 BGRA8), each a little-endian `u32`.
-    DisplayRegisterBuffer,
-    /// `(display, index) -> 0`.
-    DisplayUnregisterBuffer,
-    /// `(display, index, argument) -> 0`, after every earlier submission.
-    DisplayFlip,
-    /// `(display, status record) -> 0`, writing the [`FLIP_STATUS_LEN`]-byte
-    /// record: flips accepted (`u64`), the last flip's argument (`u64`) and
-    /// index (`u32`, `u32::MAX` before the first), then a zero `u32`.
+    /// `(display, record) -> EOPNOTSUPP` for an open display: no output
+    /// state is reported, and the record is never touched.
+    DisplayOutputStatus,
+    /// `(record out, pixel format, tiling, width, height, option, 0, 0) ->
+    /// 0`, filling the [`ATTRIBUTE_LEN`]-byte attribute record.
+    DisplaySetBufferAttribute,
+    /// `(display, set, start index, entries, count, attribute record, 0, 0)
+    /// -> 0`: registers `count` buffers whose addresses lead each
+    /// [`BUFFER_ENTRY_LEN`]-byte entry, all or none.
+    DisplayRegisterBuffers,
+    /// `(display, set) -> 0`, unregistering every buffer of the set.
+    DisplayUnregisterBuffers,
+    /// `(display, buffer index or -1 for blank, flip mode, argument) -> 0`,
+    /// after every earlier submission.
+    DisplaySubmitFlip,
+    /// `(display, status record out) -> 0`, writing the
+    /// [`FLIP_STATUS_LEN`]-byte record.
     DisplayFlipStatus,
-    /// `(queue (0 graphics, 1 compute), commands address, dwords) ->
-    /// submission number`; the submission is complete when it returns.
-    GpuSubmit,
-    /// `(submission number) -> 1` once that submission is complete, else 0.
-    GpuCompleted,
+    /// `(submission record) -> 0` on the graphics queue; the submission is
+    /// complete when it returns, and every refusal stops the session.
+    GpuSubmitDraw,
+    /// `(compute queue, submission record) -> 0`, as `GpuSubmitDraw`.
+    GpuSubmitCompute,
+    /// `(...) -> 0`: a debug registration, which no output follows.
+    GpuDebugRegister,
 }
 
 /// Bytes of the display buffer attribute record.
-pub const ATTRIBUTES_LEN: u32 = 16;
+pub const ATTRIBUTE_LEN: u32 = 24;
+/// Bytes of one buffer registration entry; its first 8 are the address.
+pub const BUFFER_ENTRY_LEN: u32 = 0x20;
 /// Bytes of the display flip status record.
-pub const FLIP_STATUS_LEN: u32 = 24;
+pub const FLIP_STATUS_LEN: u32 = 0x40;
+/// Bytes of a submission record.
+pub const SUBMISSION_LEN: u32 = 16;
 
 const I32: Arg = Arg::Int {
     width: Width::W32,
@@ -165,6 +178,11 @@ const VALUE_OUT: Arg = Arg::Out {
     len: Len::Fixed(8),
     null: Null::Allowed,
 };
+/// A GPU submission record: commands address, dwords and flags.
+const SUBMISSION: Arg = Arg::In {
+    len: Len::Fixed(SUBMISSION_LEN),
+    null: Null::Rejected,
+};
 /// A full 64-bit value: a handle, a key value or an address.
 const WORD: Ret = Ret::Int {
     width: Width::W64,
@@ -185,7 +203,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 41] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -218,27 +236,32 @@ impl Service {
         Self::CxaExitFinalize,
         Self::DisplayOpen,
         Self::DisplayClose,
-        Self::DisplayRegisterBuffer,
-        Self::DisplayUnregisterBuffer,
-        Self::DisplayFlip,
+        Self::DisplayOutputStatus,
+        Self::DisplaySetBufferAttribute,
+        Self::DisplayRegisterBuffers,
+        Self::DisplayUnregisterBuffers,
+        Self::DisplaySubmitFlip,
         Self::DisplayFlipStatus,
-        Self::GpuSubmit,
-        Self::GpuCompleted,
+        Self::GpuSubmitDraw,
+        Self::GpuSubmitCompute,
+        Self::GpuDebugRegister,
     ];
 
     /// Whether this is a GPU submission or display service, run over the
-    /// installed GPU provider. O(1).
+    /// installed GPU provider. O(1). The debug registration needs none.
     pub const fn is_gpu(self) -> bool {
         matches!(
             self,
             Self::DisplayOpen
                 | Self::DisplayClose
-                | Self::DisplayRegisterBuffer
-                | Self::DisplayUnregisterBuffer
-                | Self::DisplayFlip
+                | Self::DisplayOutputStatus
+                | Self::DisplaySetBufferAttribute
+                | Self::DisplayRegisterBuffers
+                | Self::DisplayUnregisterBuffers
+                | Self::DisplaySubmitFlip
                 | Self::DisplayFlipStatus
-                | Self::GpuSubmit
-                | Self::GpuCompleted
+                | Self::GpuSubmitDraw
+                | Self::GpuSubmitCompute
         )
     }
 
@@ -279,25 +302,50 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
-            Self::DisplayOpen => signature(&[], STATUS),
-            Self::DisplayClose => signature(&[U32], STATUS),
-            Self::DisplayRegisterBuffer => signature(
+            // The parameter must be null and is never dereferenced.
+            Self::DisplayOpen => signature(&[I32, I32, I32, U64], STATUS),
+            Self::DisplayClose => signature(&[I32], STATUS),
+            // The output status record's layout is not decoded, so its
+            // address is a number that is never dereferenced.
+            Self::DisplayOutputStatus => signature(&[I32, U64], STATUS),
+            Self::DisplaySetBufferAttribute => signature(
                 &[
-                    U32,
-                    U32,
-                    U64,
-                    Arg::In {
-                        len: Len::Fixed(ATTRIBUTES_LEN),
+                    Arg::Out {
+                        len: Len::Fixed(ATTRIBUTE_LEN),
                         null: Null::Rejected,
                     },
+                    U64,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
                 ],
                 STATUS,
             ),
-            Self::DisplayUnregisterBuffer => signature(&[U32, U32], STATUS),
-            Self::DisplayFlip => signature(&[U32, U32, U64], STATUS),
+            // The entries are read by the service once the count is checked.
+            Self::DisplayRegisterBuffers => signature(
+                &[
+                    I32,
+                    I32,
+                    I32,
+                    U64,
+                    I32,
+                    Arg::In {
+                        len: Len::Fixed(ATTRIBUTE_LEN),
+                        null: Null::Rejected,
+                    },
+                    U32,
+                    U32,
+                ],
+                STATUS,
+            ),
+            Self::DisplayUnregisterBuffers => signature(&[I32, I32], STATUS),
+            Self::DisplaySubmitFlip => signature(&[I32, I32, I32, I64], STATUS),
             Self::DisplayFlipStatus => signature(
                 &[
-                    U32,
+                    I32,
                     Arg::Out {
                         len: Len::Fixed(FLIP_STATUS_LEN),
                         null: Null::Rejected,
@@ -305,10 +353,12 @@ impl Service {
                 ],
                 STATUS,
             ),
-            // The commands are decoded from canonical memory by the
-            // provider, so their address is a number, not a marshalled buffer.
-            Self::GpuSubmit => signature(&[U32, U64, U32], SIZE),
-            Self::GpuCompleted => signature(&[U64], STATUS),
+            // The commands the record names are decoded from canonical
+            // memory by the provider, not marshalled.
+            Self::GpuSubmitDraw => signature(&[SUBMISSION], STATUS),
+            Self::GpuSubmitCompute => signature(&[U32, SUBMISSION], STATUS),
+            // No argument is read: the registration has no effect.
+            Self::GpuDebugRegister => signature(&[], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -384,7 +434,7 @@ pub struct Dispatcher {
     process_exit: Option<ProcessExit>,
     /// The GPU submission and display provider, once installed.
     #[cfg(feature = "gpu")]
-    gpu: Option<Box<nw_vulkan::provider::Provider>>,
+    gpu: Option<Box<super::gpu::Gpu>>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -496,19 +546,24 @@ impl Dispatcher {
     }
 
     /// Installs the GPU provider the GPU submission and display services
-    /// run on. Without one, such a call stops the session
+    /// run on, with the binding's pixel-format words: each guest format
+    /// word the attribute service accepts and the provider format it names.
+    /// Without a provider, such a call stops the session
     /// (`UnsupportedProfile`); it never succeeds silently. Each call checks
     /// that the provider's canonical memory is the session's. A second
-    /// install replaces nothing and is `Duplicate(0)`.
+    /// install replaces nothing and is `Duplicate(0)`; a repeated format
+    /// word is `Duplicate(i)` for its entry, and more than
+    /// [`super::MAX_FORMATS`] words or a zero word is `Limits`.
     #[cfg(feature = "gpu")]
     pub fn install_gpu(
         &mut self,
         provider: nw_vulkan::provider::Provider,
+        formats: &[(u64, nw_vulkan::provider::PixelFormat)],
     ) -> Result<(), DispatchError> {
         if self.gpu.is_some() {
             return Err(DispatchError::Duplicate(0));
         }
-        self.gpu = Some(Box::new(provider));
+        self.gpu = Some(Box::new(super::gpu::Gpu::new(provider, formats)?));
         Ok(())
     }
 
@@ -522,8 +577,8 @@ impl Dispatcher {
         service: Service,
         request: &Request,
     ) -> Result<Result<u64, Errno>, Error> {
-        let provider = self.gpu.as_deref_mut().ok_or(Error::UnsupportedProfile)?;
-        super::gpu::serve(provider, coordinator, sealed, service, request)
+        let gpu = self.gpu.as_deref_mut().ok_or(Error::UnsupportedProfile)?;
+        super::gpu::serve(gpu, coordinator, sealed, service, request)
     }
     /// Without the `gpu` feature no provider can be installed.
     #[cfg(not(feature = "gpu"))]
@@ -1154,12 +1209,17 @@ impl Dispatcher {
             // `serve` runs these over the GPU provider.
             | Service::DisplayOpen
             | Service::DisplayClose
-            | Service::DisplayRegisterBuffer
-            | Service::DisplayUnregisterBuffer
-            | Service::DisplayFlip
+            | Service::DisplayOutputStatus
+            | Service::DisplaySetBufferAttribute
+            | Service::DisplayRegisterBuffers
+            | Service::DisplayUnregisterBuffers
+            | Service::DisplaySubmitFlip
             | Service::DisplayFlipStatus
-            | Service::GpuSubmit
-            | Service::GpuCompleted => Err(Error::Host),
+            | Service::GpuSubmitDraw
+            | Service::GpuSubmitCompute => Err(Error::Host),
+            // A debug registration has no effect and reads no argument; the
+            // title checks none of its answers (docs/GPU_PROVIDERS.md).
+            Service::GpuDebugRegister => Ok(Ok(0)),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
         }
     }

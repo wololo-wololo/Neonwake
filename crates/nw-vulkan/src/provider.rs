@@ -1,10 +1,9 @@
 //! GPU submission and display provider backends on the ordered executor
 //! (#141 on #142's handoff).
 //!
-//! These are the handlers a qualified guest binding calls. They take typed
-//! arguments: the guest-facing signatures, record layouts and return codes
-//! are not qualified yet, so no import is bound to them here (see
-//! `docs/GPU_PROVIDERS.md`). What they do is real: a submission is decoded
+//! These are the handlers the guest services of `nw_exec` call. They take
+//! typed arguments; the guest-facing signatures, records and answers are
+//! the services' (see `docs/GPU_PROVIDERS.md`). A submission is decoded
 //! from canonical memory at its fetch point and executed on Vulkan through
 //! [`Executor`]; it is complete only once its effects are published. A
 //! registered display buffer is a checked canonical range; a flip is
@@ -83,14 +82,21 @@ struct Registered {
 /// The last accepted flip of a display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Flip {
-    pub index: u32,
+    /// The buffer shown, or `None` for a blank flip.
+    pub shown: Option<Shown>,
     /// The caller's flip argument, returned unchanged.
     pub argument: u64,
+    /// The submission count when the flip was accepted.
+    pub after: u64,
+}
+
+/// The buffer a flip shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub index: u32,
     /// The buffer's canonical backing version when the flip was accepted:
     /// it includes every earlier submission's writes.
     pub version: u64,
-    /// The submission count when the flip was accepted.
-    pub after: u64,
 }
 
 #[derive(Debug, Default)]
@@ -145,6 +151,11 @@ impl Provider {
         let slot = self.slot(display)?;
         self.displays[slot] = None;
         Ok(())
+    }
+
+    /// Whether `display` is an open display's handle. O(1).
+    pub fn is_open(&self, display: u32) -> bool {
+        self.slot(display).is_ok()
     }
 
     fn slot(&self, display: u32) -> Result<usize, Error> {
@@ -245,7 +256,6 @@ impl Provider {
     /// remapped since registration, and with [`Error::InvalidRange`] while
     /// it can't be read (`Busy` under a CPU writer's lease). O(log M).
     pub fn flip(&mut self, display: u32, index: u32, argument: u64) -> Result<Flip, Error> {
-        let after = self.submitted;
         let slot = self.slot(display)?;
         let registered = self.displays[slot]
             .as_ref()
@@ -265,13 +275,24 @@ impl Provider {
                 e => Error::InvalidRange(e),
             })?;
         let (_, version) = lease.backing_version().map_err(Error::InvalidRange)?;
+        self.record(slot, Some(Shown { index, version }), argument)
+    }
+
+    /// Flips `display` to no buffer (a blank output), after every earlier
+    /// submission. O(1).
+    pub fn blank(&mut self, display: u32, argument: u64) -> Result<Flip, Error> {
+        let slot = self.slot(display)?;
+        self.record(slot, None, argument)
+    }
+
+    /// Records an accepted flip of the open display in `slot`.
+    fn record(&mut self, slot: usize, shown: Option<Shown>, argument: u64) -> Result<Flip, Error> {
         let flip = Flip {
-            index,
+            shown,
             argument,
-            version,
-            after,
+            after: self.submitted,
         };
-        let d = self.display(display)?;
+        let d = self.displays[slot].as_mut().ok_or(Error::InvalidDisplay)?;
         d.flips += 1;
         d.last = Some(flip);
         Ok(flip)

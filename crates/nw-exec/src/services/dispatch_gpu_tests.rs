@@ -1,9 +1,9 @@
 //! GPU submission and display services end to end (#141): guest threads
 //! call through a canonical coordinator into the dispatcher and the
 //! installed provider, which executes on Vulkan with validation and
-//! synchronization validation on. Keys, NIDs, records and commands are
-//! authored; no target data is used. Only the no-provider test runs
-//! without the `gpu` feature.
+//! synchronization validation on. Keys, NIDs, format words, records and
+//! commands are authored; no target data is used. Only the tests without a
+//! provider run without the `gpu` feature.
 #![cfg_attr(not(feature = "gpu"), allow(dead_code))]
 use super::*;
 use crate::coordinator::{AddressMode, CheckedCanonicalPort, Participant, Reply, Wakeup};
@@ -17,7 +17,7 @@ use nw_kernel::Kernel;
 use nw_loader::container::linkage::Outcome as Linkage;
 use nw_memory::{ByteRange, Memory, Protection};
 #[cfg(feature = "gpu")]
-use nw_vulkan::provider::{MAX_DISPLAYS, Provider};
+use nw_vulkan::provider::{MAX_BUFFERS, MAX_DISPLAYS, PixelFormat, Provider};
 #[cfg(feature = "gpu")]
 use nw_vulkan::schedule::Scheduler;
 use std::num::NonZeroU64;
@@ -26,41 +26,57 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const DATA: u64 = 0x10000;
-/// The attribute record the guest registers with.
+/// The attribute record the guest fills and registers with.
 const RECORD: u64 = DATA;
 /// Where the guest asks for the flip status record.
 const STATUS_OUT: u64 = DATA + 0x100;
+/// The registration entries.
+const ENTRIES: u64 = DATA + 0x200;
+/// The submission record.
+const SUBMIT: u64 = DATA + 0x300;
+/// The output status record, which no service writes.
+const OUTPUT: u64 = DATA + 0x400;
 const STACK: u64 = DATA + 0xf00;
 const ROM: u64 = 0x20000;
 const HOLE: u64 = 0x30000;
 const COMMANDS: u64 = 0x20_0001_0000;
+/// Two 16x8 RGBA8 buffers, 512 bytes apart in one mapping.
 const FRAME: u64 = 0x20_0010_0000;
+const FRAME_BYTES: u64 = PIXELS as u64 * 4;
 const SOURCE: u64 = 0x20_0020_0000;
 const FLAG: u64 = 0x20_0030_0000;
-/// A 16x8 RGBA8 buffer.
 const PIXELS: usize = 128;
-const RGBA_16X8: [u32; 4] = [16, 8, 16, 0];
+/// Authored pixel-format words.
+const RGBA: u64 = 0xA0A0_0000_0000_0001;
+const BGRA: u64 = 0xB0B0_0000_0000_0002;
+const SYSTEM: u64 = 0xff;
 const LONG: Duration = Duration::from_secs(30);
 /// The services, in import order: import i is `GPU[i]`.
-const GPU: [Service; 8] = [
+const GPU: [Service; 11] = [
     Service::DisplayOpen,
     Service::DisplayClose,
-    Service::DisplayRegisterBuffer,
-    Service::DisplayUnregisterBuffer,
-    Service::DisplayFlip,
+    Service::DisplayOutputStatus,
+    Service::DisplaySetBufferAttribute,
+    Service::DisplayRegisterBuffers,
+    Service::DisplayUnregisterBuffers,
+    Service::DisplaySubmitFlip,
     Service::DisplayFlipStatus,
-    Service::GpuSubmit,
-    Service::GpuCompleted,
+    Service::GpuSubmitDraw,
+    Service::GpuSubmitCompute,
+    Service::GpuDebugRegister,
 ];
-const NIDS: [&[u8]; 8] = [
+const NIDS: [&[u8]; 11] = [
     b"nid-dopen--",
     b"nid-dclose-",
+    b"nid-doutput",
+    b"nid-dattr--",
     b"nid-dreg---",
     b"nid-dunreg-",
     b"nid-dflip--",
     b"nid-dstat--",
-    b"nid-gsubmit",
-    b"nid-gdone--",
+    b"nid-gdraw--",
+    b"nid-gcomp--",
+    b"nid-gdebug-",
 ];
 
 fn words(words: &[u32]) -> Vec<u8> {
@@ -108,12 +124,12 @@ fn each_device(mut test: impl FnMut(Memory, Provider)) {
 }
 
 #[cfg(feature = "gpu")]
-/// A frame's commands: copy the source into the frame, overwrite its first
-/// 16 pixels with `value`, then release `flag`.
-fn frame(value: u32, flag: u32) -> Vec<u32> {
+/// A frame's commands: copy the source into the buffer at `at`, overwrite
+/// its first 16 pixels with `value`, then release `flag`.
+fn frame(at: u64, value: u32, flag: u32) -> Vec<u32> {
     [
-        copy(SOURCE, FRAME, (PIXELS * 4) as u32),
-        fill(FRAME, value, 64),
+        copy(SOURCE, at, FRAME_BYTES as u32),
+        fill(at, value, 64),
         release(FLAG, flag),
     ]
     .concat()
@@ -125,12 +141,22 @@ fn expected_frame(value: u32) -> Vec<u32> {
         .collect()
 }
 
+/// The proven flip status fields: count, argument, pending, buffer.
+type Status = (u64, i64, i32, i32);
+
 struct Guest(Participant<CheckedCanonicalPort>);
 impl Guest {
+    /// Calls `service` with up to six register and two stack arguments; the
+    /// answer is RAX as the guest's signed value.
     fn call(&mut self, service: Service, args: &[u64]) -> Result<i64, Error> {
         let import = GPU.iter().position(|&s| s == service).unwrap() as u32;
         let mut regs = [0; 6];
-        regs[..args.len()].copy_from_slice(args);
+        let n = args.len().min(6);
+        regs[..n].copy_from_slice(&args[..n]);
+        if args.len() > 6 {
+            let stack: Vec<u8> = args[6..].iter().flat_map(|w| w.to_le_bytes()).collect();
+            self.0.write(GuestVa(STACK + 8), &stack).unwrap();
+        }
         let request = Request {
             import: ImportId(import),
             args: regs,
@@ -141,33 +167,79 @@ impl Guest {
             Reply::Exit { .. } | Reply::Callback { .. } => Err(Error::Host),
         }
     }
-    fn write(&mut self, address: u64, data: &[u32]) {
-        self.0.write(GuestVa(address), &words(data)).unwrap();
+    fn write(&mut self, address: u64, data: &[u8]) {
+        self.0.write(GuestVa(address), data).unwrap();
     }
-    fn read(&mut self, address: u64, count: usize) -> Vec<u32> {
-        let mut b = vec![0; count * 4];
+    fn read(&mut self, address: u64, len: usize) -> Vec<u8> {
+        let mut b = vec![0; len];
         self.0.read(GuestVa(address), &mut b).unwrap();
-        b.as_chunks::<4>()
+        b
+    }
+    fn pixels(&mut self, address: u64) -> Vec<u32> {
+        self.read(address, PIXELS * 4)
+            .as_chunks::<4>()
             .0
             .iter()
             .map(|w| u32::from_le_bytes(*w))
             .collect()
     }
-    /// Writes `commands` and submits them on `queue`.
-    fn submit(&mut self, queue: u64, commands: &[u32]) -> Result<i64, Error> {
-        self.write(COMMANDS, commands);
-        self.call(
-            Service::GpuSubmit,
-            &[queue, COMMANDS, commands.len() as u64],
-        )
+    fn open(&mut self) -> Result<i64, Error> {
+        self.call(Service::DisplayOpen, &[SYSTEM, 0, 0, 0])
     }
-    /// The flip status record: (flips, argument, index, reserved).
-    fn status(&mut self, display: i64) -> Result<(i64, u64, u32, u32), Error> {
-        let r = self.call(Service::DisplayFlipStatus, &[display as u64, STATUS_OUT])?;
+    /// Fills the attribute record for a 16x8 buffer of format `word`.
+    fn attribute(&mut self, word: u64, option: u64) -> Result<i64, Error> {
+        let args = [RECORD, word, 0, 16, 8, option, 0, 0];
+        self.call(Service::DisplaySetBufferAttribute, &args)
+    }
+    /// Registers buffers at `addresses` from index `start` of set 0.
+    fn register(&mut self, d: i64, start: u64, addresses: &[u64]) -> Result<i64, Error> {
+        let mut entries = vec![0xEE; addresses.len() * BUFFER_ENTRY_LEN as usize];
+        for (entry, a) in entries
+            .as_chunks_mut::<{ BUFFER_ENTRY_LEN as usize }>()
+            .0
+            .iter_mut()
+            .zip(addresses)
+        {
+            entry[..8].copy_from_slice(&a.to_le_bytes());
+        }
+        self.write(ENTRIES, &entries);
+        let count = addresses.len() as u64;
+        let args = [d as u64, 0, start, ENTRIES, count, RECORD, 0, 0];
+        self.call(Service::DisplayRegisterBuffers, &args)
+    }
+    /// Writes `commands` and a submission record naming them.
+    fn record(&mut self, commands: &[u32], flags: u8) {
+        self.write(COMMANDS, &words(commands));
+        let mut record = [0; SUBMISSION_LEN as usize];
+        record[..8].copy_from_slice(&COMMANDS.to_le_bytes());
+        record[8..12].copy_from_slice(&(commands.len() as u32).to_le_bytes());
+        record[12] = flags;
+        self.write(SUBMIT, &record);
+    }
+    fn draw(&mut self, commands: &[u32]) -> Result<i64, Error> {
+        self.record(commands, 0);
+        self.call(Service::GpuSubmitDraw, &[SUBMIT])
+    }
+    fn compute(&mut self, queue: u64, commands: &[u32]) -> Result<i64, Error> {
+        self.record(commands, 0);
+        self.call(Service::GpuSubmitCompute, &[queue, SUBMIT])
+    }
+    fn flip(&mut self, d: i64, index: i64, argument: i64) -> Result<i64, Error> {
+        let args = [d as u64, index as u64, 1, argument as u64];
+        self.call(Service::DisplaySubmitFlip, &args)
+    }
+    fn status(&mut self, d: i64) -> Result<Status, Error> {
+        let r = self.call(Service::DisplayFlipStatus, &[d as u64, STATUS_OUT])?;
         assert_eq!(r, 0);
-        let w = self.read(STATUS_OUT, 6);
-        let wide = |i: usize| u64::from(w[i]) | u64::from(w[i + 1]) << 32;
-        Ok((wide(0) as i64, wide(2), w[4], w[5]))
+        let b = self.read(STATUS_OUT, FLIP_STATUS_LEN as usize);
+        let at = |i: usize| <[u8; 8]>::try_from(&b[i..i + 8]).unwrap();
+        let at4 = |i: usize| <[u8; 4]>::try_from(&b[i..i + 4]).unwrap();
+        Ok((
+            u64::from_le_bytes(at(0)),
+            i64::from_le_bytes(at(0x18)),
+            i32::from_le_bytes(at4(0x34)),
+            i32::from_le_bytes(at4(0x38)),
+        ))
     }
 }
 
@@ -268,16 +340,17 @@ impl Session {
         }
         Ok(())
     }
-    /// A session with `provider` installed.
+    /// A session with `provider` installed under the authored formats.
     #[cfg(feature = "gpu")]
     fn with(memory: &Memory, provider: Provider) -> Self {
         let mut s = Self::new(memory);
-        s.dispatcher.install_gpu(provider).unwrap();
+        let formats = [(RGBA, PixelFormat::Rgba8), (BGRA, PixelFormat::Bgra8)];
+        s.dispatcher.install_gpu(provider, &formats).unwrap();
         s
     }
     #[cfg(feature = "gpu")]
     fn provider(&mut self) -> &mut Provider {
-        self.dispatcher.gpu.as_deref_mut().unwrap()
+        &mut self.dispatcher.gpu.as_deref_mut().unwrap().provider
     }
     /// No validation message, then the scheduler's terminal drain.
     #[cfg(feature = "gpu")]
@@ -297,7 +370,7 @@ fn a_call_without_a_provider_stops_the_session() {
     // Without the `gpu` feature no provider can be installed at all.
     let m = memory();
     let mut s = Session::new(&m);
-    let worker = s.spawn(|g| g.call(Service::DisplayOpen, &[]));
+    let worker = s.spawn(|g| g.open());
     assert_eq!(
         s.run(|| worker.is_finished()),
         Err(Error::UnsupportedProfile)
@@ -305,53 +378,110 @@ fn a_call_without_a_provider_stops_the_session() {
 }
 
 #[test]
-fn the_eight_gpu_signatures_are_pinned() {
+fn a_debug_registration_answers_zero_and_touches_nothing() {
+    // No provider is needed, whatever the registers hold, and no guest byte
+    // changes: the title checks none of these answers.
+    let m = memory();
+    let mut s = Session::new(&m);
+    let worker = s.spawn(|g| {
+        let before = g.read(DATA, 4096);
+        let mut r = Vec::new();
+        for args in [[0; 6], [u64::MAX; 6], [DATA, HOLE, ROM, 1, 2, 3]] {
+            r.push(g.call(Service::GpuDebugRegister, &args)?);
+        }
+        assert_eq!(g.read(DATA, 4096), before);
+        Ok::<_, Error>(r)
+    });
+    s.run(|| worker.is_finished()).unwrap();
+    assert_eq!(worker.join().unwrap().unwrap(), [0, 0, 0]);
+}
+
+#[test]
+fn every_gpu_error_is_a_small_negative_answer_and_every_success_is_not() {
+    // The title tests only the sign (or zero) of these answers. A negated
+    // FreeBSD code is negative in the declared 32-bit width and in RAX, and
+    // never an SCE status (whose codes are below -0x7fff_ffff + 0xffff_ffff).
+    let errors = [
+        Errno::EBADF,
+        Errno::EINVAL,
+        Errno::ENODEV,
+        Errno::EOPNOTSUPP,
+        Errno::EFAULT,
+        Errno::EBUSY,
+        Errno::ESTALE,
+        Errno::EAGAIN,
+    ];
+    let services = Service::ALL
+        .into_iter()
+        .filter(|s| s.is_gpu() || *s == Service::GpuDebugRegister);
+    for service in services {
+        let ret = service.signature().ret;
+        let rax = |value| match ret.reply(value) {
+            Reply::Return { rax, .. } => rax,
+            other => panic!("{other:?}"),
+        };
+        for errno in errors {
+            let answer = rax(errno.ret()) as i64;
+            assert_eq!(answer, err(errno), "{service:?}");
+            assert!((-128..0).contains(&(answer as i32)), "{service:?}");
+        }
+        // Success: zero, or a display handle (at most MAX_DISPLAYS).
+        for value in [0, 1, 4] {
+            assert_eq!(rax(value) as i64, value as i64, "{service:?}");
+        }
+    }
+}
+
+#[test]
+fn the_gpu_signatures_are_pinned() {
     // Written out, not shared with the table: a changed width, sign, record
     // length or null rule must fail here as well as in the table.
-    let u32_ = Arg::Int {
-        width: Width::W32,
-        signed: false,
-    };
-    let u64_ = Arg::Int {
-        width: Width::W64,
-        signed: false,
-    };
+    let int = |width, signed| Arg::Int { width, signed };
+    let (i32_, u32_) = (int(Width::W32, true), int(Width::W32, false));
+    let (i64_, u64_) = (int(Width::W64, true), int(Width::W64, false));
     let status = Ret::Int {
         width: Width::W32,
         signed: true,
     };
-    let size = Ret::Int {
-        width: Width::W64,
-        signed: true,
-    };
-    let attributes = Arg::In {
-        len: Len::Fixed(16),
+    let input = |len| Arg::In {
+        len: Len::Fixed(len),
         null: Null::Rejected,
     };
-    let flip_status = Arg::Out {
-        len: Len::Fixed(24),
+    let output = |len| Arg::Out {
+        len: Len::Fixed(len),
         null: Null::Rejected,
     };
-    let expected: [(Service, &[Arg], Ret); 8] = [
-        (Service::DisplayOpen, &[], status),
-        (Service::DisplayClose, &[u32_], status),
+    let expected: [(Service, &[Arg]); 11] = [
+        (Service::DisplayOpen, &[i32_, i32_, i32_, u64_]),
+        (Service::DisplayClose, &[i32_]),
+        (Service::DisplayOutputStatus, &[i32_, u64_]),
         (
-            Service::DisplayRegisterBuffer,
-            &[u32_, u32_, u64_, attributes],
-            status,
+            Service::DisplaySetBufferAttribute,
+            &[output(24), u64_, u32_, u32_, u32_, u32_, u32_, u32_],
         ),
-        (Service::DisplayUnregisterBuffer, &[u32_, u32_], status),
-        (Service::DisplayFlip, &[u32_, u32_, u64_], status),
-        (Service::DisplayFlipStatus, &[u32_, flip_status], status),
-        (Service::GpuSubmit, &[u32_, u64_, u32_], size),
-        (Service::GpuCompleted, &[u64_], status),
+        (
+            Service::DisplayRegisterBuffers,
+            &[i32_, i32_, i32_, u64_, i32_, input(24), u32_, u32_],
+        ),
+        (Service::DisplayUnregisterBuffers, &[i32_, i32_]),
+        (Service::DisplaySubmitFlip, &[i32_, i32_, i32_, i64_]),
+        (Service::DisplayFlipStatus, &[i32_, output(0x40)]),
+        (Service::GpuSubmitDraw, &[input(16)]),
+        (Service::GpuSubmitCompute, &[u32_, input(16)]),
+        (Service::GpuDebugRegister, &[]),
     ];
-    assert_eq!(GPU.map(Service::is_gpu), [true; 8]);
-    assert_eq!(Service::ALL.iter().filter(|s| s.is_gpu()).count(), 8);
-    for (service, args, ret) in expected {
+    assert_eq!(GPU.map(Service::is_gpu)[..10], [true; 10]);
+    assert!(!Service::GpuDebugRegister.is_gpu(), "needs no provider");
+    assert_eq!(Service::ALL.iter().filter(|s| s.is_gpu()).count(), 10);
+    for (service, args) in expected {
         let signature = service.signature();
-        assert_eq!((signature.args, signature.ret), (args, ret), "{service:?}");
+        assert_eq!(
+            (signature.args, signature.ret),
+            (args, status),
+            "{service:?}"
+        );
     }
+    assert_eq!(BUFFER_ENTRY_LEN, 0x20);
 }
 
 #[cfg(feature = "gpu")]
@@ -368,53 +498,75 @@ fn a_second_provider_is_not_installed() {
         let extra = Provider::new(Scheduler::new(m.clone(), index, 8, 64 << 20).unwrap());
         let mut s = Session::with(&m, provider);
         assert_eq!(
-            s.dispatcher.install_gpu(extra),
+            s.dispatcher.install_gpu(extra, &[]),
             Err(DispatchError::Duplicate(0))
         );
         s.finish();
     });
 }
 
+/// The decoded guest sequence: open the main output (the auxiliary one is
+/// absent and the output status refused), fill an attribute record,
+/// register two buffers, render each with a submission and flip it, then
+/// shut down: a blank flip, a status poll until nothing is pending,
+/// unregistration and close.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
-fn submitted_commands_render_registered_buffers_that_flip_in_order() {
+fn the_display_sequence_renders_flips_and_shuts_down() {
     each_device(|m, provider| {
         let mut s = Session::with(&m, provider);
         let worker = s.spawn(|g| {
+            use Service::*;
             let mut r = Vec::new();
-            let d = g.call(Service::DisplayOpen, &[])?;
-            g.write(RECORD, &RGBA_16X8);
-            r.push(g.call(
-                Service::DisplayRegisterBuffer,
-                &[d as u64, 0, FRAME, RECORD],
-            )?);
-            let before = g.status(d)?;
-            // One frame on each queue; the second submission is numbered after the first.
-            for (frame, queue) in [(1u32, 1u64), (2, 0)] {
-                let id = g.submit(queue, &self::frame(0xA0 + frame, frame))?;
-                r.push(id);
-                r.push(g.call(Service::GpuCompleted, &[id as u64])?);
-                r.push(g.call(Service::GpuCompleted, &[id as u64 + 1])?);
-                // The submission is complete: its bytes are in guest memory.
-                assert_eq!(g.read(FRAME, PIXELS), expected_frame(0xA0 + frame));
-                assert_eq!(g.read(FLAG, 1), [frame]);
-                let argument = u64::from(frame) << 32 | 7;
-                r.push(g.call(Service::DisplayFlip, &[d as u64, 0, argument])?);
-                assert_eq!(g.status(d)?, (i64::from(frame), argument, 0, 0));
-            }
-            Ok::<_, Error>((d, before, r))
+            let d = g.open()?;
+            r.push(g.call(DisplayOpen, &[SYSTEM, 1, 0, 0])?);
+            // The output status record is never written.
+            g.write(OUTPUT, &[0x5A; 64]);
+            r.push(g.call(DisplayOutputStatus, &[d as u64, OUTPUT])?);
+            assert_eq!(g.read(OUTPUT, 64), [0x5A; 64]);
+            r.push(g.attribute(RGBA, 0x20)?);
+            let record = g.read(RECORD, ATTRIBUTE_LEN as usize);
+            assert_eq!(record[..8], RGBA.to_le_bytes());
+            assert_eq!(record[12..16], 16u32.to_le_bytes());
+            r.push(g.register(d, 0, &[FRAME, FRAME + FRAME_BYTES])?);
+            let mut statuses = vec![g.status(d)?];
+            // A draw renders buffer 0 and a compute submission buffer 1.
+            r.push(g.draw(&frame(FRAME, 0xA1, 1))?);
+            assert_eq!(g.pixels(FRAME), expected_frame(0xA1));
+            r.push(g.flip(d, 0, 0x1_0000_0007)?);
+            statuses.push(g.status(d)?);
+            r.push(g.compute(0x28, &frame(FRAME + FRAME_BYTES, 0xA2, 2))?);
+            assert_eq!(g.pixels(FRAME + FRAME_BYTES), expected_frame(0xA2));
+            assert_eq!(g.read(FLAG, 4), 2u32.to_le_bytes());
+            r.push(g.flip(d, 1, 0x2_0000_0007)?);
+            statuses.push(g.status(d)?);
+            // Shutdown.
+            r.push(g.flip(d, -1, 0)?);
+            let polled = g.status(d)?;
+            assert!(polled.2 <= 0, "nothing pending");
+            statuses.push(polled);
+            r.push(g.call(DisplayUnregisterBuffers, &[d as u64, 0])?);
+            r.push(g.call(DisplayUnregisterBuffers, &[d as u64, 0])?);
+            r.push(g.call(DisplayClose, &[d as u64])?);
+            Ok::<_, Error>((d, r, statuses))
         });
         s.run(|| worker.is_finished()).unwrap();
-        let (d, before, r) = worker.join().unwrap().unwrap();
+        let (d, r, statuses) = worker.join().unwrap().unwrap();
         assert!((1..=MAX_DISPLAYS as i64).contains(&d));
-        assert_eq!(before, (0, 0, u32::MAX, 0), "no flip yet");
-        assert_eq!(r, [0, 1, 1, 0, 0, 2, 1, 0, 0]);
-        let flip = s.provider().flip_status(d as u32).unwrap().1.unwrap();
+        let einval = err(Errno::EINVAL);
+        let expected = [err(Errno::ENODEV), err(Errno::EOPNOTSUPP), 0, 0, 0, 0, 0];
+        assert_eq!(r, [&expected[..], &[0, 0, 0, einval, 0]].concat());
         assert_eq!(
-            flip.after, 2,
-            "the flip follows the submission that rendered it"
+            statuses,
+            [
+                (0, -1, 0, -1),
+                (1, 0x1_0000_0007, 0, 0),
+                (2, 0x2_0000_0007, 0, 1),
+                (3, 0, 0, -1),
+            ]
         );
+        assert!(!s.provider().is_open(d as u32), "closed");
         s.finish();
     });
 }
@@ -427,99 +579,120 @@ fn invalid_and_stale_resources_are_guest_errors() {
         let mut s = Session::with(&m, provider);
         let worker = s.spawn(|g| {
             use Service::*;
-            let d = g.call(DisplayOpen, &[])?;
-            let du = d as u64;
             let mut r = Vec::new();
-            let register = |g: &mut Guest, record: &[u32], at: u64| {
-                g.write(RECORD, record);
-                g.call(DisplayRegisterBuffer, &[du, 0, at, RECORD])
-            };
-            // Handles and indices: EBADF, EBADF, EINVAL, EINVAL.
-            r.push(g.call(DisplayFlip, &[du + 1, 0, 0])?);
-            r.push(g.call(DisplayFlip, &[0, 0, 0])?);
-            r.push(g.call(DisplayFlip, &[du, 0, 0])?);
-            r.push(g.call(DisplayRegisterBuffer, &[du, 99, FRAME, RECORD])?);
-            // Records: an unknown format and a short pitch (EINVAL), a null,
-            // unmapped or read-only record pointer (EFAULT x3).
-            r.push(register(g, &[16, 8, 16, 2], FRAME)?);
-            r.push(register(g, &[16, 8, 15, 0], FRAME)?);
-            r.push(g.call(DisplayRegisterBuffer, &[du, 0, FRAME, 0])?);
-            r.push(g.call(DisplayRegisterBuffer, &[du, 0, FRAME, HOLE])?);
+            // Open: another user, index, parameter or bus (EINVAL x4).
+            for args in [
+                [1, 0, 0, 0],
+                [SYSTEM, 0, 1, 0],
+                [SYSTEM, 0, 0, DATA],
+                [SYSTEM, 2, 0, 0],
+            ] {
+                r.push(g.call(DisplayOpen, &args)?);
+            }
+            let d = g.open()?;
+            let du = d as u64;
+            let bad = du + 1;
+            // A handle never opened (EBADF x6).
+            r.push(g.call(DisplayClose, &[bad])?);
+            r.push(g.call(DisplayOutputStatus, &[bad, OUTPUT])?);
+            r.push(g.call(DisplayUnregisterBuffers, &[bad, 0])?);
+            r.push(g.flip(bad as i64, 0, 0)?);
+            r.push(g.call(DisplayFlipStatus, &[bad, STATUS_OUT])?);
+            g.attribute(RGBA, 0)?;
+            r.push(g.register(bad as i64, 0, &[FRAME])?);
+            // Attributes: unbound word, tiling, option, extent, trailing
+            // argument (EINVAL x5); null and read-only record (EFAULT x2).
+            r.push(g.attribute(0x1234, 0)?);
+            let attr = |g: &mut Guest, args: [u64; 8]| g.call(DisplaySetBufferAttribute, &args);
+            r.push(attr(g, [RECORD, RGBA, 1, 16, 8, 0, 0, 0])?);
+            r.push(g.attribute(RGBA, 1)?);
+            r.push(attr(g, [RECORD, RGBA, 0, 0, 8, 0, 0, 0])?);
+            r.push(attr(g, [RECORD, RGBA, 0, 16, 8, 0, 0, 1])?);
+            r.push(attr(g, [0, RGBA, 0, 16, 8, 0, 0, 0])?);
+            r.push(attr(g, [ROM, RGBA, 0, 16, 8, 0, 0, 0])?);
+            // Registration arguments (EINVAL x6): set 1, count 0, past the
+            // last index, a negative start, a trailing argument, a record
+            // the attribute service did not fill.
+            g.attribute(RGBA, 0)?;
+            let reg = |g: &mut Guest, args: [u64; 8]| g.call(DisplayRegisterBuffers, &args);
+            g.register(d, 0, &[FRAME])?; // Writes the entry; registered.
+            g.call(DisplayUnregisterBuffers, &[du, 0])?;
+            r.push(reg(g, [du, 1, 0, ENTRIES, 1, RECORD, 0, 0])?);
+            r.push(reg(g, [du, 0, 0, ENTRIES, 0, RECORD, 0, 0])?);
+            r.push(reg(
+                g,
+                [du, 0, MAX_BUFFERS as u64, ENTRIES, 1, RECORD, 0, 0],
+            )?);
+            r.push(reg(g, [du, 0, u64::MAX, ENTRIES, 1, RECORD, 0, 0])?);
+            r.push(reg(g, [du, 0, 0, ENTRIES, 1, RECORD, 1, 0])?);
+            g.write(DATA + 0x800, &[0; ATTRIBUTE_LEN as usize]);
+            r.push(reg(g, [du, 0, 0, ENTRIES, 1, DATA + 0x800, 0, 0])?);
+            // Unmapped entries, a null record, an unmapped buffer and one
+            // past its mapping's end (EFAULT x4).
+            r.push(reg(g, [du, 0, 0, HOLE, 1, RECORD, 0, 0])?);
+            r.push(reg(g, [du, 0, 0, ENTRIES, 1, 0, 0, 0])?);
+            r.push(g.register(d, 0, &[HOLE])?);
+            r.push(g.register(d, 0, &[FRAME + 4096 - 256])?);
+            // All or none: the second buffer fails, so the first is not
+            // left registered and both register next (EFAULT, 0); again is
+            // EBUSY.
+            r.push(g.register(d, 0, &[FRAME, HOLE])?);
+            r.push(g.register(d, 0, &[FRAME, FRAME + FRAME_BYTES])?);
+            r.push(g.register(d, 1, &[FRAME])?);
+            // Flips: an out-of-range, a negative other than blank and an
+            // unregistered index (EINVAL x3).
+            r.push(g.flip(d, 99, 0)?);
+            r.push(g.flip(d, -2, 0)?);
+            r.push(g.flip(d, 2, 0)?);
+            // A read-only status record (EFAULT).
             r.push(g.call(DisplayFlipStatus, &[du, ROM])?);
-            // Ranges: unmapped, and past the end of its mapping (EFAULT x2).
-            r.push(register(g, &RGBA_16X8, HOLE)?);
-            r.push(register(g, &[16, 65, 16, 0], FRAME)?);
-            // Registered once; again is EBUSY.
-            r.push(register(g, &RGBA_16X8, FRAME)?);
-            r.push(register(g, &RGBA_16X8, FRAME)?);
-            // An unknown queue is EINVAL and submits nothing.
-            r.push(g.call(GpuSubmit, &[2, COMMANDS, 1])?);
-            // An unmapped command buffer is a bad pointer (EFAULT): decoding
-            // refuses it before anything runs, and the session goes on.
-            r.push(g.call(GpuSubmit, &[0, HOLE, 4])?);
-            r.push(g.call(GpuCompleted, &[1])?);
-            // A stale index: unregistered, it neither flips nor unregisters.
-            r.push(g.call(DisplayUnregisterBuffer, &[du, 0])?);
-            r.push(g.call(DisplayUnregisterBuffer, &[du, 0])?);
-            r.push(g.call(DisplayFlip, &[du, 0, 0])?);
-            // A stale handle: closed, every call with it is EBADF.
+            // Unregistering another set (EINVAL) keeps the buffers.
+            r.push(g.call(DisplayUnregisterBuffers, &[du, 1])?);
+            r.push(g.flip(d, 1, 0)?);
+            // A closed handle is stale (EBADF x2).
             r.push(g.call(DisplayClose, &[du])?);
             r.push(g.call(DisplayClose, &[du])?);
-            r.push(g.call(DisplayFlipStatus, &[du, STATUS_OUT])?);
-            r.push(register(g, &RGBA_16X8, FRAME)?);
+            r.push(g.flip(d, 0, 0)?);
             // Capacity: every display open, then EAGAIN.
             for _ in 0..MAX_DISPLAYS {
-                assert!(g.call(DisplayOpen, &[])? > 0);
+                assert!(g.open()? > 0);
             }
-            r.push(g.call(DisplayOpen, &[])?);
+            r.push(g.open()?);
             Ok::<_, Error>(r)
         });
         s.run(|| worker.is_finished()).unwrap();
         let r = worker.join().unwrap().unwrap();
         let (ebadf, einval, efault) = (err(Errno::EBADF), err(Errno::EINVAL), err(Errno::EFAULT));
-        let ebusy = err(Errno::EBUSY);
-        assert_eq!(
-            r,
-            [
-                ebadf,
-                ebadf,
-                einval,
-                einval,
-                einval,
-                einval,
-                efault,
-                efault,
-                efault,
-                efault,
-                efault,
-                0,
-                ebusy,
-                einval,
-                efault,
-                0,
-                0,
-                einval,
-                einval,
-                0,
-                ebadf,
-                ebadf,
-                ebadf,
-                err(Errno::EAGAIN),
-            ]
-        );
+        let expected = [
+            [einval; 4].as_slice(),
+            &[ebadf; 6],
+            &[einval; 5],
+            &[efault; 2],
+            &[einval; 6],
+            &[efault; 4],
+            &[efault, 0, err(Errno::EBUSY)],
+            &[einval; 3],
+            &[efault],
+            &[einval, 0],
+            &[0, ebadf, ebadf],
+            &[err(Errno::EAGAIN)],
+        ]
+        .concat();
+        assert_eq!(r, expected);
         s.finish();
     });
 }
 
 #[cfg(feature = "gpu")]
-/// Submits a marker write, then `commands`, which the provider refuses.
-/// The session stops; the marker is published only if `published` (the
-/// commands decoded, so the command processor ran up to the refused one).
-fn refused(queue: u64, commands: Vec<u32>, published: bool) {
+/// Submits a marker write, then `submit` does something the provider
+/// refuses. The session stops, whatever the refusal, since the guest
+/// ignores a submission's answer; the marker is published only if
+/// `published` (the refused submission's commands ran up to the refused
+/// one).
+fn stops(submit: fn(&mut Guest) -> Result<i64, Error>, published: bool) {
     each_device(|m, provider| {
         let mut s = Session::with(&m, provider);
-        let marked = [write_data(FLAG, &[0xAB]), commands.clone()].concat();
-        let worker = s.spawn(move |g| g.submit(queue, &marked));
+        let worker = s.spawn(submit);
         assert_eq!(
             s.run(|| worker.is_finished()),
             Err(Error::UnsupportedProfile)
@@ -534,16 +707,24 @@ fn refused(queue: u64, commands: Vec<u32>, published: bool) {
 }
 
 #[cfg(feature = "gpu")]
+fn marked(commands: &[u32]) -> Vec<u32> {
+    [write_data(FLAG, &[0xAB]), commands.to_vec()].concat()
+}
+
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn a_draw_the_executor_refuses_stops_the_session_after_earlier_commands() {
-    refused(
-        0,
-        [
-            packet(op::NUM_INSTANCES, &[1]),
-            packet(op::DRAW_INDEX_AUTO, &[3, 2]),
-        ]
-        .concat(),
+    stops(
+        |g| {
+            g.draw(&marked(
+                &[
+                    packet(op::NUM_INSTANCES, &[1]),
+                    packet(op::DRAW_INDEX_AUTO, &[3, 2]),
+                ]
+                .concat(),
+            ))
+        },
         true,
     );
 }
@@ -552,7 +733,38 @@ fn a_draw_the_executor_refuses_stops_the_session_after_earlier_commands() {
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn malformed_commands_stop_the_session_before_anything_runs() {
-    refused(1, packet(op::DISPATCH_DIRECT, &[1, 1]), false);
+    stops(
+        |g| g.compute(0x20, &marked(&packet(op::DISPATCH_DIRECT, &[1, 1]))),
+        false,
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn a_refused_submission_record_or_queue_stops_the_session_before_anything_runs() {
+    // Each would be a guest error the title never reads.
+    stops(|g| g.compute(0x24, &marked(&release(FLAG, 1))), false);
+    stops(
+        |g| {
+            g.record(&marked(&release(FLAG, 1)), 1);
+            g.call(Service::GpuSubmitDraw, &[SUBMIT])
+        },
+        false,
+    );
+    stops(|g| g.call(Service::GpuSubmitDraw, &[0]), false);
+    stops(|g| g.call(Service::GpuSubmitCompute, &[0x20, HOLE]), false);
+    // An unmapped command buffer: decoding refuses it before anything runs.
+    stops(
+        |g| {
+            let mut record = [0; SUBMISSION_LEN as usize];
+            record[..8].copy_from_slice(&HOLE.to_le_bytes());
+            record[8] = 4;
+            g.write(SUBMIT, &record);
+            g.call(Service::GpuSubmitDraw, &[SUBMIT])
+        },
+        false,
+    );
 }
 
 #[cfg(feature = "gpu")]
@@ -563,7 +775,7 @@ fn a_provider_over_another_address_space_is_refused() {
     each_device(|_other, provider| {
         let m = memory();
         let mut s = Session::with(&m, provider);
-        let worker = s.spawn(|g| g.call(Service::DisplayOpen, &[]));
+        let worker = s.spawn(|g| g.open());
         assert_eq!(s.run(|| worker.is_finished()), Err(Error::StaleCapability));
         assert_eq!(worker.join().unwrap(), Err(Error::Closed));
         assert_eq!(s.provider().open_display(), Ok(1), "nothing was opened");
@@ -573,43 +785,40 @@ fn a_provider_over_another_address_space_is_refused() {
 
 /// Threaded: one guest renders and flips frames while another polls the
 /// flip status, through epochs that serve both guests' calls. Each record
-/// the reader gets names the frame whose argument and buffer index it
-/// reports, and counts only grow, so the reader sees the writer's flips in
-/// submission order across epochs. Within one sealed epoch calls are served
-/// one at a time, so a torn record cannot occur by construction.
+/// the reader gets names the frame whose argument and buffer it reports,
+/// nothing is ever pending, and counts only grow, so the reader sees the
+/// writer's flips in submission order across epochs. Within one sealed
+/// epoch calls are served one at a time, so a torn record cannot occur by
+/// construction.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn a_concurrent_status_reader_sees_whole_flips_in_order() {
-    const FRAMES: u32 = 6;
+    const FRAMES: u64 = 6;
     each_device(|m, provider| {
         let mut s = Session::with(&m, provider);
         // The display and buffer exist before either guest calls.
         let setup = s.spawn(|g| {
-            let d = g.call(Service::DisplayOpen, &[])?;
-            g.write(RECORD, &RGBA_16X8);
-            let r = g.call(
-                Service::DisplayRegisterBuffer,
-                &[d as u64, 3, FRAME, RECORD],
-            )?;
-            assert_eq!(r, 0);
+            let d = g.open()?;
+            assert_eq!(g.attribute(BGRA, 0)?, 0);
+            assert_eq!(g.register(d, 3, &[FRAME])?, 0);
             Ok::<_, Error>(d)
         });
         s.run(|| setup.is_finished()).unwrap();
         let d = setup.join().unwrap().unwrap();
         let writer = s.spawn(move |g| {
             for frame in 1..=FRAMES {
-                g.submit(1, &self::frame(frame, frame))?;
-                g.call(Service::DisplayFlip, &[d as u64, 3, u64::from(frame)])?;
+                g.draw(&self::frame(FRAME, frame as u32, frame as u32))?;
+                g.flip(d, 3, frame as i64)?;
             }
             Ok::<_, Error>(())
         });
         let reader = s.spawn(move |g| {
             let mut seen = Vec::new();
             loop {
-                let (flips, argument, index, _) = g.status(d)?;
-                seen.push((flips, argument, index));
-                if flips == i64::from(FRAMES) {
+                let status = g.status(d)?;
+                seen.push(status);
+                if status.0 == FRAMES {
                     return Ok::<_, Error>(seen);
                 }
             }
@@ -621,10 +830,11 @@ fn a_concurrent_status_reader_sees_whole_flips_in_order() {
         for w in seen.windows(2) {
             assert!(w[0].0 <= w[1].0, "flip counts only grow: {seen:?}");
         }
-        for &(flips, argument, index) in &seen {
+        for &(flips, argument, pending, buffer) in &seen {
+            assert_eq!(pending, 0);
             match flips {
-                0 => assert_eq!((argument, index), (0, u32::MAX)),
-                n => assert_eq!((argument, index), (n as u64, 3)),
+                0 => assert_eq!((argument, buffer), (-1, -1)),
+                n => assert_eq!((argument, buffer), (n as i64, 3)),
             }
         }
         s.finish();
