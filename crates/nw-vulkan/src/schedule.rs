@@ -756,6 +756,12 @@ fn written<'a>(parts: &[Vec<Part>], bytes: &'a [Vec<u8>]) -> Vec<Written<'a>> {
 /// Called once for each published submission, on every path that publishes:
 /// polls, CPU readmission and shutdown.
 pub type Observer = Box<dyn FnMut(Published<'_>) + Send>;
+/// Called once for each submission cancelled without publishing because of
+/// its walk or guest outcome (the errors `status` reports for it), in
+/// retirement order: after every earlier publication or cancellation and
+/// before any later one. `status` keeps only the last [`MAX_WALK_OUTCOMES`]
+/// outcomes; this report is not lost when an outcome is forgotten.
+pub type CancellationObserver = Box<dyn FnMut(Token, Error) + Send>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Submitted,
@@ -796,6 +802,7 @@ pub(crate) struct Core<D: Driver> {
     rejected: BTreeMap<u64, Error>,
     forgotten: u64,
     observer: Option<Observer>,
+    cancellations: Option<CancellationObserver>,
 }
 impl<D: Driver> Core<D> {
     #[cfg(test)]
@@ -846,6 +853,7 @@ impl<D: Driver> Core<D> {
             rejected: BTreeMap::new(),
             forgotten: 0,
             observer: None,
+            cancellations: None,
         })
     }
     pub fn submit(
@@ -1002,6 +1010,13 @@ impl<D: Driver> Core<D> {
     pub fn set_observer(&mut self, observer: Option<Observer>) -> Option<Observer> {
         std::mem::replace(&mut self.observer, observer)
     }
+    /// Replaces the cancellation observer and returns the previous one.
+    pub fn set_cancellation_observer(
+        &mut self,
+        observer: Option<CancellationObserver>,
+    ) -> Option<CancellationObserver> {
+        std::mem::replace(&mut self.cancellations, observer)
+    }
     pub fn poll(&mut self) -> Result<Stats, Error> {
         if let Some(e) = self.failure {
             return Err(e);
@@ -1038,6 +1053,13 @@ impl<D: Driver> Core<D> {
             retired.map_err(|e| self.fail(e))?;
             match outcome {
                 Err(e) => {
+                    if let Some(observer) = &mut self.cancellations {
+                        let token = Token {
+                            epoch: self.epoch,
+                            value: p.value,
+                        };
+                        observer(token, e);
+                    }
                     self.rejected.insert(p.value, e);
                     // Token values only grow, so the oldest outcome goes first:
                     // O(log k) and bounded memory however many walks miss.
@@ -1252,6 +1274,18 @@ impl Scheduler {
     /// it, capture them there.
     pub fn set_observer(&mut self, observer: Option<Observer>) -> Option<Observer> {
         self.core.set_observer(observer)
+    }
+    /// Replaces the cancellation observer and returns the previous one. Every
+    /// path that retires work calls it once for each submission cancelled
+    /// without publishing because of its walk or guest outcome, in submission
+    /// order with the publications. Unlike `status`, which forgets old
+    /// outcomes, it reports every one, so a consumer waiting for a submission
+    /// learns that it will never publish however late it looks.
+    pub fn set_cancellation_observer(
+        &mut self,
+        observer: Option<CancellationObserver>,
+    ) -> Option<CancellationObserver> {
+        self.core.set_cancellation_observer(observer)
     }
     pub fn status(&self, token: Token) -> Result<Status, Error> {
         self.core.status(token)

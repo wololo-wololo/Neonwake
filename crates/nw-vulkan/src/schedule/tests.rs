@@ -403,6 +403,59 @@ fn walk_outcomes_are_bounded_and_evicted_tokens_are_stale() {
     c.finish().unwrap();
 }
 
+#[test]
+fn cancellations_are_reported_in_order_with_publications_and_never_expire() {
+    use std::sync::{Arc, Mutex};
+    let (m, binding, alias) = fixture(Backend::Model);
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    // Each retired token: `None` for a publication, the cancellation's error
+    // otherwise.
+    type Retired = Vec<(Token, Option<Error>)>;
+    let seen: Arc<Mutex<Retired>> = Arc::default();
+    let sink = seen.clone();
+    c.set_observer(Some(Box::new(move |p: Published<'_>| {
+        sink.lock().unwrap().push((p.token, None));
+    })));
+    let sink = seen.clone();
+    assert!(
+        c.set_cancellation_observer(Some(Box::new(move |token, error| {
+            sink.lock().unwrap().push((token, Some(error)));
+        })))
+        .is_none()
+    );
+    let op = [Operation::Transform { words: 0 }];
+    let mut expected = Vec::new();
+    // A publication, then more cancellations than `status` keeps, then
+    // another publication.
+    for (done, outcome) in std::iter::once(None)
+        .chain(std::iter::repeat_n(
+            Some(Error::NoHit),
+            super::MAX_WALK_OUTCOMES + 1,
+        ))
+        .chain([Some(Error::GuestStatus(2)), None])
+        .enumerate()
+    {
+        c.driver.read_error = outcome;
+        let token = c.submit(&[binding], &op).unwrap();
+        c.driver.done = done as u64 + 1;
+        c.poll().unwrap();
+        expected.push((token, outcome));
+    }
+    assert_eq!(*seen.lock().unwrap(), expected);
+    assert_eq!(c.status(expected[1].0), Err(Error::StaleToken));
+    assert_eq!(c.stats.published, 2);
+    // The publication observer alone is never told about cancellations.
+    assert!(c.set_cancellation_observer(None).is_some());
+    c.driver.read_error = Some(Error::NoHit);
+    let token = c.submit(&[binding], &op).unwrap();
+    c.driver.done += 1;
+    c.poll().unwrap();
+    assert_eq!(c.status(token), Err(Error::NoHit));
+    assert_eq!(seen.lock().unwrap().len(), expected.len());
+    m.unmap(alias).unwrap();
+    c.finish().unwrap();
+}
+
 /// Model driver. Completion advances only when a test sets `done`.
 #[derive(Default)]
 pub(crate) struct Fake {

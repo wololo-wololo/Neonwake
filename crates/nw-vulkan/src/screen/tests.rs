@@ -62,6 +62,7 @@ fn rig_with(format: PixelFormat, padding: u32, readback: bool) -> Rig {
     let mut scheduler = Scheduler::new(memory.clone(), 0, 4, 64 << 20).unwrap();
     let mut display = Display::new(memory.clone(), screen);
     scheduler.set_observer(Some(display.observer()));
+    scheduler.set_cancellation_observer(Some(display.cancellation_observer()));
     display
         .register_buffers(0, &[GuestVa(BASE), GuestVa(BASE + bytes)], attributes)
         .unwrap();

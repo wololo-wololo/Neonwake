@@ -127,6 +127,7 @@ fn fixture(slots: usize) -> Fixture {
     };
     let mut display = Display::new(memory.clone(), screen);
     core.set_observer(Some(display.observer()));
+    core.set_cancellation_observer(Some(display.cancellation_observer()));
     let group = display
         .register_buffers(0, &[GuestVa(BASE), GuestVa(BASE + BUFFER)], attributes())
         .unwrap();
@@ -871,3 +872,7 @@ fn overlap_is_checked_on_canonical_bytes_and_within_a_group() {
 // Regressions for the #175 integration audit (docs/AUDIT_175_FIXES.md).
 #[path = "audit_tests.rs"]
 mod audit;
+
+// Regressions for the remaining #144 gaps (docs/DISPLAY_GAPS_PLAN.md).
+#[path = "gap_tests.rs"]
+mod gaps;

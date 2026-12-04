@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, Memory};
 
-use crate::schedule::{self, Observer, Published, Status, Token};
+use crate::schedule::{self, CancellationObserver, Observer, Published, Status, Token};
 
 #[cfg(test)]
 mod tests;
@@ -318,6 +318,8 @@ struct Waiter {
 struct Inbox {
     waiting: Vec<Waiter>,
     captured: Vec<(FlipId, Result<Frame, Error>)>,
+    /// Waiting flips whose producer was cancelled without publishing.
+    cancelled: Vec<(FlipId, schedule::Error)>,
     /// Pixel vectors of shown frames, reused for later captures.
     spare: Vec<Vec<u8>>,
 }
@@ -476,6 +478,7 @@ impl<S: Screen> Display<S> {
                 waiting,
                 captured,
                 spare,
+                ..
             } = &mut *inbox;
             waiting.retain(|waiter| {
                 if waiter.token != published.token {
@@ -483,6 +486,28 @@ impl<S: Screen> Display<S> {
                 }
                 let frame = capture(&memory, spare, waiter.target, &published);
                 captured.push((waiter.id, frame));
+                false
+            });
+        })
+    }
+
+    /// The observer to install with `Scheduler::set_cancellation_observer`
+    /// next to [`Self::observer`]. It records each waiting flip whose producer
+    /// is cancelled without publishing, when the scheduler cancels it, so the
+    /// flip's outcome does not depend on how long the scheduler keeps it for
+    /// `status`. O(W) per cancellation for W waiting flips.
+    pub fn cancellation_observer(&self) -> CancellationObserver {
+        let inbox = self.inbox.clone();
+        Box::new(move |token: Token, error: schedule::Error| {
+            let mut inbox = lock(&inbox);
+            let Inbox {
+                waiting, cancelled, ..
+            } = &mut *inbox;
+            waiting.retain(|waiter| {
+                if waiter.token != token {
+                    return true;
+                }
+                cancelled.push((waiter.id, error));
                 false
             });
         })
@@ -707,12 +732,18 @@ impl<S: Screen> Display<S> {
         self.status.pending = self.entries.len();
     }
 
-    /// Takes the frames the observer captured, then checks that no waiting
-    /// flip's producer published unobserved. A flip whose producer was
+    /// Takes the frames the observer captured and the cancellations the
+    /// cancellation observer recorded, then checks that no waiting flip's
+    /// producer published unobserved. A flip whose producer's walk was
     /// cancelled without publishing is skipped; other producer failures are
-    /// terminal.
+    /// terminal. Without the cancellation observer, a cancellation is known
+    /// only while the scheduler keeps its outcome for `status`.
     fn collect(&mut self, producers: &impl Producers) -> Result<(), Error> {
-        let captured = std::mem::take(&mut lock(&self.inbox).captured);
+        let (captured, cancelled) = {
+            let mut inbox = lock(&self.inbox);
+            let captured = std::mem::take(&mut inbox.captured);
+            (captured, std::mem::take(&mut inbox.cancelled))
+        };
         for (id, frame) in captured {
             let entry = self.entries.iter_mut().find(|e| e.id == id);
             let Some(entry) = entry.filter(|e| matches!(e.state, State::Waiting(_))) else {
@@ -724,6 +755,23 @@ impl<S: Screen> Display<S> {
             };
         }
         let mut failure = None;
+        for (id, error) in cancelled {
+            let entry = self.entries.iter_mut().find(|e| e.id == id);
+            let Some(entry) = entry.filter(|e| matches!(e.state, State::Waiting(_))) else {
+                continue;
+            };
+            if skips_flip(error) {
+                // Nothing was published, so nothing was captured: the
+                // previous frame stays on screen.
+                let skipped = Outcome::Skipped(Error::ProducerCancelled(error));
+                entry.state = State::Done(skipped, None);
+            } else {
+                failure.get_or_insert(Error::Producer(error));
+            }
+        }
+        if let Some(error) = failure {
+            return Err(self.fail(error));
+        }
         for entry in &mut self.entries {
             if let State::Waiting(token) = entry.state {
                 match producers.status(token) {
