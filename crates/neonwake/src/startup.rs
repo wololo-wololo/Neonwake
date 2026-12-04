@@ -12,8 +12,14 @@ pub(super) fn run(_: &[OsString]) -> ExitCode {
     unavailable("unsupported-host")
 }
 
+/// Without the explicit policy selection the command is a usage error on
+/// every host, as on Windows.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
-pub(super) fn execute(_: &[OsString]) -> ExitCode {
+pub(super) fn execute(args: &[OsString]) -> ExitCode {
+    if args.first().is_none_or(|a| a != "--deferred-stops") {
+        eprintln!("startup-run requires --deferred-stops first.");
+        return ExitCode::from(2);
+    }
     unavailable("unsupported-host")
 }
 

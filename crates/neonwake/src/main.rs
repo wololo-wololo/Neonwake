@@ -356,7 +356,7 @@ fn main() -> ExitCode {
              neonwake inspect-module <file> (non-executing container inspection)\n\
              neonwake inspect-dynamic <file> (non-executing checked metadata subset)\n\
              neonwake startup-check [--providers <manifest>] <main> [companions...] (bounded admission; no guest execution)\n\
-             neonwake startup-run --deferred-stops [--providers <manifest>] [--main-init entry|loader] [--budget <n>] [--evidence <new-file>] <main> [companions...] (contained diagnostic execution; never startup)\n\
+             neonwake startup-run --deferred-stops [--providers <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--budget <n>] [--evidence <new-file>] <main> [companions...] (contained diagnostic execution; never startup)\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),

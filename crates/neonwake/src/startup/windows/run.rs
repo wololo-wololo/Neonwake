@@ -49,6 +49,8 @@ const EVIDENCE: &str = "--evidence";
 const COMPANION_PREINIT: &str = "--companion-preinit";
 /// gABI `DT_PREINIT_ARRAY`.
 const PREINIT_TAG: u64 = 32;
+/// The loader's deferred-entry cap (`binding::MAX_DEFERRED`).
+const MAX_DEFERRED_ENTRIES: u64 = nw_loader::container::binding::MAX_DEFERRED as u64;
 /// Never-mapped deferred-stop region, inside the first 4 GiB slot that holds
 /// no module and above the service entries. An explicit diagnostic choice.
 const STOP_BASE: u64 = 0x2000_0000;
@@ -166,7 +168,7 @@ const DELEGATE_PREINIT: u8 = 1;
 /// The worker's single stdout record. Codes are static ASCII labels. Counts:
 /// modules, input bytes, deferred dependency records, deferred entries,
 /// deferred trap imports, catalog-bound services, loader-owned initializer
-/// calls planned, initializer modules completed, steps and budget used by the
+/// calls planned and completed, steps and budget used by the
 /// failed (or successful) call, admitted code ranges and bytes, pool stack and
 /// TLS bytes, the step budget and elapsed run milliseconds. Private
 /// coordinates (module ordinal and module-relative offset of the first
@@ -326,7 +328,9 @@ impl Record {
             && c[8] <= c[9]
             && c[9] <= c[14].saturating_add(c[6]).saturating_add(1)
             && c[4] <= c[3]
-            && c[7] <= c[0]
+            && c[7] <= c[6]
+            && c[3] <= MAX_DEFERRED_ENTRIES
+            && (self.class != Class::DeferredImport || self.phase == "import")
             && self.options & !DELEGATE_PREINIT == 0
             && u64::from(self.delegated) < c[0]
             && (self.options & DELEGATE_PREINIT != 0 || self.delegated == 0)
@@ -448,6 +452,12 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     if evidence.as_ref().is_some_and(|p| p.exists()) {
         return unavailable("evidence-exists");
     }
+    if evidence
+        .as_ref()
+        .is_some_and(|p| !p.parent().is_some_and(|d| d.is_dir()))
+    {
+        return unavailable("evidence-directory-unavailable");
+    }
     let Ok(executable) = std::env::current_exe() else {
         return unavailable("worker-path-unavailable");
     };
@@ -537,7 +547,7 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
         "not-attempted"
     };
     println!(
-        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_modules_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
+        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
         record.stage.label(),
         record.class.label(),
         record.code,
@@ -694,6 +704,7 @@ fn admission_code(error: startup::Error) -> String {
         E::Code(e) => format!("admission-code:{}", e.code()),
         E::Entry => "admission-entry".into(),
         E::Services => "admission-services".into(),
+        E::Imports => "admission-imports".into(),
         E::Parameters(_) => "admission-parameters".into(),
         E::Placement => "admission-placement".into(),
         E::Capacity => "admission-capacity".into(),
@@ -993,26 +1004,58 @@ fn run_owned(
         },
     );
     record.counts[15] = started.elapsed().as_millis() as u64;
-    record.counts[7] = lifecycle.completed().len() as u64;
     let initialized = matches!(lifecycle.state(), State::Initialized);
+    record.counts[7] = completed_calls(&lifecycle) as u64;
     if initialized {
         record.flags |= INITIALIZED;
     }
-    classify(
-        owner,
-        &result,
-        initialized,
-        lifecycle.completed().len(),
-        record,
-    );
+    classify(owner, &result, initialized, record);
     Ok(())
+}
+
+/// Loader-owned initializer calls that returned. Calls finish in order, so a
+/// failed call's position is the number before it. A module without calls
+/// completes without running anything, so modules are not counted. O(C).
+fn completed_calls(lifecycle: &nw_exec::init::Lifecycle) -> usize {
+    match lifecycle.state() {
+        State::Initialized => lifecycle.init_calls().len(),
+        State::InitFailed(failure) => lifecycle
+            .init_calls()
+            .iter()
+            .position(|call| *call == failure.call)
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Progress flags from measured evidence only. A completed initializer call
+/// retired at least its return (admitted constructor targets are code, never
+/// imports). The entry started only when initialization completed and the
+/// entry's own execution produced guest evidence; a host setup failure after
+/// initialization carries none.
+fn progress(
+    completed_calls: u64,
+    initialized: bool,
+    entry_failure: bool,
+    steps: Option<u64>,
+) -> u8 {
+    let mut flags = 0;
+    if steps.is_some() || completed_calls > 0 {
+        flags |= FIRST_REACHED;
+    }
+    if steps.is_some_and(|s| s > 0) || completed_calls > 0 {
+        flags |= FIRST_RETIRED;
+    }
+    if initialized && entry_failure && steps.is_some() {
+        flags |= ENTRY_STARTED;
+    }
+    flags
 }
 
 fn classify(
     owner: &StartupOwner<'_>,
     result: &Result<nw_exec::machine::Summary, StartupFailure>,
     initialized: bool,
-    completed_modules: usize,
     record: &mut Record,
 ) {
     let plan = owner.image().plan();
@@ -1035,16 +1078,13 @@ fn classify(
                 cause => cause.to_string(),
             };
             let execution = failure.execution.map(|g| g.failure);
-            // The entry ran when initialization finished and the failure is
-            // the entry's own execution failure.
-            if initialized && matches!(failure.cause, StartupError::Execution(_)) {
-                record.flags |= ENTRY_STARTED;
-            }
+            record.flags |= progress(
+                record.counts[7],
+                initialized,
+                matches!(failure.cause, StartupError::Execution(_)),
+                execution.map(|f| f.steps),
+            );
             if let Some(f) = execution {
-                record.flags |= FIRST_REACHED;
-                if f.steps > 0 || completed_modules > 0 {
-                    record.flags |= FIRST_RETIRED;
-                }
                 record.phase = phase_label(f.phase).into();
                 record.counts[8] = f.steps;
                 record.counts[9] = f.budget_used;
@@ -1072,9 +1112,6 @@ fn classify(
                     _ => Class::Execution,
                 };
             } else {
-                if completed_modules > 0 {
-                    record.flags |= FIRST_REACHED | FIRST_RETIRED;
-                }
                 record.class = match failure.cause {
                     StartupError::Execution(ExecError::Limit) => Class::RunLimit,
                     StartupError::Initialization(_) => Class::Initializer,
@@ -1104,6 +1141,34 @@ mod tests {
         record.private = [0, 16, 0, 32, 0, 5];
         record.identity = "AAAAAAAAAAA:libX:libX".into();
         record
+    }
+
+    #[test]
+    fn progress_flags_follow_measured_calls_and_steps_only() {
+        // No initializer calls (a module without them completes vacuously) and
+        // an entry refused at its first instruction: reached, not retired.
+        assert_eq!(
+            progress(0, true, true, Some(0)),
+            FIRST_REACHED | ENTRY_STARTED
+        );
+        // An earlier call returned, a later one failed at its first instruction.
+        assert_eq!(
+            progress(1, false, false, Some(0)),
+            FIRST_REACHED | FIRST_RETIRED
+        );
+        // A run limit with no guest evidence and nothing completed.
+        assert_eq!(progress(0, false, false, None), 0);
+        // A host failure after initialization: no entry evidence.
+        assert_eq!(progress(2, true, true, None), FIRST_REACHED | FIRST_RETIRED);
+        assert_eq!(
+            progress(0, true, true, Some(3)),
+            FIRST_REACHED | FIRST_RETIRED | ENTRY_STARTED
+        );
+        // An initializer's own failure never marks the entry.
+        assert_eq!(
+            progress(0, true, false, Some(3)),
+            FIRST_REACHED | FIRST_RETIRED
+        );
     }
 
     #[test]
@@ -1163,6 +1228,11 @@ mod tests {
         // Delegation needs the option, a reached lifecycle and fewer
         // modules than the set; unknown option bits refuse.
         cases.push(mutate(&|r| r.options = 0));
+        // Completed calls never exceed planned calls; a deferred import stops in
+        // the import phase; deferred entries stay within the loader cap.
+        cases.push(mutate(&|r| r.counts[7] = r.counts[6] + 1));
+        cases.push(mutate(&|r| r.phase = "instruction".into()));
+        cases.push(mutate(&|r| r.counts[3] = MAX_DEFERRED_ENTRIES + 1));
         cases.push(mutate(&|r| r.identity = "a b".into()));
         cases.push(mutate(&|r| {
             r.class = Class::Budget;
