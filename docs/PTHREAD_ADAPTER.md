@@ -56,7 +56,9 @@ No host waiting occurs inside guest memory access.
 Authored dispatcher tests cover defaults, type changes, destroy/stale handles,
 invalid pointers, recursive lifetime and static initialization. Wait-table tests
 cover final-unlock handoff, non-owner refusal, normal self-lock polling and
-recursion overflow. Real-input details stay in ignored local evidence.
+recursion overflow. Authored guest code repeats the contract through the
+checked Machine on both canonical backends and through `startup-run`, from
+the guest registers it leaves (#215). Real-input details stay in ignored local evidence.
 
 ## Condition broadcast subset
 
