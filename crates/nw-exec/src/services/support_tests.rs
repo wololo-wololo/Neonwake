@@ -161,6 +161,9 @@ impl Driver {
         Self::with_wall(Some(WALL_NS))
     }
     fn with_wall(wall: Option<u64>) -> Self {
+        Self::with_memory(wall, memory())
+    }
+    fn with_memory(wall: Option<u64>, memory: Memory) -> Self {
         let kernel = Kernel::new(true);
         let registry = registry();
         let imports = catalog().into_iter().map(|(k, _)| Import {
@@ -169,7 +172,6 @@ impl Driver {
             outcome: Linkage::MissingProvider,
         });
         let bindings = check(&registry, imports.collect::<Vec<_>>().into_iter()).unwrap();
-        let memory = memory();
         let coordinator = Arc::new(
             Coordinator::start(
                 ModelPort::new(memory.clone()),
@@ -465,15 +467,14 @@ fn copy_uses_canonical_overlap_when_guest_ranges_are_disjoint() {
     const SHIFT: usize = 4096;
     const SPAN: usize = 2 * CHUNK as usize + 64;
 
-    let mut driver = Driver::new();
-    let backing = driver.memory.allocate(SPAN + SHIFT).unwrap();
+    let memory = memory();
+    let backing = memory.allocate(SPAN + SHIFT).unwrap();
     for (at, len, offset) in [
         (WHOLE, SPAN + SHIFT, 0),
         (LOW_ALIAS, SPAN, SHIFT),
         (HIGH_ALIAS, SPAN, 0),
     ] {
-        driver
-            .memory
+        memory
             .map(
                 ByteRange::new(GuestVa(at), len as u64).unwrap(),
                 backing,
@@ -483,6 +484,7 @@ fn copy_uses_canonical_overlap_when_guest_ranges_are_disjoint() {
             .unwrap();
     }
 
+    let mut driver = Driver::with_memory(Some(WALL_NS), memory);
     let observed = driver.solo(|guest| {
         let initial: Vec<_> = (0..SPAN + SHIFT).map(|i| (i * 13 % 251) as u8).collect();
         let mut observed = Vec::new();

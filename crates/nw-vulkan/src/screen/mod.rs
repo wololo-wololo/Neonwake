@@ -148,6 +148,8 @@ pub struct WindowScreen {
     captures: VecDeque<Capture>,
     pub(in crate::screen) stats: ScreenStats,
     messages: Messages,
+    /// Actual instance choice, retained after the GPU context is finalized.
+    validation: Validation,
     failed: bool,
     /// The result of the teardown in `finish`, returned again by later calls.
     finished: Option<Result<(), Error>>,
@@ -200,6 +202,11 @@ impl WindowScreen {
         validation: Validation,
     ) -> Result<Self, Error> {
         let context = Context::new(validation == Validation::Enabled, true)?;
+        let validation = if context.validating() {
+            Validation::Enabled
+        } else {
+            Validation::Disabled
+        };
         let devices = context.devices()?;
         let &physical = devices.get(device_index).ok_or(Error::DevicesChanged)?;
         // SAFETY: `physical` was enumerated from `context`.
@@ -254,6 +261,7 @@ impl WindowScreen {
             captures: VecDeque::new(),
             stats: ScreenStats::default(),
             messages,
+            validation,
             failed: false,
             finished: None,
         };
@@ -324,11 +332,7 @@ impl WindowScreen {
 
     /// Whether this screen's instance runs the validation layer, as created.
     pub fn validation(&self) -> Validation {
-        if self.gpu.context().validating() {
-            Validation::Enabled
-        } else {
-            Validation::Disabled
-        }
+        self.validation
     }
 
     /// Validation messages so far. Nothing is submitted after one. Always
