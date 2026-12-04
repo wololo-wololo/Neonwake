@@ -252,33 +252,47 @@ representation, are performance work (#13/#15).
 
 ## Validation
 
-Measured at the #144 work branch's revision `11f36809`, before #175 merged it
-into main; main was not measured as a whole afterwards. The later audit
-fixes were validated separately; the Validation section of
-[AUDIT_175_FIXES.md](AUDIT_175_FIXES.md) summarizes those runs. Windows 11,
-RTX 5090, driver 617.42, Vulkan SDK 1.4.363.1, implicit layers disabled
-(`VK_LOADER_LAYERS_DISABLE=~implicit~`).
-Khronos validation and synchronization validation are on, and every hardware
-test asserts zero messages.
+Measured on source revision `d4d73a8f`. It contains main `cc79ac10`, #189
+(`5391fa4b`), #191 (`97eedaad`) and the fixes in
+[DISPLAY_GAPS_PLAN.md](DISPLAY_GAPS_PLAN.md). That plan also records the
+earlier per-revision runs. Windows 11, RTX 5090, driver 617.42, Vulkan SDK
+1.4.363.1, implicit layers disabled (`VK_LOADER_LAYERS_DISABLE=~implicit~`),
+and `VK_LAYER_PATH` set to the SDK's layer manifests. Khronos validation and
+synchronization validation are on, and every hardware test asserts zero
+messages.
 
 - **Formatting and lints.** `cargo fmt --check` passes. Clippy with
   `-D warnings` passes for all targets on Windows and on
   `x86_64-unknown-linux-gnu`.
-- **Workspace tests.** Debug and release each: 1168 passed, 0 failed, 77
-  ignored by default.
-- **Explicit GPU suites.** `cargo test -p nw-vulkan -p nw-replay -- --include-ignored --test-threads=1`
-  passes 155 tests, with none ignored, in debug and in release. That includes
-  the 10 hardware presentation tests.
+- **Workspace tests.** `cargo test --workspace --locked`, debug and release:
+  each 1501 passed, 0 failed, 115 ignored by default. Main has 1485 passed.
+- **Explicit GPU suites.** `cargo test -p nw-vulkan -p nw-replay -- --include-ignored --test-threads=1`:
+  239 passed and 0 ignored, in debug and in release. That includes 15 window
+  screen tests, 8 presentation-check tests and every display test.
 - **Replay and status.** `neonwake replay fixtures/synthetic/compute-alias.nwfix`
   and `neonwake --status` pass.
-- **Mutations.** 21 compiled mutations are caught: 14 in the model and
-  scheduler, and 7 in the window screen.
-- **Stress.** 100 fresh processes per profile run the 27 display, scheduler
-  observer and screen tests, including hardware. That is 2,700 passes in debug
-  and 2,700 in release, with no failures or ignored tests, and the source and
-  executable hashes were unchanged.
-- **Independent review.** It found no blockers. Its findings are addressed in
-  `11f36809`.
+- **Mutations.** 14 compiled mutations of the gap fixes are caught by their
+  tests: 5 for cancellation reports, 6 for split buffers, and 1 each for the
+  recording order, the screen drop and the stale swapchain. The restored tree
+  passes. Mutations of the earlier fixes are recorded in this page's history
+  and in AUDIT_175_FIXES.md.
+- **Stress.** 100 fresh processes per profile ran the 9 new tests, including
+  the two hardware screen tests: 900 passes in debug and 900 in release, with
+  no failures. Source and executable hashes were unchanged.
+- **Excluded runs.**
+  - One debug GPU-suite run at the earlier revision `25e3ef30` ended with an
+    access violation in `nw-vulkan --test guest`, during
+    `partial_waves_match_independent_expectations`. That binary does not
+    contain this branch's changes: its fault point is compiled only into the
+    library's own unit tests. Five single runs and three full runs of the same
+    executable passed, and so did both final GPU suites. The cause is unknown;
+    the log is kept with the local evidence.
+  - One release workspace run stopped because the drive that holds `TEMP` was
+    full (OS error 112). It was rerun with `TEMP` on another drive.
+- **Independent review.** A separate review approved the four fixes. Its
+  findings were fixed in later commits: the piece limit is now tested exactly,
+  a cancellation is recorded before its observer runs, a dropped screen
+  skips readback downloads, and the documentation was corrected.
 
 ## Not yet shown
 

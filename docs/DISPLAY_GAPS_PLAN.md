@@ -176,3 +176,17 @@ followed by a replacement. A test-only fault point is added for the query.
 - Compiled mutations of each fix, each caught by its test.
 - 100 fresh processes of the new tests per profile.
 - Independent source, cost and unsafe review; findings fixed in new commits.
+
+## Outcome
+
+All four gaps are fixed, and each reproduction now passes for the stated
+reason. Review fixes:
+
+- a cancellation is recorded before the observer is called;
+- the exact `MAX_PIECES` boundary is tested;
+- a dropped readback screen does not download frames it discards.
+
+The evidence is in the Validation section of
+[GUEST_PRESENTATION.md](GUEST_PRESENTATION.md). The second acceptance item of
+#144, an actual title-owned frame, stays open. It needs #141/#142 to drive
+`Display` and the title's startup (L3).
