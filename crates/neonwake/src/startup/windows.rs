@@ -429,11 +429,32 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// Reads exactly `size` bytes from an open file handle, refusing if its length
+/// changed between metadata and EOF.
+fn read_bounded(
+    file: File,
+    size: u64,
+    unavailable: Reason,
+    changed: Reason,
+) -> Result<Vec<u8>, Reason> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size as usize + 1)
+        .map_err(|_| Reason::Allocation)?;
+    file.take(size + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unavailable)?;
+    if bytes.len() as u64 != size {
+        return Err(changed);
+    }
+    Ok(bytes)
+}
+
 /// Bounded read of the manifest, counted separately from module input bytes,
 /// then a strict parse into an implemented catalog. The buffer is leaked for
 /// this short-lived worker's lifetime because catalog keys are `'static`; it
 /// is at most MAX_MANIFEST_BYTES + 1 bytes and is never written back.
-fn providers(path: &OsString) -> Result<Catalog, Reason> {
+fn providers(path: &OsStr) -> Result<Catalog, Reason> {
     let file = File::open(path).map_err(|_| Reason::ManifestUnavailable)?;
     let metadata = file.metadata().map_err(|_| Reason::ManifestUnavailable)?;
     if !metadata.is_file() {
@@ -443,16 +464,12 @@ fn providers(path: &OsString) -> Result<Catalog, Reason> {
     if size > MAX_MANIFEST_BYTES as u64 {
         return Err(Reason::ManifestLimit);
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size as usize + 1)
-        .map_err(|_| Reason::Allocation)?;
-    file.take(size + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Reason::ManifestUnavailable)?;
-    if bytes.len() as u64 != size {
-        return Err(Reason::ManifestChanged);
-    }
+    let bytes = read_bounded(
+        file,
+        size,
+        Reason::ManifestUnavailable,
+        Reason::ManifestChanged,
+    )?;
     manifest::parse(bytes.leak(), CATALOG_WORKSPACE).map_err(|e| match e {
         ManifestError::Line { .. } => Reason::ManifestRefused,
         ManifestError::Catalog(_) => Reason::CatalogRefused,
@@ -498,7 +515,7 @@ fn attempt(
     record: &mut Record,
 ) -> Result<(), Reason> {
     // The small manifest is admitted, parsed and checked before any module input.
-    let catalog = manifest.map(providers).transpose()?;
+    let catalog = manifest.map(|p| providers(p.as_os_str())).transpose()?;
     let mut files = Vec::with_capacity(paths.len());
     // Admit the aggregate size before reserving any file-sized buffer. Retain
     // the same read-only handles from metadata through the bounded read.
@@ -517,17 +534,12 @@ fn attempt(
     }
     let mut buffers = Vec::with_capacity(files.len());
     for (file, size) in files {
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size as usize + 1)
-            .map_err(|_| Reason::Allocation)?;
-        file.take(size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Reason::InputUnavailable)?;
-        if bytes.len() as u64 != size {
-            return Err(Reason::InputChanged);
-        }
-        buffers.push(bytes);
+        buffers.push(read_bounded(
+            file,
+            size,
+            Reason::InputUnavailable,
+            Reason::InputChanged,
+        )?);
     }
     let inputs: Vec<_> = buffers
         .iter()

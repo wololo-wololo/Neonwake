@@ -115,10 +115,7 @@ fn version(token: &[u8], line: usize) -> Result<u16, ManifestError> {
     })
 }
 fn reserve<T>(count: usize) -> Result<Vec<T>, ManifestError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(count)
-        .map_err(|_| ManifestError::Catalog(Error::Allocation))?;
-    Ok(v)
+    super::catalog::reserve(count).map_err(ManifestError::Catalog)
 }
 /// The earliest line that repeats an earlier entry with an equal key. Sorts in
 /// place by (key, line); O(n log n) comparisons, no allocation.
@@ -149,7 +146,8 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
         return Err(refuse(0, Refusal::Limit));
     }
     // Pass 1: encoding, directives and counts only.
-    let (mut services, mut modules, mut elf, mut guests, mut associations) = (0, 0, 0, 0, 0);
+    let (mut services, mut modules, mut elf, mut guests, mut associations) =
+        (0, 0, 0, 0, 0usize);
     for (line, bytes) in lines(text) {
         if line > MAX_MANIFEST_LINES {
             return Err(refuse(line, Refusal::Limit));
@@ -169,7 +167,9 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
             Some(b"guest-needed") => &mut guests,
             Some(b"elf") => {
                 // Pairs after the SONAME; arity is checked in pass 2.
-                associations += fields.count().saturating_sub(1) / 2;
+                associations = associations
+                    .checked_add(fields.count().saturating_sub(1) / 2)
+                    .ok_or_else(|| refuse(line, Refusal::Limit))?;
                 &mut elf
             }
             Some(_) => return Err(refuse(line, Refusal::Directive)),

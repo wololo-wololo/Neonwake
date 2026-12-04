@@ -23,7 +23,7 @@ pub struct Coverage {
 /// the listed console module coverages. The association is checked for
 /// consistency (every listed coverage is declared); it is never inferred from
 /// names, suffixes, filenames or symbols, and it never covers a module import.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ElfCoverage<'a> {
     pub soname: &'static [u8],
     pub modules: &'a [Coverage],
@@ -247,14 +247,12 @@ impl Catalog {
         {
             return Err(Error::Limit);
         }
-        // At most MAX_PROVIDERS entries each bounded by MAX_PROVIDERS, so the
-        // early exit keeps this pass O(E) and the sum cannot overflow.
         let mut associations = 0usize;
         for e in elf {
-            associations += e.modules.len();
-            if associations > limit {
-                return Err(Error::Limit);
-            }
+            associations = associations
+                .checked_add(e.modules.len())
+                .filter(|n| *n <= limit)
+                .ok_or(Error::Limit)?;
         }
         let charge = count
             * (size_of::<Provider>() + size_of::<Option<Service>>() + size_of::<usize>())
@@ -402,10 +400,9 @@ impl Catalog {
     /// module coverage, ELF coverage or a guest-needed association. O(log N).
     fn claims(&self, d: &Declaration<'_>) -> bool {
         match (d.family, d.kind) {
-            (NamespaceFamily::Newer, DeclarationKind::ModuleImport) => self
-                .coverage
-                .binary_search_by_key(&(d.name, d.version), |c| (c.module, c.version))
-                .is_ok(),
+            (NamespaceFamily::Newer, DeclarationKind::ModuleImport) => {
+                self.covers(d.name, d.version)
+            }
             (NamespaceFamily::Elf, DeclarationKind::Needed) => {
                 self.elf.binary_search(&d.name).is_ok() || self.guest_needed(d.name).is_some()
             }
@@ -519,10 +516,9 @@ impl Resolver for Catalog {
                 return Err(Error::Limit);
             }
             let provided = match (d.family, d.kind) {
-                (NamespaceFamily::Newer, DeclarationKind::ModuleExport) => self
-                    .coverage
-                    .binary_search_by_key(&(d.name, d.version), |c| (c.module, c.version))
-                    .is_ok(),
+                (NamespaceFamily::Newer, DeclarationKind::ModuleExport) => {
+                    self.covers(d.name, d.version)
+                }
                 (NamespaceFamily::Elf, DeclarationKind::Soname) => {
                     sonames |= 1 << d.module_index;
                     self.elf.binary_search(&d.name).is_ok() || self.guest_needed(d.name).is_some()
@@ -609,7 +605,7 @@ impl Resolver for Catalog {
 fn named(name: &[u8]) -> bool {
     (1..=super::MAX_NAME).contains(&name.len())
 }
-fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
+pub(super) fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
     let mut v = Vec::new();
     v.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
     Ok(v)

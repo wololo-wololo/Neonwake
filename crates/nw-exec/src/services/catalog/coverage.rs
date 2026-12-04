@@ -784,6 +784,18 @@ fn summary_counts_mirror_the_gate_and_service_binding() {
     assert_eq!(none.uncovered_dependencies, 2);
     assert_eq!(none.resolver_symbols, 0);
     assert_eq!(none.unresolved_symbols, 3);
+    // An Err(VersionMismatch) lookup also stays unresolved rather than bound.
+    let mut mismatch = Spec::importer();
+    mismatch.attrs.clear();
+    mismatch.relocs.clear();
+    mismatch.names[0].2 = 0x103;
+    let inputs = modules(&[mismatch]);
+    let plan = checked(&inputs);
+    let report = LinkageReport::new(&plan, Default::default()).unwrap();
+    let facts = catalog.check_guests(&report).unwrap();
+    let summary = summarize(&report, &catalog, &facts);
+    assert_eq!(summary.resolver_symbols, 0);
+    assert_eq!(summary.unresolved_symbols, 1);
 }
 
 #[test]

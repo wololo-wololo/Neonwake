@@ -227,6 +227,18 @@ fn limits_refuse_before_entry_storage() {
         .map(|i| format!("module m{i} 0x1\n"))
         .collect();
     assert_eq!(refused(leak(modules)), (MAX_PROVIDERS + 1, Refusal::Limit));
+    let services: String = (0..=MAX_PROVIDERS)
+        .map(|i| format!("service PosixClockGettime m{i} 0x1 lib 0x1 ABCDEFGHIJK\n"))
+        .collect();
+    assert_eq!(refused(leak(services)), (MAX_PROVIDERS + 1, Refusal::Limit));
+    let elfs: String = (0..=MAX_PROVIDERS)
+        .map(|i| format!("elf s{i}.so m 0x1\n"))
+        .collect();
+    assert_eq!(refused(leak(elfs)), (MAX_PROVIDERS + 1, Refusal::Limit));
+    let guests: String = (0..=MAX_PROVIDERS)
+        .map(|i| format!("guest-needed s{i}.so m 0x1\n"))
+        .collect();
+    assert_eq!(refused(leak(guests)), (MAX_PROVIDERS + 1, Refusal::Limit));
     let wide = format!("elf a.so{}\n", " m 0x1".repeat(MAX_PROVIDERS + 1));
     assert_eq!(refused(leak(wide)), (1, Refusal::Limit));
     // Exactly the byte cap is admitted.
