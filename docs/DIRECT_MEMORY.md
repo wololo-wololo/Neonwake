@@ -63,8 +63,8 @@ memory service stops the session with `UnsupportedProfile`.
   then refreezes normally. The guest cannot be given an error the console
   does not return, and no caller retries a call, so the session driver stops
   and the coordinator ends failed with `Error::Busy`: a typed stop without
-  side effects, not continued play. The coordinator's own GPU work never causes this, because a
-  GPU phase publishes and drains before services run. Only an owner outside
+  side effects, not continued play. The coordinator's own GPU work never
+  causes this, because a GPU phase publishes and drains before services run. Only an owner outside
   that protocol can, such as a scheduler used without a GPU phase. Editing
   while the GPU still owns the memory, as the console allows, is an open
   limit (docs/AUDIT_175_FIXES.md).

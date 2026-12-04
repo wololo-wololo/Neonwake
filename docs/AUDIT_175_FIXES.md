@@ -201,7 +201,8 @@ and every one of them asserts zero messages.
   Three first survived and were caught after a test was added: a foreign
   backing at the buffer's own offset (S4), a leaked backing on a probe refusal
   (S3), and refusing every late flip as cancelled (S2). Four more fail to build:
-  two each for A3 and N1, including a refusal left out of the table.
+  two for the A3 code mapping and two for the shared refusal list (a refusal
+  left out of the list, and two refusals given the same code).
 - **Stress.** 100 fresh processes per profile run the display audit tests, the
   two screen hardware tests, the `Vm` tests and the session `Busy` test: 400
   processes and 2300 passes each in debug and release, no failures, with the

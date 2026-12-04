@@ -71,7 +71,8 @@ pub enum Error {
     /// [`schedule::Error::TraversalDepth`]), so it was cancelled without
     /// publishing. Only its flip is skipped. Every other producer failure,
     /// including a guest status or group count the scheduler also cancels,
-    /// is [`Error::Producer`].
+    /// is [`Error::Producer`]: it stops the display for flips already
+    /// waiting on it, and refuses a flip queued afterwards.
     ProducerCancelled(schedule::Error),
     Screen(crate::Error),
     /// The screen reported an unknown or out-of-order retirement.
