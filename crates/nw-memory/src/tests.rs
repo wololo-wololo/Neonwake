@@ -1123,3 +1123,15 @@ fn dropping_a_host_import_wakes_a_waiting_writer() {
     assert_eq!(writer.join().unwrap(), Ok(()));
     assert_eq!(version(&entry), 1);
 }
+
+#[test]
+fn backing_size_reports_live_backings_only() {
+    let m = Memory::with_backend(1 << 16, Backend::Model);
+    let id = m.allocate(4096).unwrap();
+    assert_eq!(m.backing_size(id), Ok(4096));
+    m.free(id).unwrap();
+    assert_eq!(m.backing_size(id), Err(Error::UnknownBacking));
+    let live = m.allocate(8192).unwrap();
+    m.shutdown().unwrap();
+    assert_eq!(m.backing_size(live), Err(Error::Shutdown));
+}

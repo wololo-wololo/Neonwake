@@ -604,8 +604,11 @@ impl Vm {
     /// after it must fit the frozen-epoch bound
     /// ([`nw_memory::MAX_CPU_EPOCH_MAPPINGS`]). Foreign or stale state is
     /// `Unsupported`; overflow is `Limit`. Checked before any canonical step,
-    /// so the change never fails halfway over it. O(M log N + N + k log B)
-    /// for M mappings, N areas, k inserted areas and B backings.
+    /// so the change never fails halfway over it. The backing, offset and
+    /// size comparisons are internal consistency checks: they hold unless the
+    /// `Vm` or its allocations are inconsistent. O(M(log N + log A) + N +
+    /// k(log A + log B)) for M mappings, N areas, A allocations, k inserted
+    /// areas and B backings.
     pub fn audit(&self, change: Option<&Change>) -> Result<Refused<()>, nw_memory::Error> {
         let table = self
             .memory
@@ -642,7 +645,10 @@ impl Vm {
                     return Ok(Err(Refusal::Unsupported));
                 };
                 match self.memory.backing_size(backing) {
-                    Ok(size) if offset + area.len <= size as u64 => {}
+                    Ok(size)
+                        if offset
+                            .checked_add(area.len)
+                            .is_some_and(|end| end <= size as u64) => {}
                     Ok(_) | Err(nw_memory::Error::UnknownBacking) => {
                         return Ok(Err(Refusal::Unsupported));
                     }
