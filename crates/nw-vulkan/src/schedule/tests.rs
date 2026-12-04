@@ -1033,6 +1033,79 @@ fn draw_extent_overflow_is_refused_before_recording() {
 }
 
 #[test]
+fn indexed_draw_refuses_stage_storage_aliases_but_allows_adjacent_bytes() {
+    use nw_shader::{
+        module_cache::Lowered,
+        spirv::emit_vertex,
+        ssa::{Stage, SystemValue},
+        testing::{asm::*, compile_planned, graphics_programs},
+        translate::{InputValue, TranslateOptions},
+    };
+    use std::sync::Arc;
+
+    let mut draw = guest_triangle();
+    let mut options = TranslateOptions::with_user_data(32, Stage::Vertex, 4);
+    options.vgprs = vec![(0, InputValue::System(SystemValue::VertexIndex))];
+    let mut code = mubuf(
+        OP_BUFFER_STORE_DWORD,
+        0,
+        0,
+        0,
+        inline_u32(0),
+        0,
+        true,
+        false,
+        false,
+    );
+    code.extend(graphics_programs::vertex());
+    let (function, plan) = compile_planned(&code, 0x1000, &options).unwrap();
+    let module = emit_vertex(&function, &plan).unwrap();
+    assert_eq!(module.interface().buffers, 1);
+    draw.vertex = GuestStage {
+        control: vec![0; module.interface().control_words() as usize],
+        module: Arc::new(Lowered { plan, module }),
+        buffers: vec![1],
+    };
+    draw.indices = Some((2, true));
+
+    let target = Slice {
+        group: 0,
+        offset: 0,
+        len: 4,
+        write: true,
+    };
+    let storage = Slice {
+        group: 1,
+        offset: 16,
+        len: 12,
+        write: true,
+    };
+    for (group, offset, result) in [
+        (1, 16, Err(Error::Invalid)),
+        (1, 20, Err(Error::Invalid)),
+        (1, 4, Ok(())),
+        (1, 28, Ok(())),
+        (2, 16, Ok(())),
+    ] {
+        let slices = [
+            target,
+            storage,
+            Slice {
+                group,
+                offset,
+                len: 12,
+                write: false,
+            },
+        ];
+        assert_eq!(
+            validate_draw(&draw, |i| slices.get(i).copied().ok_or(Error::Invalid)),
+            result,
+            "group {group}, offset {offset}"
+        );
+    }
+}
+
+#[test]
 fn repeated_draw_bindings_keep_one_dependency_per_access_pair() {
     use Access::{ComputeReadWrite, CopyWrite, GraphicsReadWrite, IndexRead};
     let slices = [
@@ -1126,4 +1199,52 @@ fn draw_work_caps_each_draw_and_the_batch() {
         assert_eq!(validate_draw_work(&[op], &guest), Ok(()));
         assert_eq!(validate_draw_work(&[op, op], &guest), Err(Error::Capacity));
     }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn odd_depth_word_draw_preserves_exact_coverage() {
+    use std::time::{Duration, Instant};
+
+    let (memory, mut binding, _) = fixture(Backend::Model);
+    let start = binding.range.start();
+    binding.range = ByteRange::new(start, 4).unwrap();
+    let mut ran = 0;
+    for device in 0..crate::discover().unwrap().len() {
+        let Ok(mut scheduler) = Scheduler::new(memory.clone(), device, 1, 4096) else {
+            continue;
+        };
+        let mut draw = guest_triangle();
+        for culled in [false, true] {
+            memory.write_exact(start, &[0xa5; 8]).unwrap();
+            draw.cull_front = culled;
+            draw.cull_back = culled;
+            let token = match scheduler.submit_guest(
+                &[binding],
+                &[Operation::GuestDraw { draw: 0 }],
+                Vec::new(),
+                Vec::new(),
+                vec![draw.clone()],
+            ) {
+                Ok(token) => token,
+                Err(Error::Unsupported) if !culled => break,
+                Err(error) => panic!("device {device}: {error:?}"),
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while scheduler.status(token).unwrap() != Status::CpuVisible {
+                scheduler.poll().unwrap();
+                assert!(Instant::now() < deadline, "GPU wait timed out");
+                std::thread::yield_now();
+            }
+            let mut bytes = [0; 8];
+            memory.read_exact(start, &mut bytes).unwrap();
+            let pixel = if culled { [0xa5; 4] } else { [0; 4] };
+            assert_eq!(bytes[..4], pixel, "device {device}, culled {culled}");
+            assert_eq!(bytes[4..], [0xa5; 4], "neighbor stays unchanged");
+            ran += 1;
+        }
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+    assert!(ran > 0, "no supported device rendered the odd target");
 }

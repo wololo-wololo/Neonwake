@@ -916,7 +916,8 @@ impl Vulkan {
         // 4-aligned slice offset (admission) of a local buffer with index
         // usage. Pipeline selection checked the enabled full-index-range
         // feature for a UINT32 binding. `colors` and `depth` are new storage
-        // and transfer buffers with room for every pixel.
+        // and transfer buffers that hold the render extent's pixels, with
+        // the depth copy padded to whole words.
         unsafe { record_pass(&mut self.gpu, cmd, &pass) }?;
         // The draw's storage writes, before the host reads the statuses and
         // before the resolve writes the target, which may share a local
@@ -943,8 +944,8 @@ impl Vulkan {
         // worth (a target of at most 8 MiB), the local buffer at most 8 MiB
         // and `status` four bytes; and in-bounds accesses: the shader skips
         // invocations from `pixels` on, reads one `uvec4` and half a depth
-        // word per pixel, both copied by `record_pass` and made visible to
-        // compute reads, and writes word `first + i` for pixel `i`, inside
+        // word per pixel. `record_pass` copies the pixels, initializes
+        // any depth padding and makes both buffers visible to compute reads, and writes word `first + i` for pixel `i`, inside
         // the target slice of `pixels * 4` bytes at a 4-aligned offset
         // (admission). The plan's barriers and the one above order earlier
         // accesses to the target. `pixels` is at most 2^21, so at most 32768

@@ -776,8 +776,8 @@ pub(crate) fn target(
 /// # Safety-usable invariant
 ///
 /// The image is a new single-sampled image with one mip level and layer,
-/// bound memory and the `UNDEFINED` layout. Both handles are live until `gpu`
-/// is dropped.
+/// bound memory and the `UNDEFINED` layout. Both handles remain live until
+/// their owner retires the recording batch or destroys the device.
 pub(crate) unsafe fn image(
     gpu: &mut Gpu,
     format: vk::Format,

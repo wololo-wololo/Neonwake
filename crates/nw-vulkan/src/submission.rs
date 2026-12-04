@@ -656,8 +656,10 @@ impl Executor {
         } else {
             [s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0]
         };
+        // This is a command refusal before scheduler admission. Preserve
+        // the normal refusal path that publishes commands already queued.
         draw_work(vertices, instances, [scissor[2], scissor[3]])
-            .map_err(|error| Error::Schedule { command, error })?;
+            .map_err(|_| unsupported("draw work limit"))?;
         let wave = |wave32| if wave32 { 32 } else { 64 };
         let v = &launch.vertex;
         let mut vertex = TranslateOptions::ngg_passthrough(PassthroughLaunch {

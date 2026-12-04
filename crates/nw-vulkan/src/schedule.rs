@@ -258,6 +258,14 @@ pub(crate) struct Slice {
     pub len: usize,
     pub write: bool,
 }
+impl Slice {
+    /// Two valid slices share bytes of the same canonical allocation.
+    fn overlaps(self, other: Self) -> bool {
+        self.group == other.group
+            && self.offset < other.offset + other.len
+            && other.offset < self.offset + self.len
+    }
+}
 pub(crate) struct Plan {
     pub table: Option<crate::residency::AddressTable>,
     pub inputs: Vec<Vec<u8>>,
@@ -664,11 +672,7 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
             }
             Operation::Copy { source, target } => {
                 let (s, t) = (slice(source)?, slice(target)?);
-                if s.len != t.len
-                    || (s.group == t.group
-                        && s.offset < t.offset + t.len
-                        && t.offset < s.offset + s.len)
-                {
+                if s.len != t.len || s.overlaps(t) {
                     return Err(Error::Invalid);
                 }
             }
@@ -754,6 +758,16 @@ fn validate_draw(
         return Err(Error::Invalid);
     }
     let target = slice(d.target)?;
+    let indices = if let Some((i, wide)) = d.indices {
+        let indices = slice(i)?;
+        let size = if wide { 4 } else { 2 };
+        if indices.len as u64 != u64::from(d.vertices) * size {
+            return Err(Error::Invalid);
+        }
+        Some(indices)
+    } else {
+        None
+    };
     for (stage, expected, lowering) in stages {
         let interface = stage.module.module.interface();
         if stage.buffers.len() > nw_shader::resources::ShaderResourceInfo::MAX_BUFFERS
@@ -765,16 +779,14 @@ fn validate_draw(
             return Err(Error::Invalid);
         }
         for &b in &stage.buffers {
-            // A guest program may write any buffer it binds.
+            // A guest program may write any buffer it binds. It cannot
+            // feed back into the separate attachment resolve, or race index
+            // reads in the same draw, even when the aliases have distinct VAs.
             let buffer = slice(b)?;
             if !buffer.write
-                || (buffer.group == target.group
-                    && buffer.offset < target.offset + target.len
-                    && target.offset < buffer.offset + buffer.len)
+                || buffer.overlaps(target)
+                || indices.is_some_and(|indices| buffer.overlaps(indices))
             {
-                // The attachment is rendered separately, then resolved.
-                // Canonical target feedback through any guest alias is
-                // therefore outside this draw model.
                 return Err(Error::Invalid);
             }
         }
@@ -792,12 +804,6 @@ fn validate_draw(
         || d.viewport[3] == 0.0
     {
         return Err(Error::Invalid);
-    }
-    if let Some((i, wide)) = d.indices {
-        let size = if wide { 4 } else { 2 };
-        if slice(i)?.len as u64 != u64::from(d.vertices) * size {
-            return Err(Error::Invalid);
-        }
     }
     Ok(())
 }

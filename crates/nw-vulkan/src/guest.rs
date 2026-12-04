@@ -679,14 +679,15 @@ fn graphics_limits(
     let param_components = |params: u32| 4 * (32 - params.leading_zeros());
     let vertex_components = param_components(vertex.params) + 4; // Position
     let pixel_components = param_components(pixel.params) + pixel.pixel_builtin_components;
-    // Only the declared color outputs and one fragment status buffer count
-    // against the combined output limit (VUID-RuntimeSpirv-Location-06428).
-    let pixel_outputs = pixel.targets.count_ones() + 1;
+    // The combined output limit includes the color outputs, the status
+    // storage buffer and any guest storage the fragment shader could write
+    // (VUID-RuntimeSpirv-Location-06428).
+    let pixel_outputs = u64::from(pixel.targets.count_ones()) + 1 + u64::from(pixel.buffers);
     targets <= limits.max_color_attachments
         && targets <= limits.max_fragment_output_attachments
         && vertex_components <= limits.max_vertex_output_components
         && pixel_components <= limits.max_fragment_input_components
-        && pixel_outputs <= limits.max_fragment_combined_output_resources
+        && pixel_outputs <= u64::from(limits.max_fragment_combined_output_resources)
 }
 
 /// A draw's status words and target pixels.
@@ -896,6 +897,10 @@ mod tests {
         p.targets |= 1 << 3;
         assert!(!graphics_limits(&limits, &v, &p, 4));
         p.targets = 0b1000_0011;
+        assert!(graphics_limits(&limits, &v, &p, 8));
+        p.buffers = 1;
+        assert!(!graphics_limits(&limits, &v, &p, 8));
+        limits.max_fragment_combined_output_resources += 1;
         assert!(graphics_limits(&limits, &v, &p, 8));
         limits.max_fragment_output_attachments -= 1;
         assert!(!graphics_limits(&limits, &v, &p, 8));

@@ -47,7 +47,8 @@ pub(crate) struct Raster {
 /// only params `vertex` exports, and that `1 + buffers` of each is within
 /// `maxPerStageDescriptorStorageBuffers`.
 ///
-/// If this succeeds, every object is live until `gpu` is dropped.
+/// On success, the handles remain live until their owner retires the
+/// recording batch or destroys the device.
 pub(crate) unsafe fn draw_pipeline(
     gpu: &mut Gpu,
     (vertex, pixel): (&Module, &Module),
@@ -169,7 +170,7 @@ pub(crate) struct Pass {
     pub indices: Option<(Buffer, u64, vk::IndexType)>,
     /// Receives the color image's pixels, 16 bytes each, row by row.
     pub colors: Buffer,
-    /// Receives the depth image's pixels, 2 bytes each, row by row.
+    /// Receives tightly packed 2-byte depth values, padded to whole words.
     pub depth: Buffer,
 }
 
@@ -193,7 +194,8 @@ pub(crate) struct Pass {
 ///   index size, its earlier writes made visible to index reads. A UINT32
 ///   binding requires enabled `fullDrawIndexUint32`;
 /// - `colors` and `depth` are unused storage buffers of `gpu` with
-///   `TRANSFER_DST` usage and room for every pixel.
+///   `TRANSFER_DST` usage. `colors` holds 16 bytes per pixel. `depth`
+///   holds exactly 2 bytes per pixel, rounded up to a multiple of 4.
 pub(crate) unsafe fn record_pass(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -322,6 +324,7 @@ pub(crate) unsafe fn record_pass(
                 .layer_count(1),
         )
         .image_extent(pass.extent.into())];
+    let odd = !pass.extent.width.is_multiple_of(2) && !pass.extent.height.is_multiple_of(2);
     let bind = vk::PipelineBindPoint::GRAPHICS;
     let device = gpu.device();
     // SAFETY: every command needs a recording command buffer whose queue
@@ -344,7 +347,12 @@ pub(crate) unsafe fn record_pass(
     // 5. The copies write each image's tightly packed pixels into buffers
     //    with room for them (precondition), the depth aspect alone for the
     //    depth image; a depth copy's buffer offset 0 is a multiple of 4.
-    // 6. The last barrier makes the copies visible to compute storage reads.
+    // 6. For odd extents the whole final depth word is in bounds and
+    //    four-byte aligned by the size precondition. Fill that word
+    //    outside rendering before the copy overwrites its first half,
+    //    with a buffer barrier ordering the overlapping writes. Both
+    //    commands and the non-sparse transfer destination are from
+    //    `gpu` and use the same queue family.
     unsafe {
         device.cmd_pipeline_barrier2(commands, &to_render);
         device.cmd_begin_rendering(commands, &rendering);
@@ -368,6 +376,23 @@ pub(crate) unsafe fn record_pass(
             pass.colors.handle,
             &color_region,
         );
+        if odd {
+            // The resolve loads u32 words, including the final padding.
+            let offset = pass.depth.size as u64 - 4;
+            device.cmd_fill_buffer(commands, pass.depth.handle, offset, 4, 0);
+            let tail = [vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(Stage::ALL_TRANSFER)
+                .src_access_mask(Flags::TRANSFER_WRITE)
+                .dst_stage_mask(Stage::COPY)
+                .dst_access_mask(Flags::TRANSFER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(pass.depth.handle)
+                .offset(offset)
+                .size(4)];
+            let to_depth_copy = vk::DependencyInfo::default().buffer_memory_barriers(&tail);
+            device.cmd_pipeline_barrier2(commands, &to_depth_copy);
+        }
         device.cmd_copy_image_to_buffer(
             commands,
             depth,
@@ -376,11 +401,17 @@ pub(crate) unsafe fn record_pass(
             &depth_region,
         );
     }
-    // SAFETY: recording outside rendering; fixed supported scopes.
+    let transfer_write = if odd {
+        (Stage::ALL_TRANSFER, Flags::TRANSFER_WRITE)
+    } else {
+        COPY_WRITE
+    };
+    // SAFETY: recording outside rendering. This orders the copy writes
+    // and, for odd extents, the fill that supplies the padding bytes.
     unsafe {
         gpu.barrier(
             commands,
-            COPY_WRITE,
+            transfer_write,
             (Stage::COMPUTE_SHADER, Flags::SHADER_STORAGE_READ),
         )
     };

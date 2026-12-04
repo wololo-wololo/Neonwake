@@ -727,3 +727,41 @@ fn pixel_center_edges_include_left_and_top_but_exclude_right_and_bottom() {
     }
     assert!(ran > 0, "no supported device ran the boundary oracle");
 }
+
+/// Early work-limit refusal stops this command, while its already queued
+/// prefix still publishes. It must not be classified as a submitted batch
+/// failure, and no rejected draw should reach shader compilation.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn oversized_draw_refusal_publishes_the_earlier_command_prefix() {
+    let m = memory();
+    let marker = INDICES + 0x800;
+    for (device, mut scheduler) in schedulers(&m) {
+        for (vertices, instances) in [(3, 699_051), (6, 32_769)] {
+            clear_target(&m);
+            m.write_exact(GuestVa(marker), &[0; 4]).unwrap();
+            let words = [
+                write_data(marker, &[0xAB]),
+                draw_state(&setup(POSITIONS, 6, RED, 0, false)),
+                num_instances(instances),
+                draw_auto(vertices),
+            ]
+            .concat();
+            let decoded = decode_graphics(&m, &words);
+            let mut executor = Executor::new(scheduler.device_waves());
+            assert_eq!(
+                executor.execute(&mut scheduler, &decoded),
+                Err(Error::Unsupported {
+                    command: decoded.commands.len() - 1,
+                    what: "draw work limit",
+                }),
+                "device {device}, {vertices} vertices, {instances} instances"
+            );
+            assert_eq!(read(&m, marker, 1), [0xAB], "the earlier write published");
+            assert_eq!(read(&m, TARGET, PIXELS), vec![SENTINEL; PIXELS]);
+            assert_eq!(executor.cache().statistics().misses, 0);
+        }
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+}
