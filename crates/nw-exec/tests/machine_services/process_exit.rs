@@ -446,3 +446,107 @@ fn process_exit_main_return_keeps_authored_key_cleanup_policy() {
         s.done(None);
     }
 }
+
+/// Callback ABI at the guest boundary: the context is the only argument the
+/// callback reads, its entry RSP is call-aligned (8 mod 16) whatever the
+/// finalizing caller's alignment, and the suspended caller's red zone and
+/// return path survive callbacks that write their own stack.
+#[test]
+fn process_exit_callback_abi_keeps_alignment_context_and_red_zone() {
+    const RED: u64 = 0x5a5a_0123_4567_89ab;
+    for native in [false, true] {
+        let s = Setup::new(native, 1, 2, &[], |base, data, _| {
+            let mut code = Code::default();
+            let func = base + ROUTINE as u64;
+            code.begin();
+            register(&mut code, func, 0x1234, DSO_A);
+            register(&mut code, func, 0x5678, DSO_A);
+            code.imm(0, RED);
+            code.emit(&[0x48, 0x89, 0x44, 0x24, 0xc0]); // mov [rsp-64],rax
+            finalize(&mut code, DSO_A);
+            code.emit(&[0x48, 0x8b, 0x44, 0x24, 0xc0]); // mov rax,[rsp-64]
+            code.save_rax(data + 0x800);
+            // Finalize again from a frame that is not 16-byte aligned.
+            code.emit(&[0x48, 0x83, 0xec, 8]); // sub rsp,8
+            register(&mut code, func, 0x9abc, DSO_B);
+            finalize(&mut code, DSO_B);
+            code.emit(&[0x48, 0x83, 0xc4, 8]); // add rsp,8
+            code.imm(0, MARK);
+            code.end();
+
+            code.at(ROUTINE);
+            record(&mut code, data);
+            code.emit(&[0x48, 0x89, 0xe7]); // mov rdi,rsp
+            code.emit(&[0x48, 0x83, 0xe7, 0x0f]); // and rdi,15
+            record(&mut code, data);
+            // Use the callback's whole 128-byte stack below its entry RSP,
+            // which overlaps the caller's red zone unless the frame skips it.
+            code.emit(&[0x51; 16]); // push rcx x16
+            code.emit(&[0x48, 0x81, 0xc4, 0x80, 0, 0, 0]); // add rsp,128
+            code.emit(&[0xc3]);
+            code
+        });
+        assert_eq!(
+            s.run(s.dispatcher(&[REGISTER, FINALIZE], false), RUN),
+            Ok(MARK)
+        );
+        assert_log(&s, &[0x5678, 8, 0x1234, 8, 0x9abc, 8]);
+        assert_eq!(s.word(0x800), RED);
+        s.done(None);
+    }
+}
+
+/// Reentrancy and lifetime across both finalization scopes: a DSO-scoped
+/// finalization runs only its own DSO, including entries its callbacks add,
+/// and leaves other DSOs pending; the normal main return then runs every
+/// remaining entry, newest first, including one registered by a callback
+/// of that same scope, on the still-live root thread (same TP).
+#[test]
+fn process_exit_scopes_isolate_dsos_and_main_return_runs_late_registrations() {
+    const NESTED2: usize = 0x3200;
+    for native in [false, true] {
+        let s = Setup::new(native, 1, 2, &[], |base, data, _| {
+            let mut code = Code::default();
+            let func = base + ROUTINE as u64;
+            code.begin();
+            save_tp(&mut code, data + 0x200);
+            register(&mut code, func, 1, DSO_A);
+            register(&mut code, func, 2, DSO_B);
+            register(&mut code, base + NESTED as u64, 3, DSO_A);
+            finalize(&mut code, DSO_A);
+            code.imm(7, 8);
+            record(&mut code, data);
+            register(&mut code, base + NESTED2 as u64, 11, DSO_B);
+            code.imm(0, MARK);
+            code.end();
+
+            code.at(ROUTINE);
+            record(&mut code, data);
+            save_tp(&mut code, data + 0x210);
+            code.emit(&[0xc3]);
+
+            code.at(NESTED);
+            code.begin();
+            record(&mut code, data);
+            register(&mut code, func, 4, DSO_B); // other DSO: stays pending
+            register(&mut code, func, 7, DSO_A); // same DSO: runs in this scope
+            code.end();
+
+            code.at(NESTED2);
+            code.begin();
+            record(&mut code, data);
+            register(&mut code, func, 12, DSO_A);
+            code.end();
+            code
+        });
+        assert_eq!(
+            s.run(s.dispatcher(&[REGISTER, FINALIZE], false), RUN),
+            Ok(MARK)
+        );
+        assert_log(&s, &[3, 7, 1, 8, 11, 12, 4, 2]);
+        let root_tp = s.word(0x200);
+        assert_ne!(root_tp, 0);
+        assert_eq!(s.word(0x210), root_tp);
+        s.done(None);
+    }
+}
