@@ -353,3 +353,111 @@ Both exact-source Windows/Ubuntu runs passed: [pull_request CI](https://github.c
 The subsequent evidence commit changes only documentation; its newly triggered
 CI is separate. Raw logs and independent review/mutation records remain in ignored
 `local/`. Prior acceptance above is historical and not substituted for this source.
+
+## PR #210: startup, display and saved-data integration
+
+The second umbrella PR, #210 at `75ab7f93658b3e82e26fb990529790a4ab158e5c`,
+was integrated with merge commit `4452bd0e28d45217e04e8322612b6a5d50cf0a09`.
+It preserves the author histories of #187, #188, #189, #190, #191, #192, #193,
+#194, #196, #202, #204, #206 and #208. Its service additions coexist with the
+previous umbrella's services and two-word family masks. The initialized startup
+adapter uses the existing authored/CRT entry API and retains caller-profile and
+cleanup checks.
+
+Eight review corrections have regression tests that failed before the fixes:
+
+- Copies across disjoint guest addresses can still overlap canonical backing
+  bytes. Large copies now prove their direction from the frozen canonical ranges;
+  small copies snapshot their entire source. Opposite backing orders are checked
+  at 1, 65,537 and 131,089 bytes. Complex conflicting overlaps above 64 KiB refuse
+  before writes; a small split-alias swap succeeds.
+- Runtime object declarations are captured once, then the same checked sizes,
+  alignments and initializers drive layout, binding, relocation limits and storage.
+  A changing safe resolver can no longer enlarge one object into its neighbor.
+- Ordinary Machines no longer reserve `ImportId(u32::MAX)` as an implicit trap.
+  Only an explicitly configured deferred-import cutoff enables trapping.
+- Parameter envelopes retain their exact mapping identity. A replacement mapping
+  at the same guest address invalidates the old envelope before and during a
+  coordinator epoch. Admission reads the size and typed prefix under one lease.
+- Cleanup of an unfinished evidence file requests deletion through its retained
+  Windows handle, never by looking up its old pathname. A refused deletion leaves
+  it in place. Renaming it and placing another file at that path preserves the
+  replacement. Successful write/sync commits retention.
+- An exhausted entry budget after successful initializers no longer claims that
+  entry execution started. Progress distinguishes pre-fetch stops from measured
+  guest execution.
+- The internal startup worker refuses before parsing inputs unless its immediate
+  Windows Job has the single-process, kill-on-close and committed-memory limits.
+  The public parent still verifies its owned Job and enforces the outer timeout.
+  This is a containment-policy check, not authentication of the caller or proof
+  of an external supervisor's deadline.
+- A screen retains its actual validation choice so the getter remains usable
+  after normal GPU teardown instead of accessing the destroyed context.
+
+Independent review covered correctness, ownership, unsafe Windows calls and
+bounded costs. The new copy proof borrows the existing frozen address table:
+O(log M) with no metadata allocation for two single-mapping ranges, otherwise
+O(log M + S log S) time and O(S) metadata for S touched spans, plus O(n) byte
+work and at most 64 KiB of payload scratch. Model and checked-canonical ports cap
+mapping counts at 1,024 and 4,096 respectively. Custom ports without a canonical
+copy proof refuse multi-chunk copies. Object snapshot/binding costs are O(J + R)
+plus initializer bytes, with J <= 64 and checked workspace accounting before
+allocation; the object byte limit is 64 KiB. Parameter reads use O(log M) lookup
+plus the requested bytes. Worker and file-lifecycle checks use constant-size
+OS structures; evidence text is bounded by the fixed protocol.
+
+Fail-first logs distinguish real behavioral failures from the initial copy
+fixture's attempt to map after an epoch started, its earlier offset type error,
+and a run invalidated by concurrent test-file edits. The corrected frozen-source
+copy test demonstrated the actual corruption. Compatibility compile errors from
+combining the two independent entry APIs and an old internal test caller were
+fixed separately. None of those compile/setup failures count as regression proof.
+
+The save provider assumes one exclusive host profile owner. Its low-level
+SaveStore replacement primitive requires the caller to validate an existing
+slot; provider setup refuses damaged containers. Hostile concurrent filesystem
+replacement is outside that profile contract.
+
+The Windows boundary review used the documented [handle-bound file disposition](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle),
+[immediate Job query](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-queryinformationjobobject)
+and [presentation-fence lifetime contract](https://docs.vulkan.org/refpages/latest/refpages/source/VkSwapchainPresentFenceInfoKHR.html).
+
+
+Final source: `836887831983f1918630f549d21d1a62eaac1e60`. Independent runtime review and eleven caught/restored
+mutants apply to `53af0c7add89e6b95c656209b58f6fec1abd8247`; only save-contract
+comments/documentation differ in the final source. One initial cancellation
+mutation command selected zero tests and is excluded; its corrected fully
+qualified selection caught the fault. All acceptance below uses the final source.
+
+| Check | Passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| Mesh fixtures and SPIR-V, explicitly included | 11 | 0 | 0 |
+| Windows workspace debug | 1814 | 0 | 168 |
+| Windows workspace release | 1814 | 0 | 168 |
+| Host/memory fault injection | 113 | 0 | 5 |
+| GPU services debug, explicitly included | 31 | 0 | 0 |
+| GPU services release, explicitly included | 31 | 0 | 0 |
+| Vulkan/replay debug, explicitly included | 291 | 0 | 0 |
+| Vulkan/replay release, explicitly included | 291 | 0 | 0 |
+
+The frozen source also passed formatting, check/build, both Clippy configurations,
+synthetic replay and CLI status. The 100-round sweep passed 10,400 tests
+in 800 sequential test-runner invocations with zero failed or ignored, covering support/save
+services, startup ownership and CLI execution, maximum import ID, delegated
+preinit ownership, display cancellation/capture and screen lifetime. It retained
+source and executable hashes, including the launched CLI binary. This is
+correctness repetition, not a performance benchmark.
+
+Exact-source pull-request CI passed on Windows and Ubuntu: [pull-request CI](https://github.com/wololo-wololo/Neonwake/actions/runs/47384933928). The duplicate
+push Windows job ([push CI](https://github.com/wololo-wololo/Neonwake/actions/runs/47384947769)) hit the 15-minute job timeout after both debug
+and release tests passed, while native-failure checks were starting. The job
+limit is raised to 30 minutes so the expanded suite can complete reliably; no
+check is skipped or weakened.
+Hardware acceptance used the same RTX 5090 / driver 617.42 configuration described
+above, including synchronization validation. Native wave64 mesh and other vendors
+remain unverified. No title was executed or private input used. The earlier
+unexplained native FMA crash at the prior source remains documented above; these
+passes do not diagnose that failure. Raw failures, regression logs, mutation records
+and independent reviews remain under ignored local directories. The following
+evidence commit changes this document and the CI timeout only; runtime/test
+source is unchanged and its CI is separate.
