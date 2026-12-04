@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 
+use super::swapchain::fit;
 use super::*;
 use crate::display::{
     Attributes, Display, Error as DisplayError, FlipRequest, FlipSource, FlipStatus, PixelFormat,
@@ -396,6 +397,16 @@ fn replacing_the_swapchain_waits_for_busy_slots() {
     let (w, h) = captures[1].extent;
     assert_eq!(at(&captures[1], w / 2, h / 2), want);
     screen.finish().unwrap();
+    // Safe post-close calls refuse with InvalidState instead of touching the
+    // destroyed surface or dropped window.
+    assert_eq!(screen.surface_extent(), Err(Error::InvalidState));
+    assert_eq!(screen.resize_window((400, 300)), Err(Error::InvalidState));
+    assert_eq!(screen.minimize_window(), Err(Error::InvalidState));
+    assert_eq!(screen.restore_window(), Err(Error::InvalidState));
+    assert_eq!(screen.ready(), Err(Error::InvalidState));
+    assert_eq!(screen.show(first, &frame(0)), Err(Error::InvalidState));
+    assert_eq!(screen.retire(&mut done), Err(Error::InvalidState));
+    assert_eq!(screen.finish(), Ok(()));
     assert!(screen.messages().is_empty(), "{:#?}", screen.messages());
 }
 
@@ -459,7 +470,7 @@ fn resize_minimize_and_format_changes_never_show_stale_frames() {
     );
 
     // Minimized: flips complete without presenting anything.
-    rig.display.screen_mut().minimize_window();
+    rig.display.screen_mut().minimize_window().unwrap();
     let before = rig.display.status();
     let token = rig.fill(0, color(3));
     rig.flip(0, FlipSource::After(token), 100);
@@ -469,7 +480,7 @@ fn resize_minimize_and_format_changes_never_show_stale_frames() {
     assert!(rig.display.screen_mut().take_captures().is_empty());
 
     // Restored: the next flip shows its own version, not the hidden one.
-    rig.display.screen_mut().restore_window();
+    rig.display.screen_mut().restore_window().unwrap();
     present(&mut rig, 1, color(4));
     let captures = rig.display.screen_mut().take_captures();
     assert_eq!(captures.len(), 1);

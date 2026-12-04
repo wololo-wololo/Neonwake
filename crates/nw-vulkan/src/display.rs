@@ -217,8 +217,8 @@ pub struct FlipStatus {
     pub presented: u64,
     pub hidden: u64,
     pub skipped: u64,
-    /// The slot on screen after the last completed flip; `None` before any
-    /// flip and after a blank one.
+    /// The guest-acknowledged buffer slot after the last completed flip;
+    /// `None` before any flip and after a blank one.
     pub current: Option<usize>,
     /// The last completed flip's argument, or -1 before any.
     pub argument: i64,
@@ -410,19 +410,21 @@ impl<S: Screen> Display<S> {
         }
     }
 
+    /// Shared reference to the underlying presentation screen.
     pub fn screen(&self) -> &S {
         &self.screen
     }
 
+    /// Mutable reference to the underlying presentation screen.
     pub fn screen_mut(&mut self) -> &mut S {
         &mut self.screen
     }
 
     /// The observer to install with `Scheduler::set_observer` before any
     /// flip waits for a producer. It captures each waiting flip's frame at its
-    /// producer's publication, on every path that publishes. O(W + P) per
-    /// publication for W waiting flips and P written ranges, plus one copy of
-    /// each captured frame.
+    /// producer's publication, on every path that publishes. O(W * (O + P)) per
+    /// publication for W waiting flips, O output backings, and P written ranges,
+    /// plus one copy of each captured frame.
     pub fn observer(&self) -> Observer {
         let (memory, inbox) = (self.memory.clone(), self.inbox.clone());
         Box::new(move |published: Published<'_>| {
@@ -748,14 +750,18 @@ impl<S: Screen> Display<S> {
                 .screen
                 .show(id, &frame)
                 .map_err(|e| self.fail(Error::Screen(e)))?;
-            self.entries[i].state = match shown {
+            match shown {
                 None => {
                     self.entries[i].state = State::Ready(frame);
                     break;
                 }
-                Some(Shown::Presented) => State::Shown(frame.version),
-                Some(Shown::Hidden) => State::Done(Outcome::Hidden, frame.version),
-            };
+                Some(Shown::Presented) => {
+                    self.entries[i].state = State::Shown(frame.version);
+                }
+                Some(Shown::Hidden) => {
+                    self.entries[i].state = State::Done(Outcome::Hidden, frame.version);
+                }
+            }
             let spare = &mut lock(&self.inbox).spare;
             if spare.len() < MAX_PENDING && frame.pixels.capacity() > 0 {
                 spare.push(frame.pixels);
@@ -765,6 +771,7 @@ impl<S: Screen> Display<S> {
         Ok(self.status)
     }
 
+    /// Current flip queue status and counters.
     pub fn status(&self) -> FlipStatus {
         self.status
     }
