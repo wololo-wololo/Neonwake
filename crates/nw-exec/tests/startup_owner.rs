@@ -967,6 +967,31 @@ fn stale_and_foreign_owner_capabilities_are_refused() {
     second.close().unwrap();
 }
 
+/// A run refused because the session coordinator is not idle (a caller still
+/// holds a participant) consumes nothing: after release the single run
+/// proceeds.
+#[test]
+fn a_run_refused_by_an_outstanding_participant_consumes_nothing() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let mut owner = fixture.owner();
+    let kernel = Kernel::new(false);
+    let first = dispatcher(&mut owner, &kernel);
+    let held = owner.coordinator().unwrap().enter().unwrap();
+    let request = entry(owner.entry());
+    assert_eq!(
+        execution(owner.run(first, &request, RUN).unwrap_err()),
+        Error::Busy
+    );
+    held.exit();
+    let retry = dispatcher(&mut owner, &kernel);
+    assert_eq!(
+        owner.run(retry, &request, RUN).unwrap().value,
+        (-9i64) as u64,
+        "EBADF from FileClose"
+    );
+    owner.close().unwrap();
+}
+
 #[test]
 fn the_initialized_run_uses_a_lifecycle_planned_against_the_owner() {
     let fixture = Fixture::new(extras(Vec::new()));
