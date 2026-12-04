@@ -70,10 +70,54 @@ is O(1). Retained memory is at most one granule per port
   every other value is refused rather than approximated
   (`format_admits_exact_subset_only` covers every boundary).
 
+## Host output (Windows)
+
+`HostSink` opens the default output device through `nw_host::audio::WaveOut`,
+the Windows waveform-audio API over the already-pinned `windows-sys` (feature
+review in docs/DEPENDENCIES.md). A stream owns a ring of `depth` prepared
+buffers of one granule each. `write` copies a granule into the next free buffer
+and submits it. It refuses a wrong length or a full ring rather than
+overwriting a queued buffer. A completion thread waits on the device's
+completion event. It advances `played` only over buffers the device has
+marked done, in submission order, and then calls the wake hook. Dropping the
+stream resets the device (which returns every buffer), joins the thread, and
+unprepares the buffers before closing, so no buffer is freed while the
+device holds it. The device refuses to close while it still holds a
+buffer; if the reset did not return them all (a failed device), the ring and
+the event are leaked rather than freed (checked by
+`dropping_with_queued_buffers_closes_the_device`, which also shows a normal
+reset returns every buffer).
+
+The host sink admits only mono and stereo, because the format itself fixes
+their speaker positions. 8-channel output is EOPNOTSUPP until its channel
+order is established; it is never played in a guessed order. The system
+mapper may resample to the device rate. That conversion is host-side and
+not guest-visible.
+
+- Decision: waveform-audio rather than WASAPI, because it needs no COM
+  vtables (which `windows-sys` does not provide) and no new crate, and its
+  per-buffer done flag gives exact device-returned completion. Enforced by
+  `default_device_counts_returned_granules`: nothing counts before a write,
+  a full ring refuses a write, and every buffer is counted once.
+- Decision: refuse 8 channels in the host sink, because the guest's speaker
+  order is not established. Enforced by
+  `host_sink_refuses_unestablished_channel_order`.
+
+Device tests are ignored by default because CI has no audio device. Each
+was run 100 times on a Windows 11 desktop with its default output device,
+playing silence.
+
+Costs: `open` allocates `depth` headers and `depth x granule` bytes once
+(at most 8 x 64 KiB) and starts one thread. `write` is O(B) and `played`
+is O(1). The completion thread does O(k) work per event for k returned
+buffers.
+
 ## Limits
 
-- No host device exists yet; tests use an authored manual device. A host
-  `Sink` needs its own dependency review (docs/DEPENDENCIES.md).
+- A device removed during playback stops returning buffers. The blocked
+  caller then stays blocked, because no completion is invented. Session
+  cancellation drains it. Detecting removal needs a device-notification
+  source that the waveform API does not offer.
 - The guest return values, handle encoding and error codes of the console
   imports, the channel order of 8-channel output and whether output is
   reached before the first screen are not established. They need private
