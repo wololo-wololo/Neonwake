@@ -522,6 +522,33 @@ fn modules_declare_their_limits_and_requirements() {
     }
 }
 
+#[test]
+fn sparse_mesh_parameter_spans_locations_without_charging_empty_outputs() {
+    let mut stage = ngg::module(
+        OutputPrimitive::TriStrip,
+        ProvokingVertex::First,
+        Passthrough::NoMessage,
+    );
+    stage.exports.param_count_minus_one = 31;
+    for (param, components) in [(0, 12), (31, 136)] {
+        let mut code = vec![vop1(OP_V_MOV_B32, 20, F_ONE)];
+        code.extend(exp(32 + param, 0xF, [20; 4], false, false));
+        code.extend(exp(12, 0xF, [20; 4], true, false));
+        code.push(S_ENDPGM);
+        let lowering = MeshLowering {
+            wave: WaveLowering::Paired,
+            waves: 1,
+        };
+        let module = lower_code_as(&code, &stage, lowering).unwrap();
+        let interface = module.interface();
+        assert_eq!(interface.params, 1 << param);
+        let required = interface.mesh_requirements().unwrap();
+        assert_eq!(required.output_components, components);
+        assert_eq!(required.vertex_output_bytes, 32);
+        assert_eq!(required.primitive_output_bytes, 16);
+    }
+}
+
 /// `code` lowered as the fixtures' stage, `module`, with `waves` waves:
 /// `Err` names the translation's or the emitter's refusal.
 fn lower_code(code: &[u32], module: &NggModule, waves: u32) -> Result<Module, String> {

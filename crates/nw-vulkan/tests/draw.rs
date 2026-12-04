@@ -1606,3 +1606,85 @@ fn mesh_run_limit_accepts_boundary_and_preserves_prefix_on_refusal() {
     }
     assert!(ran > 0, "no device exercised the mesh run limit");
 }
+
+/// A tiny binding set does not make its mesh launch records free. The
+/// command's 32 two-wave records alone occupy 147968 bytes, over 128 KiB;
+/// refusing that command must still publish the earlier marker.
+#[test]
+#[ignore = "requires Vulkan, VK_EXT_mesh_shader and synchronization validation"]
+fn mesh_byte_budget_refusal_preserves_the_accepted_prefix() {
+    let m = ngg_memory();
+    let mut ran = 0;
+    for device in 0..nw_vulkan::discover().unwrap().len() {
+        let Ok(mut scheduler) = Scheduler::new(m.clone(), device, 2, 128 << 10) else {
+            continue;
+        };
+        if scheduler.mesh_shaders().is_err() {
+            continue;
+        }
+        clear_target(&m);
+        m.write_exact(GuestVa(INDICES), &0u32.to_le_bytes())
+            .unwrap();
+        let words = [write_data(INDICES, &[0xabc]), ngg_listed(128, 32)].concat();
+        let decoded = decode_graphics(&m, &words);
+        let last = decoded.commands.len() - 1;
+        let mut executor = Executor::new(scheduler.device_waves());
+        assert!(matches!(
+            executor.execute(&mut scheduler, &decoded),
+            Err(Error::Unsupported { command, .. }) if command == last
+        ));
+        assert_eq!(read(&m, INDICES, 1), [0xabc]);
+        assert_eq!(read(&m, TARGET, PIXELS), vec![SENTINEL; PIXELS]);
+        assert_eq!(scheduler.stats().published, 1);
+        assert_eq!(scheduler.stats().live_batches, 0);
+        assert_eq!(m.stats().unwrap().pending_publications, 0);
+        assert!(scheduler.validation_messages().is_empty());
+        scheduler.finish().unwrap();
+        assert_eq!(scheduler.retained_device_objects(), 0);
+        ran += 1;
+    }
+    assert!(ran > 0, "no device exercised the mesh byte-budget refusal");
+}
+
+/// Each draw fits 256 KiB by itself; two draws' records do not fit together.
+/// Their aggregate geometry work remains comfortably below the work caps.
+#[test]
+#[ignore = "requires Vulkan, VK_EXT_mesh_shader and synchronization validation"]
+fn mesh_byte_budget_splits_individually_admissible_commands() {
+    let m = ngg_memory();
+    let target = m
+        .resolve(ByteRange::new(GuestVa(TARGET), (PIXELS * 4) as u64).unwrap())
+        .unwrap();
+    let version = || m.try_lease_read(target).unwrap().backing_version().unwrap();
+    let mut ran = 0;
+    for device in 0..nw_vulkan::discover().unwrap().len() {
+        let Ok(mut scheduler) = Scheduler::new(m.clone(), device, 2, 256 << 10) else {
+            continue;
+        };
+        if scheduler.mesh_shaders().is_err() {
+            continue;
+        }
+        let mut executor = Executor::new(scheduler.device_waves());
+        for commands in [1, 2] {
+            clear_target(&m);
+            let before = version();
+            let words: Vec<_> = (0..commands).flat_map(|_| ngg_listed(128, 32)).collect();
+            let report = executor
+                .execute(&mut scheduler, &decode_graphics(&m, &words))
+                .unwrap_or_else(|e| panic!("device {device}, {commands} commands: {e:?}"));
+            assert_eq!(
+                (report.draws, report.mesh_draws, report.tokens.len()),
+                (commands, commands, commands)
+            );
+            assert_eq!(version(), (before.0, before.1 + commands as u64));
+            assert_eq!(read(&m, TARGET, PIXELS), ngg_strips_expected());
+            assert_eq!(scheduler.stats().live_batches, 0);
+            assert_eq!(m.stats().unwrap().pending_publications, 0);
+            assert!(scheduler.validation_messages().is_empty());
+        }
+        scheduler.finish().unwrap();
+        assert_eq!(scheduler.retained_device_objects(), 0);
+        ran += 1;
+    }
+    assert!(ran > 0, "no device exercised mesh byte-budget splitting");
+}

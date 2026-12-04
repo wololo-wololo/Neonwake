@@ -260,8 +260,11 @@ pub struct MeshRequirements {
     pub output_vertices: u32,
     /// `T_max`, declared as `OutputPrimitivesEXT`.
     pub output_primitives: u32,
-    /// Effective scalar components of `Position`, the parameters, and
-    /// `CullPrimitiveEXT`: four per output location.
+    /// Conservative component limit for `Position`, `CullPrimitiveEXT`
+    /// and the span through the highest declared parameter location.
+    /// See Vulkan's [Location and Component Assignment].
+    ///
+    /// [Location and Component Assignment]: https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-iointerfaces-locations
     pub output_components: u32,
     /// Bytes of one output vertex: `Position` and the parameters, 16 bytes
     /// per location in Vulkan's mesh output memory formula.

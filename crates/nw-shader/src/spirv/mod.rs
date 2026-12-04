@@ -304,6 +304,7 @@ impl Interface {
     pub fn mesh_requirements(&self) -> Option<MeshRequirements> {
         let mesh = self.mesh?;
         let params = self.params.count_ones();
+        let parameter_locations = u32::BITS - self.params.leading_zeros();
         let mut operations = crate::wave::operations::BASIC | crate::wave::operations::BALLOT;
         if self.shuffle {
             operations |= crate::wave::operations::SHUFFLE;
@@ -312,10 +313,10 @@ impl Interface {
             local_size: self.host_local_size,
             output_vertices: mesh.max_threads,
             output_primitives: mesh.max_threads,
-            // Position and CullPrimitiveEXT each occupy an effective
-            // location. The Vulkan mesh output memory formula uses four
-            // 32-bit components per location and excludes primitive indices.
-            output_components: 4 * (2 + params),
+            // Reserve the user span through the highest declared location,
+            // plus one location each for Position and CullPrimitiveEXT.
+            // Output memory counts declared locations and excludes indices.
+            output_components: 4 * (2 + parameter_locations),
             vertex_output_bytes: 16 * (1 + params),
             primitive_output_bytes: 16,
             shared_memory_bytes: self.lds_bytes + 4 * (mesh::ALLOCATION_WORDS + mesh.max_threads),

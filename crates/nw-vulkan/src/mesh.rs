@@ -84,8 +84,8 @@ pub struct Requirements {
     pub local_size: [u32; 3],
     pub output_vertices: u32,
     pub output_primitives: u32,
-    /// Output components (scalars) of all output variables, counted as
-    /// `maxMeshOutputComponents` counts them.
+    /// Minimum `maxMeshOutputComponents`, allowing for built-ins and the
+    /// span through the highest declared output location.
     pub output_components: u32,
     /// Bytes of one output vertex and of one output primitive, counting every
     /// output except the primitive indices, with each location as 4 scalars of
