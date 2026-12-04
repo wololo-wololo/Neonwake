@@ -3,6 +3,8 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 #[path = "startup_run/memory.rs"]
 mod memory;
+#[path = "startup_run/pthread.rs"]
+mod pthread;
 #[path = "startup_run/runtime_objects.rs"]
 mod runtime_objects;
 use nw_loader::container::{
@@ -91,6 +93,31 @@ fn call(slot: u64) -> Vec<u8> {
     c.extend_from_slice(&slot.to_le_bytes());
     c.extend_from_slice(&[0x48, 0x8b, 0x01, 0xff, 0xd0, 0x48, 0x83, 0xc4, 8, 0xc3]);
     c
+}
+
+/// Every relocation target of `spec`'s module, in record order, at the
+/// command's placement.
+fn import_slots(spec: &Spec) -> Vec<u64> {
+    let probe = bytes_with(spec, Role::Main, &[], &Extras::default());
+    let plan = SparseProcessPlan::new(
+        &[ModuleInput {
+            bytes: &probe,
+            placement: ModulePlacement {
+                ordinal: 0,
+                role: Role::Main,
+                bias: BIAS,
+            },
+        }],
+        Backend::Model,
+        Default::default(),
+    )
+    .unwrap();
+    plan.modules()[0]
+        .metadata()
+        .relocations()
+        .iter()
+        .map(|r| BIAS + r.target)
+        .collect()
 }
 
 /// The function slot's address in the command's placement.
