@@ -477,7 +477,7 @@ fn copy_uses_canonical_overlap_when_guest_ranges_are_disjoint() {
             .map(
                 ByteRange::new(GuestVa(at), len as u64).unwrap(),
                 backing,
-                offset,
+                offset as u64,
                 Protection::ReadWrite,
             )
             .unwrap();
