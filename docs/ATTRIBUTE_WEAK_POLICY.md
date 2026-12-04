@@ -76,8 +76,8 @@ own rules. Proven-absent rows are not unresolved.
 
 ## Startup record
 
-`startup-check` now emits a 112-byte `NWSTART3` record ([STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md))
-with `attribute_gate`, `admitted_attribute_records`, `weak_bound_records`,
+`startup-check` added these fields in the `NWSTART3` record (now `NWSTART4`, see
+[STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md)): `attribute_gate`, `admitted_attribute_records`, `weak_bound_records`,
 `weak_absent_records` and `weak_blocked_records`, evaluated from the same
 classifiers before, and independently of, the dependency gate.
 

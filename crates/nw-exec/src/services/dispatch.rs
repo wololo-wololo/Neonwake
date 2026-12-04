@@ -665,6 +665,9 @@ pub struct Dispatcher {
     /// The same session the host reader pool wakes. Provider state never moves
     /// between coordinators, even when their guest addresses match.
     owner: Notifier,
+    /// The admitted startup owner whose service list built the import table
+    /// (`crate::startup`); 0 for [`Self::new`].
+    startup_owner: u64,
     /// `ImportId` -> service; `None` for a weak import bound to a
     /// diagnostic trap, which stops the session when called.
     by_import: Box<[Option<Service>]>,
@@ -721,7 +724,7 @@ pub(super) fn int(args: &Args, i: usize) -> Result<i64, Error> {
 }
 
 impl Dispatcher {
-    pub(super) fn check_start<P: MemoryPort>(
+    pub(crate) fn check_start<P: MemoryPort>(
         &self,
         coordinator: &Coordinator<P>,
     ) -> Result<(), Error> {
@@ -768,6 +771,43 @@ impl Dispatcher {
                 (Status::Unsupported, _) => return Err(DispatchError::Binding(import)),
             };
         }
+        Self::with_imports(by_import, 0, files, clock, limits, reads)
+    }
+
+    /// The import table of an admitted startup owner (`crate::startup`): import
+    /// `i` is `services[i]`, each one resolved from its exact catalog token.
+    /// Every other part is as [`Self::new`]. O(I) for I imports.
+    pub(crate) fn linked(
+        startup_owner: u64,
+        services: &[Service],
+        files: Services,
+        clock: GuestClock,
+        limits: Limits,
+        reads: ReadPath,
+    ) -> Result<Self, DispatchError> {
+        let mut by_import = table(services.len(), None)?;
+        for (slot, &service) in by_import.iter_mut().zip(services) {
+            *slot = Some(service);
+        }
+        Self::with_imports(by_import, startup_owner, files, clock, limits, reads)
+    }
+
+    /// The startup owner this dispatcher's import table came from; 0 if none.
+    pub(crate) fn startup_owner(&self) -> u64 {
+        self.startup_owner
+    }
+
+    fn with_imports(
+        by_import: Box<[Option<Service>]>,
+        startup_owner: u64,
+        files: Services,
+        clock: GuestClock,
+        limits: Limits,
+        reads: ReadPath,
+    ) -> Result<Self, DispatchError> {
+        if !reads.limits.valid() {
+            return Err(DispatchError::Limits);
+        }
         let process_exit = by_import
             .iter()
             .any(|service| {
@@ -779,6 +819,7 @@ impl Dispatcher {
             .then(ProcessExit::new);
         Ok(Self {
             owner: reads.notifier.clone(),
+            startup_owner,
             by_import,
             reads: Reads::new(reads.limits, &files, reads.notifier)
                 .map_err(|_| DispatchError::Thread)?,
