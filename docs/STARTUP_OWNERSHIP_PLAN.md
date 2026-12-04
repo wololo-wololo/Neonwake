@@ -238,5 +238,12 @@ run; admission and preview results are not startup or playability evidence.
   entry outside executable LOADs. It stays as a defensive refusal.
 - The preview is computed right after planning, so it is reported for every
   later refusal, including the real run's `missing-dependency`.
+- Independent review found that the linker splits any LOAD a RELRO interval
+  touches, executable ones included, and that an instruction crossing such a
+  split fails because the Machine decodes within one range. Admission refuses
+  a split executable LOAD (`SplitCode`) and the preview mirrors it.
+- Review also moved the pool capacity check to the live remainder of the
+  image's capacity, tied the dispatcher to the owner that built it, and
+  reports pool cleanup failures on every refusal path.
 
 The implemented contract is [STARTUP_OWNERSHIP.md](STARTUP_OWNERSHIP.md).

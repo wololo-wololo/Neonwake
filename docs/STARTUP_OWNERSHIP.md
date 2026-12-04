@@ -23,7 +23,10 @@ is a typed `startup::Error`, checked before the work it guards.
    its range is the view intersected with the LOAD's initialized bytes, so a
    zero-filled tail is never code. Each code view's live protection must be
    `Read` (`Permission`), read from the mapping table (`Memory::protection`),
-   not from the declaration. Planning already refuses PF_W|PF_X. Counts and
+   not from the declaration. Planning already refuses PF_W|PF_X. The linker
+   splits every LOAD a RELRO interval touches; an executable LOAD split into
+   several views is refused (`SplitCode`), because the Machine decodes within
+   one range and an instruction crossing the split would fail. Counts and
    bytes are checked against `Profile::code` (`CodeLimits`, `Code(Limit)`):
    the defaults are `MAX_CODE_RANGES` and 512 MiB, the sparse plan's default
    logical storage limit, and a caller can only lower them. The Machine is
@@ -41,20 +44,30 @@ is a typed `startup::Error`, checked before the work it guards.
    bytes with the same geometry as `ThreadPool::new`, before any allocation.
    The window must lie inside one link-time reserved region of the service
    layout and outside every module's owned pages (`Placement`). Stack plus TLS
-   bytes must fit the image's explicit later-allocation headroom (`Capacity`).
+   bytes must fit the live remainder of the image's capacity (LOAD bytes plus
+   the explicit later-allocation headroom, minus what is already allocated),
+   so storage another owner took is not counted twice (`Capacity`).
    Templates are ordered by the adapter's own minted identities. After
    creation, allocated canonical bytes must have grown by exactly the
    accounted pool bytes (`Accounting`).
 
 Owner metadata (code ranges, import and service tables, parameter records and
 fields, the pool's block image and template list) is charged to
-`Profile::workspace` before it is reserved (`Workspace`). `Accounting` reports
-code ranges and bytes, stack bytes, TLS bytes, workspace bytes and remaining
-headroom separately. Bytes are logical canonical storage, not RSS or residency.
+`Profile::workspace` before it is reserved (`Workspace`). The Machine's and the
+pool's own internal host tables are bounded by their constructors, not charged
+here. `Accounting` reports code ranges and bytes, stack bytes, TLS bytes,
+workspace bytes and the live remaining capacity separately. Bytes are logical
+canonical storage, not RSS or residency.
+
+`Layout`, `NoCode`, `Entry`, `Services`, `Accounting` and the parameter view's
+same-module check are defensive: planning and linking already guarantee them
+for every input that reaches admission, so authored fixtures cannot reach them.
 
 A refused admission releases what it built in reverse order and closes the
 image. `AdmissionError` carries the primary `cause` and, separately, any
-`CleanupError` (pool and storage failures stay distinct).
+`CleanupError` (pool and storage failures stay distinct). A pool built before a
+later refusal is closed like on `close`; a failed pool construction retries
+its own cleanup once and reports a remaining failure as the pool cleanup.
 
 ## Typed parameter ranges
 
@@ -93,8 +106,10 @@ call targets in admitted code. Afterwards plain storage copies are `Busy`, and
 
 `run` and `run_initialized` borrow the owned Machine, coordinator, pool and
 dispatcher and run once. A second run is `OutOfOrder`, a request for any target
-other than the admitted entry is `UnsupportedProfile`, and a dispatcher bound to
-another owner's coordinator is `StaleCapability`. The owner outlives every
+other than the admitted entry is `UnsupportedProfile`, and a dispatcher that this
+owner did not build (so its import table may not be this owner's service list),
+or that is bound to another coordinator, is `StaleCapability`. A refused run
+consumes nothing. The owner outlives every
 guest worker, callback and the dispatcher's shutdown.
 
 `close` drops the Machine's leases and the coordinator, closes the pool if it
@@ -107,9 +122,9 @@ storage cleanup failure.
 The real inputs cannot link yet, so `startup-check` reports the same code and
 parameter rules projected onto the plan and the raw (pre-relocation)
 envelopes (`startup::preview`): executable LOADs and initialized bytes, the
-main process envelope's size and relocated fields, and a gate. Executable
-LOADs map one-to-one to final views, because RELRO splits only writable LOADs.
-The preview cannot see final views, live permissions, relocated values,
+main process envelope's size and relocated fields, and a gate. It applies the
+linker's merged RELRO intervals to report a split executable LOAD
+(`split-code`). The preview cannot see final views, live permissions, relocated values,
 catalog tokens, pool placement or capacity. See
 [STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md) for the record.
 
@@ -117,8 +132,10 @@ catalog tokens, pool placement or capacity. See
 
 For V final views, M modules, R relocation records, S service slots, I bound
 imports, P parameter envelopes and K code ranges: views and protection lookups
-cost O(V log M), relocation scans O(P·R) over the modules that declare
-envelopes, the service table O(S), Machine construction O(K log K + I log I),
+cost O(V log M), each envelope's view lookup O(V) and duplicate check O(P)
+(O(P·V + P²) in all, with P at most two per module), relocation scans O(P·R)
+over the modules that declare envelopes, the service table O(S), Machine
+construction O(K log K + I log I),
 and the pool its existing O(T + block image) for T slots. Retained memory is
 O(K + I + P·fields) plus the pool's block image. No step reads, copies or
 indexes code bytes, so admission does not grow with code size.

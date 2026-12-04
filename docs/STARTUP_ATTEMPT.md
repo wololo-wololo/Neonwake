@@ -96,8 +96,8 @@ reason `attributes-refused`.
 
 The [startup owner's](STARTUP_OWNERSHIP.md) admission rules are projected onto the
 declared layout before linking, because the real inputs cannot link yet:
-`admission_preview` (`within-profile`, `code-limit`, a `parameter-*` refusal or
-`not-evaluated`), `executable_loads` and `executable_bytes` (initialized bytes of
+`admission_preview` (`within-profile`, `code-limit`, `split-code`, a
+`parameter-*` refusal or `not-evaluated`), `executable_loads` and `executable_bytes` (initialized bytes of
 executable LOADs), and the main module's `process_parameter_bytes` and
 `relocated_parameter_fields` (both zero when absent or refused). The preview uses
 the default code limits. It is not admission: final views, live permissions,
