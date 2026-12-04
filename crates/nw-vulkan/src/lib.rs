@@ -342,6 +342,13 @@ impl Context {
         Ok(context)
     }
 
+    /// Whether this instance was created with the validation layer and its
+    /// messenger.
+    #[cfg(windows)]
+    fn validating(&self) -> bool {
+        self.messenger.is_some()
+    }
+
     /// Returns a handle to the message list that can outlive this context.
     fn messages(&self) -> Messages {
         self.messages.clone()

@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use nw_memory::{BackingId, ByteRange, GuestVa, Mapping, Memory};
+use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, Memory};
 
 use crate::schedule::{self, Observer, Published, Status, Token};
 
@@ -63,13 +63,35 @@ pub enum Error {
     /// published.
     Stale,
     Memory(nw_memory::Error),
+    /// The producer submission failed. Terminal.
     Producer(schedule::Error),
+    /// The producer submission's walk found no leaf
+    /// ([`schedule::Error::NoHit`]) or stopped at its step or stack cap
+    /// ([`schedule::Error::TraversalLimit`],
+    /// [`schedule::Error::TraversalDepth`]), so it was cancelled without
+    /// publishing. Only its flip is skipped. Every other producer failure,
+    /// including a guest status or group count the scheduler also cancels,
+    /// is [`Error::Producer`]: it stops the display for flips already
+    /// waiting on it, and refuses a flip queued afterwards.
+    ProducerCancelled(schedule::Error),
     Screen(crate::Error),
     /// The screen reported an unknown or out-of-order retirement.
     InvalidRetirement,
     /// Flips remain pending; call again after progress.
     Timeout,
     Shutdown,
+}
+
+/// Whether a producer failure skips only its flip. A walk's own result
+/// (no leaf, step or stack cap) is guest behaviour the frame can survive.
+/// A nonzero guest status or an oversized group count means the guest did
+/// not run as required, so it stops the display like any other failure,
+/// although the scheduler cancels those submissions in the same way.
+fn skips_flip(error: schedule::Error) -> bool {
+    matches!(
+        error,
+        schedule::Error::NoHit | schedule::Error::TraversalLimit | schedule::Error::TraversalDepth
+    )
 }
 
 impl From<nw_memory::Error> for Error {
@@ -244,10 +266,11 @@ struct Group {
     count: usize,
 }
 
-/// A buffer's guest range and its canonical bytes.
+/// A buffer's guest range and its canonical bytes. The mapping that holds the
+/// range is looked up at each capture: a topology edit of other pages of the
+/// same mapping replaces its handle but keeps these bytes (docs/DIRECT_MEMORY.md).
 #[derive(Clone, Copy)]
 struct Target {
-    mapping: Mapping,
     range: ByteRange,
     backing: BackingId,
     offset: usize,
@@ -312,16 +335,36 @@ fn blank() -> Frame {
     }
 }
 
-/// Reads the buffer's current canonical bytes under a read lease.
+/// Leases the one live mapping that holds `range` for reading, and returns
+/// the lease with the canonical backing, its version and the backing offset
+/// of `range`. O(log M) for M mappings. Refused with `Memory(Busy)` while a
+/// publication or a CPU writer owns the backing.
+fn lease_range(
+    memory: &Memory,
+    range: ByteRange,
+) -> Result<(CpuLease, BackingId, u64, usize), Error> {
+    let mapping = memory.resolve(range)?;
+    let lease = memory.try_lease_read(mapping)?;
+    let (backing, version) = lease.backing_version()?;
+    let relative = range.start().0 - mapping.range().start().0;
+    let offset = usize::try_from(relative)
+        .ok()
+        .and_then(|r| lease.backing_offset().checked_add(r))
+        .ok_or(Error::Capacity)?;
+    Ok((lease, backing, version, offset))
+}
+
+/// Reads the buffer's current canonical bytes under a read lease, through
+/// whichever mapping holds its range now. Bytes of another backing or offset
+/// are `Stale`.
 fn read_current(
     memory: &Memory,
     spare: &mut Vec<Vec<u8>>,
     target: Target,
     attributes: Attributes,
 ) -> Result<Frame, Error> {
-    let lease = memory.try_lease_read(target.mapping)?;
-    let (backing, version) = lease.backing_version()?;
-    if backing != target.backing {
+    let (lease, backing, version, offset) = lease_range(memory, target.range)?;
+    if backing != target.backing || offset != target.offset {
         return Err(Error::Stale);
     }
     let mut pixels = spare.pop().unwrap_or_default();
@@ -464,16 +507,8 @@ impl<S: Screen> Display<S> {
     /// CPU writer owns the backing.
     fn resolve(&self, address: GuestVa, bytes: usize) -> Result<Target, Error> {
         let range = ByteRange::new(address, bytes as u64)?;
-        let mapping = self.memory.resolve(range)?;
-        let lease = self.memory.try_lease_read(mapping)?;
-        let (backing, _) = lease.backing_version()?;
-        let relative = address.0 - mapping.range().start().0;
-        let offset = usize::try_from(relative)
-            .ok()
-            .and_then(|r| lease.backing_offset().checked_add(r))
-            .ok_or(Error::Capacity)?;
+        let (_, backing, _, offset) = lease_range(&self.memory, range)?;
         Ok(Target {
-            mapping,
             range,
             backing,
             offset,
@@ -625,6 +660,7 @@ impl<S: Screen> Display<S> {
                     State::Waiting(token)
                 }
                 Ok(Status::CpuVisible) => return Err(Error::MissedPublication),
+                Err(e) if skips_flip(e) => return Err(Error::ProducerCancelled(e)),
                 Err(e) => return Err(Error::Producer(e)),
             },
         };
@@ -672,7 +708,9 @@ impl<S: Screen> Display<S> {
     }
 
     /// Takes the frames the observer captured, then checks that no waiting
-    /// flip's producer published unobserved.
+    /// flip's producer published unobserved. A flip whose producer was
+    /// cancelled without publishing is skipped; other producer failures are
+    /// terminal.
     fn collect(&mut self, producers: &impl Producers) -> Result<(), Error> {
         let captured = std::mem::take(&mut lock(&self.inbox).captured);
         for (id, frame) in captured {
@@ -685,16 +723,33 @@ impl<S: Screen> Display<S> {
                 Err(e) => State::Done(Outcome::Skipped(e), None),
             };
         }
-        for entry in &self.entries {
+        let mut failure = None;
+        for entry in &mut self.entries {
             if let State::Waiting(token) = entry.state {
                 match producers.status(token) {
                     Ok(Status::Submitted | Status::GpuComplete) => {}
-                    Ok(Status::CpuVisible) => return Err(self.fail(Error::MissedPublication)),
-                    Err(e) => return Err(self.fail(Error::Producer(e))),
+                    Ok(Status::CpuVisible) => {
+                        failure = Some(Error::MissedPublication);
+                        break;
+                    }
+                    Err(e) if skips_flip(e) => {
+                        // Nothing was published, so the observer captured
+                        // nothing: the previous frame stays on screen.
+                        lock(&self.inbox).waiting.retain(|w| w.id != entry.id);
+                        let skipped = Outcome::Skipped(Error::ProducerCancelled(e));
+                        entry.state = State::Done(skipped, None);
+                    }
+                    Err(e) => {
+                        failure = Some(Error::Producer(e));
+                        break;
+                    }
                 }
             }
         }
-        Ok(())
+        match failure {
+            Some(error) => Err(self.fail(error)),
+            None => Ok(()),
+        }
     }
 
     /// Retires presented flips, completes them in order and shows captured

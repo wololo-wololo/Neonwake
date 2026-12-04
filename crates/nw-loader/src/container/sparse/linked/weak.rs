@@ -203,9 +203,13 @@ fn missing_strong_and_hidden_definitions_are_never_absent_weak() {
     );
 }
 
+/// Fills every relocation target before linking, so a target that no patch
+/// wrote keeps this value instead of reading as zero.
+const SENTINEL: u8 = 0x5c;
+
 fn link(a: &Spec, addends: &[i64]) -> Result<(u64, usize, Resolution), Error> {
     let buffers = vec![
-        bytes_with_addends(a, Role::Main, addends),
+        bytes_with_addends(a, Role::Main, addends, SENTINEL),
         bytes(&scope_only(), Role::Shared),
     ];
     let plan = checked(&buffers);

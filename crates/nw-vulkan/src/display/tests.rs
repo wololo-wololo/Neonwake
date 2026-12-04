@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use nw_memory::{Backend, Protection};
+use nw_memory::{Backend, Mapping, Protection};
 
 use super::*;
 use crate::schedule::tests::Fake;
@@ -867,3 +867,7 @@ fn overlap_is_checked_on_canonical_bytes_and_within_a_group() {
         .register_buffers(5, &[GuestVa(0x600a0)], a)
         .unwrap();
 }
+
+// Regressions for the #175 integration audit (docs/AUDIT_175_FIXES.md).
+#[path = "audit_tests.rs"]
+mod audit;
