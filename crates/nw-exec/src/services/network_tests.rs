@@ -942,7 +942,8 @@ fn network_families_must_be_bound_whole_in_one_scope() {
 
 #[test]
 fn the_manifest_selects_network_services_by_name() {
-    // Every service, core and network, round-trips through its unique name.
+    // Every service, core, network and support, round-trips through its
+    // unique name.
     let mut names = std::collections::BTreeSet::new();
     for service in Service::each() {
         assert!(names.insert(service.name()), "{service:?}");
@@ -950,7 +951,10 @@ fn the_manifest_selects_network_services_by_name() {
     }
     assert_eq!(
         names.len(),
-        Service::ALL.len() + Service::NETWORK.len() + Service::SAVE_DATA.len()
+        Service::ALL.len()
+            + Service::NETWORK.len()
+            + Service::SAVE_DATA.len()
+            + Service::SUPPORT.len()
     );
     let text = b"service NetStateGet net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";
     assert!(manifest::parse(text, 1 << 20).is_ok());

@@ -1,5 +1,6 @@
 use super::{ExitCode, OsString, unavailable};
 use nw_exec::services::{
+    Service,
     catalog::Catalog,
     manifest::{self, MAX_MANIFEST_BYTES, ManifestError},
 };
@@ -13,7 +14,7 @@ use nw_loader::container::{
         self, ModuleInput, ModulePlacement, Role, SparseProcessPlan,
         linked::{
             self, BuildError, DiagnosticLinkedImage,
-            services::{self, NoServices, Resolver, Summary, summarize},
+            services::{self, NoServices, Resolver, Summary, summarize, summarize_classified},
             tls::NoTls,
         },
     },
@@ -29,8 +30,8 @@ use std::{
 
 const MAX_MODULES: usize = 16;
 const MAX_INPUT: u64 = 512 << 20;
-const RECORD_BYTES: usize = 112;
-const VERSION: &[u8; 8] = b"NWSTART3";
+const RECORD_BYTES: usize = 120;
+const VERSION: &[u8; 8] = b"NWSTART4";
 const PROVIDERS: &str = "--providers";
 /// Explicit diagnostic service-entry base inside the first 4 GiB slot, which
 /// holds no module (input biases start at 4 GiB). The loader still refuses any
@@ -350,8 +351,10 @@ struct Record {
     // lookup, catalog-bound symbol requirements, admitted attribute records,
     // weak rows bound (weak definitions, weak-involved exact candidates and
     // catalog-bound weak references), proven-absent weak references, weak rows
-    // still refused. No names, addresses, hashes, identities or file paths.
-    counts: [u64; 12],
+    // still refused, and the catalog-bound requirements whose provider is a
+    // support-family service (#139). No names, addresses, hashes, identities
+    // or file paths.
+    counts: [u64; 13],
 }
 impl Record {
     fn encode(&self) -> [u8; RECORD_BYTES] {
@@ -385,7 +388,7 @@ impl Record {
         let providers = bytes[10] != 0;
         let attribute_gate = AttributeGate::from_code(bytes[11])?;
         let weak_gate = WeakGate::from_code(bytes[15])?;
-        let mut counts = [0; 12];
+        let mut counts = [0; 13];
         for (value, input) in counts.iter_mut().zip(bytes[16..].as_chunks::<8>().0) {
             *value = u64::from_le_bytes(*input);
         }
@@ -419,6 +422,8 @@ impl Record {
                 WeakGate::Classified => false,
                 WeakGate::AbsentWeakUse => counts[10] == 0,
             }
+            // Support-bound requirements are a subset of the catalog-bound ones.
+            || counts[12] > counts[7]
         {
             return None;
         }
@@ -526,12 +531,13 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         weak_bound,
         weak_absent,
         weak_blocked,
+        support,
     ] = record.counts;
     let attribute_gate = record.attribute_gate.label();
     let weak_gate = record.weak_gate.label();
     let providers = if record.providers { "manifest" } else { "none" };
     println!(
-        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_gate":"{weak_gate}","weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
+        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"support_bound_symbol_requirements":{support},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_gate":"{weak_gate}","weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
         record.cleanup_failed,
     );
     ExitCode::from(3)
@@ -548,7 +554,7 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
         providers: manifest.is_some(),
         attribute_gate: AttributeGate::NotEvaluated,
         weak_gate: WeakGate::NotEvaluated,
-        counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
     if let Err(reason) = attempt(manifest, paths, &mut record) {
         record.reason = reason;
@@ -610,6 +616,7 @@ fn record_summary(record: &mut Record, summary: Summary) {
     record.counts[5] = summary.uncovered_dependencies as u64;
     record.counts[6] = summary.unresolved_symbols as u64;
     record.counts[7] = summary.resolver_symbols as u64;
+    record.counts[12] = summary.classified_resolver_symbols as u64;
 }
 
 fn finish<A, R: Resolver>(
@@ -723,7 +730,11 @@ fn attempt(
         // that refuses this guest set applies no coverage to the counts.
         let facts = catalog.as_ref().map(|c| (c, c.check_guests(&report)));
         let summary = match &facts {
-            Some((catalog, Ok(facts))) => summarize(&report, *catalog, facts),
+            Some((catalog, Ok(facts))) => summarize_classified(&report, *catalog, facts, |token| {
+                catalog
+                    .handler(token)
+                    .is_ok_and(|service| Service::SUPPORT.contains(&service))
+            }),
             _ => summarize(&report, &NoServices, &()),
         };
         record_summary(record, summary);
@@ -763,9 +774,9 @@ mod tests {
             attribute_gate: AttributeGate::Admitted,
             weak_gate: WeakGate::Classified,
             counts: if providers {
-                [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2]
+                [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2, 3]
             } else {
-                [3, 1024, 2, 1, 0, 2, 5, 0, 1, 3, 0, 2]
+                [3, 1024, 2, 1, 0, 2, 5, 0, 1, 3, 0, 2, 0]
             },
         }
     }
@@ -815,6 +826,8 @@ mod tests {
             // More proven-absent rows than preflight weak rows.
             (96, 1),
             (106, 4),
+            // More support-bound than catalog-bound requirements.
+            (112, 5),
         ] {
             let mut bad = good;
             bad[index] = value;
@@ -828,10 +841,10 @@ mod tests {
             providers: true,
             attribute_gate: AttributeGate::Admitted,
             weak_gate: WeakGate::Classified,
-            counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0],
+            counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0, 0],
         };
         let over = Record {
-            counts: [3, 1024, 2, 1, weak + 1, 1, weak + 1, 0, 1, weak, 0, 0],
+            counts: [3, 1024, 2, 1, weak + 1, 1, weak + 1, 0, 1, weak, 0, 0, 0],
             ..at_limit
         }
         .encode();
@@ -839,7 +852,7 @@ mod tests {
         assert!(Record::decode(&over).is_none());
         // Without a manifest, no coverage or catalog binding can be reported.
         let none = record(false).encode();
-        for (index, value) in [(56, 1), (72, 1)] {
+        for (index, value) in [(56, 1), (72, 1), (112, 1)] {
             let mut bad = none;
             bad[index] = value;
             assert!(Record::decode(&bad).is_none(), "{index}");
@@ -910,7 +923,12 @@ mod tests {
         }
         assert!(Record::decode(&good[..RECORD_BYTES - 1]).is_none());
         assert!(Record::decode(&[good.as_slice(), b"extra"].concat()).is_none());
-        // The previous 80-byte version is refused rather than misread.
+        // The previous 112-byte version is refused rather than misread.
+        let mut third = [0; 112];
+        third[..8].copy_from_slice(b"NWSTART3");
+        third[16] = 1;
+        assert!(Record::decode(&third).is_none());
+        // The 80-byte version is refused rather than misread.
         let mut previous = [0; 80];
         previous[..8].copy_from_slice(b"NWSTART2");
         previous[16] = 1;
@@ -1017,7 +1035,7 @@ mod tests {
             providers: false,
             attribute_gate: AttributeGate::NotEvaluated,
             weak_gate: WeakGate::NotEvaluated,
-            counts: [2, 1024, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            counts: [2, 1024, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
         };
         record_summary(&mut record, summary);
         assert_eq!(

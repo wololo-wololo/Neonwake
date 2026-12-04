@@ -84,12 +84,13 @@ own rules. Proven-absent rows are not unresolved.
 
 ## Startup record
 
-`startup-check` now emits a 112-byte `NWSTART3` record ([STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md))
-with `attribute_gate`, `admitted_attribute_records`, `weak_gate`,
-`weak_bound_records`, `weak_absent_records` and `weak_blocked_records`, evaluated
-from the same classifiers before, and independently of, the dependency gate. The
-weak gate reports a strict-plan refusal or an inadmissible absent-weak use as a
-typed code instead of zero counts ([acceptance audit](ATTRIBUTE_WEAK_ACCEPTANCE.md)).
+`startup-check` emits the 120-byte `NWSTART4` record ([STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md),
+[support imports](SUPPORT_IMPORTS.md)) with `attribute_gate`,
+`admitted_attribute_records`, `weak_gate`, `weak_bound_records`,
+`weak_absent_records` and `weak_blocked_records`, evaluated from the same
+classifiers before, and independently of, the dependency gate. The weak gate
+reports a strict-plan refusal or an inadmissible absent-weak use as a typed
+code instead of zero counts ([acceptance audit](ATTRIBUTE_WEAK_ACCEPTANCE.md)).
 
 ## Costs
 

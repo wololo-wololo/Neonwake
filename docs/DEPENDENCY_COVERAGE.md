@@ -121,10 +121,12 @@ guest-needed <soname> <module> <version>
   `DirectMapTyped`, `FlexibleMap`, `FlexibleMapNamed`, `MemoryUnmap`,
   `MemoryProtect`, `MemoryTypeProtect`, `VirtualQuery`, the 20 offline
   network services ([offline network services](NETWORK_SERVICES.md#services),
-  `Service::NETWORK`), and the save-data memory family
+  `Service::NETWORK`), the save-data memory family
   ([content and save services](CONTENT_SAVE_SERVICES.md#services),
-  `Service::SAVE_DATA`): `SaveDataInitialize`, `SaveDataTerminate`,
-  `SaveDataMemorySetup`, `SaveDataMemoryGet`, `SaveDataMemorySet`. Matching
+  `Service::SAVE_DATA`: `SaveDataInitialize`, `SaveDataTerminate`,
+  `SaveDataMemorySetup`, `SaveDataMemoryGet`, `SaveDataMemorySet`), and the 15
+  support services ([support imports](SUPPORT_IMPORTS.md#services),
+  `Service::SUPPORT`). Matching
   is exact and case-sensitive.
 - Versions are `0x` followed by one to four hexadecimal digits (`0x102`).
 - A NID is exactly 11 identity-alphabet bytes (`is_nid`).

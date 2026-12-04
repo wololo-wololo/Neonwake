@@ -64,7 +64,7 @@ reported by the link as `services-refused`.
 
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-112-byte `NWSTART3` record with checked codes, a provider flag matching the request,
+120-byte `NWSTART4` record with checked codes, a provider flag matching the request,
 an attribute gate code in byte 11, a weak gate code in byte 15 (previously
 reserved zero) and bounded, mutually consistent counts (for example,
 uncovered records never exceed missing ones, preflight weak rows never exceed the
@@ -85,10 +85,12 @@ providers before coverage), `raw_attribute_records`, `unresolved_weak_records`,
 `uncovered_dependency_records` (missing-provider records the catalog does not
 supply), `unresolved_symbol_requirements` (undefined, non-null requirements with
 no exact guest candidate and no catalog provider, including weak and unsupported
-rows) and `catalog_bound_symbol_requirements`. The last three use the link's own
-coverage and service-binding rules. Without a manifest, or when the catalog refuses
+rows), `catalog_bound_symbol_requirements` and
+`support_bound_symbol_requirements` (the catalog-bound requirements whose provider
+is a [support service](SUPPORT_IMPORTS.md), never more than the catalog-bound
+ones). The last four use the link's own coverage and service-binding rules. Without a manifest, or when the catalog refuses
 the guest set as a conflict, no coverage applies: uncovered equals missing and no
-symbol is catalog-bound. Counts stay zero for a phase that was not reached.
+symbol is catalog- or support-bound. Counts stay zero for a phase that was not reached.
 
 The [attribute and weak policy](ATTRIBUTE_WEAK_POLICY.md) is reported from the
 link's own classifiers, independently of the dependency gate: `attribute_gate`

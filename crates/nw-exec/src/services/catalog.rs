@@ -143,10 +143,27 @@ const fn family(service: Service) -> Service {
         // so the family is bound whole in one scope.
         SaveDataInitialize | SaveDataTerminate | SaveDataMemorySetup | SaveDataMemoryGet
         | SaveDataMemorySet => SaveDataInitialize,
+        // Support (#139): no service shares state with another, so each is
+        // its own single-service family.
+        MemCopy => MemCopy,
+        MemFill => MemFill,
+        StrLength => StrLength,
+        StrCompare => StrCompare,
+        StrCompareBounded => StrCompareBounded,
+        StrCopyBounded => StrCopyBounded,
+        StrAppendBounded => StrAppendBounded,
+        StrFind => StrFind,
+        StrToUnsignedLong => StrToUnsignedLong,
+        PureVirtualCall => PureVirtualCall,
+        RandomBytes => RandomBytes,
+        RtcCurrentTick => RtcCurrentTick,
+        RtcCurrentClock => RtcCurrentClock,
+        RtcDateToUnix => RtcDateToUnix,
+        RtcUnixToDate => RtcUnixToDate,
     }
 }
 const TOTAL_SERVICES: usize =
-    Service::ALL.len() + Service::NETWORK.len() + Service::SAVE_DATA.len();
+    Service::ALL.len() + Service::NETWORK.len() + Service::SAVE_DATA.len() + Service::SUPPORT.len();
 /// Whether `list` is dense starting at discriminant `start`, every family's
 /// leader is a member of that same family, and `start + list.len() <= bits`.
 const fn fits_from(list: &[Service], start: usize, bits: u32) -> bool {
@@ -175,12 +192,17 @@ const _: () = assert!(
             &Service::SAVE_DATA,
             Service::ALL.len() + Service::NETWORK.len(),
             Mask::BITS
+        )
+        && fits_from(
+            &Service::SUPPORT,
+            Service::ALL.len() + Service::NETWORK.len() + Service::SAVE_DATA.len(),
+            Mask::BITS
         ),
-    "Service::ALL, Service::NETWORK and Service::SAVE_DATA must be dense in order and fit Mask, \
+    "Service::ALL, Service::NETWORK, Service::SAVE_DATA and Service::SUPPORT must be dense in order and fit Mask, \
      and each family must be named by one of its own members"
 );
 /// The bit of the service at `index`, or `None` unless `index` is in
-/// `Service::ALL`, `Service::NETWORK` or `Service::SAVE_DATA`. `fits` /
+/// `Service::ALL`, `Service::NETWORK`, `Service::SAVE_DATA` or `Service::SUPPORT`. `fits` /
 /// `fits_from` keep them dense,
 /// so a variant left out of both has an index `>= TOTAL_SERVICES`: refusing it
 /// here keeps both the shift below `Mask::BITS` (no wrap onto another
@@ -218,11 +240,17 @@ const COMPLETE: [Mask; TOTAL_SERVICES] = {
         complete[family(s) as usize] |= bit(s).expect("fits");
         k += 1;
     }
+    let mut m = 0;
+    while m < Service::SUPPORT.len() {
+        let s = Service::SUPPORT[m];
+        complete[family(s) as usize] |= bit(s).expect("fits");
+        m += 1;
+    }
     complete
 };
 /// The members of the family led by `f`. O(1). In bounds for every `f` that
-/// is the family of a service `bit` accepted: that service is in `ALL` or
-/// `NETWORK` or `SAVE_DATA`, and the `COMPLETE` build fails to compile if its
+/// is the family of a service `bit` accepted: that service is in `ALL`,
+/// `NETWORK`, `SAVE_DATA` or `SUPPORT`, and the `COMPLETE` build fails to compile if its
 /// leader is not.
 fn complete(f: Service) -> Mask {
     COMPLETE[f as usize]

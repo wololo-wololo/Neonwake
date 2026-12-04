@@ -18,6 +18,7 @@ use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::save_data::SaveMemory;
 use super::save_store::SaveStore;
+use super::support::{self, Entropy};
 use super::sync::{Objects, Step, finished};
 use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
 use super::vm::Vm;
@@ -230,6 +231,38 @@ pub enum Service {
     SaveDataMemoryGet,
     /// `(set record) -> 0`, committing the updated slot durably first.
     SaveDataMemorySet,
+    // Support family (#139, `support.rs`): ISO C byte strings, the C++
+    // pure-virtual handler, random bytes and real-time clock conversions.
+    /// `memcpy(dst, src, n) -> dst`; overlapping ranges copy as `memmove`.
+    MemCopy,
+    /// `memset(dst, c, n) -> dst`.
+    MemFill,
+    /// `strlen(s) -> length`.
+    StrLength,
+    /// `strcmp(a, b) -> difference of the first differing bytes`.
+    StrCompare,
+    /// `strncmp(a, b, n)`, as [`Self::StrCompare`] over at most `n` bytes.
+    StrCompareBounded,
+    /// `strncpy(dst, src, n) -> dst`, padding with NULs to `n` bytes.
+    StrCopyBounded,
+    /// `strncat(dst, src, n) -> dst`.
+    StrAppendBounded,
+    /// `strstr(haystack, needle) -> match address or 0`.
+    StrFind,
+    /// `strtoul(s, end out or 0, base) -> value`; ERANGE in errno on overflow.
+    StrToUnsignedLong,
+    /// `__cxa_pure_virtual()`: never returns; the session stops.
+    PureVirtualCall,
+    /// `(buffer, size <= 64) -> 0`, filled from the installed entropy source.
+    RandomBytes,
+    /// `(tick out) -> 0`: microseconds since 0001-01-01, UTC.
+    RtcCurrentTick,
+    /// `(date out, zone minutes) -> 0`: the current date at a UTC offset.
+    RtcCurrentClock,
+    /// `(date, seconds out) -> 0 or a date error`: date to Unix seconds.
+    RtcDateToUnix,
+    /// `(date out, seconds) -> 0`: Unix seconds to a date.
+    RtcUnixToDate,
 }
 
 const I32: Arg = Arg::Int {
@@ -407,13 +440,33 @@ impl Service {
         Self::SaveDataMemorySet,
     ];
 
-    /// Every service: [`Self::ALL`], [`Self::NETWORK`], then
-    /// [`Self::SAVE_DATA`].
+    /// The support family (#139), kept apart like [`Self::NETWORK`].
+    pub const SUPPORT: [Self; 15] = [
+        Self::MemCopy,
+        Self::MemFill,
+        Self::StrLength,
+        Self::StrCompare,
+        Self::StrCompareBounded,
+        Self::StrCopyBounded,
+        Self::StrAppendBounded,
+        Self::StrFind,
+        Self::StrToUnsignedLong,
+        Self::PureVirtualCall,
+        Self::RandomBytes,
+        Self::RtcCurrentTick,
+        Self::RtcCurrentClock,
+        Self::RtcDateToUnix,
+        Self::RtcUnixToDate,
+    ];
+
+    /// Every service: [`Self::ALL`], [`Self::NETWORK`], [`Self::SAVE_DATA`],
+    /// then [`Self::SUPPORT`].
     pub fn each() -> impl Iterator<Item = Self> {
         Self::ALL
             .into_iter()
             .chain(Self::NETWORK)
             .chain(Self::SAVE_DATA)
+            .chain(Self::SUPPORT)
     }
 
     /// The authored file service a POSIX-convention file service runs, or
@@ -525,9 +578,24 @@ impl Service {
             Self::SaveDataMemorySetup => "SaveDataMemorySetup",
             Self::SaveDataMemoryGet => "SaveDataMemoryGet",
             Self::SaveDataMemorySet => "SaveDataMemorySet",
+            Self::MemCopy => "MemCopy",
+            Self::MemFill => "MemFill",
+            Self::StrLength => "StrLength",
+            Self::StrCompare => "StrCompare",
+            Self::StrCompareBounded => "StrCompareBounded",
+            Self::StrCopyBounded => "StrCopyBounded",
+            Self::StrAppendBounded => "StrAppendBounded",
+            Self::StrFind => "StrFind",
+            Self::StrToUnsignedLong => "StrToUnsignedLong",
+            Self::PureVirtualCall => "PureVirtualCall",
+            Self::RandomBytes => "RandomBytes",
+            Self::RtcCurrentTick => "RtcCurrentTick",
+            Self::RtcCurrentClock => "RtcCurrentClock",
+            Self::RtcDateToUnix => "RtcDateToUnix",
+            Self::RtcUnixToDate => "RtcUnixToDate",
         }
     }
-    /// The service with exactly this stable name. O(|ALL| + |NETWORK| + |SAVE_DATA|) bounded
+    /// The service with exactly this stable name. O(|ALL| + |NETWORK| + |SAVE_DATA| + |SUPPORT|) bounded
     /// comparisons.
     pub fn from_name(name: &[u8]) -> Option<Self> {
         Self::each().find(|s| s.name().as_bytes() == name)
@@ -634,6 +702,22 @@ impl Service {
             }
             Self::SaveDataTerminate => signature(&[], STATUS),
             Self::SaveDataMemorySetup => signature(&[U64, U64], STATUS),
+            // Support (#139): plain integers, so decoding never faults and
+            // each provider checks and copies its own pointers.
+            Self::MemCopy | Self::StrCopyBounded | Self::StrAppendBounded => {
+                signature(&[U64, U64, U64], WORD)
+            }
+            Self::MemFill => signature(&[U64, I32, U64], WORD),
+            Self::StrLength => signature(&[U64], WORD),
+            Self::StrCompare => signature(&[U64, U64], STATUS),
+            Self::StrCompareBounded => signature(&[U64, U64, U64], STATUS),
+            Self::StrFind => signature(&[U64, U64], WORD),
+            Self::StrToUnsignedLong => signature(&[U64, U64, I32], WORD),
+            Self::PureVirtualCall => signature(&[], Ret::Void),
+            Self::RandomBytes | Self::RtcDateToUnix => signature(&[U64, U64], STATUS),
+            Self::RtcCurrentTick => signature(&[U64], STATUS),
+            Self::RtcCurrentClock => signature(&[U64, I32], STATUS),
+            Self::RtcUnixToDate => signature(&[U64, I64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -723,6 +807,8 @@ pub struct Dispatcher {
     /// Save-data memory slots (#135); no store until
     /// [`Dispatcher::install_save_store`].
     save_data: SaveMemory,
+    /// The random-bytes source (#139); none until [`Self::install_entropy`].
+    entropy: Option<Box<dyn Entropy>>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -831,6 +917,7 @@ impl Dispatcher {
             vm: None,
             network: Network::new(),
             save_data: SaveMemory::new(),
+            entropy: None,
         })
     }
 
@@ -872,6 +959,18 @@ impl Dispatcher {
         }
         let audio = Audio::new(sink, depth, self.owner.clone()).ok_or(DispatchError::Allocation)?;
         self.audio = Some(audio);
+        Ok(())
+    }
+
+    /// Installs the host entropy source `RandomBytes` fills from (#139).
+    /// Without one, a random-bytes call stops the session
+    /// (`UnsupportedProfile`); it never answers with invented bytes. A
+    /// second install replaces nothing and is `Duplicate(0)`.
+    pub fn install_entropy(&mut self, entropy: Box<dyn Entropy>) -> Result<(), DispatchError> {
+        if self.entropy.is_some() {
+            return Err(DispatchError::Duplicate(0));
+        }
+        self.entropy = Some(entropy);
         Ok(())
     }
 
@@ -1372,6 +1471,8 @@ impl Dispatcher {
                     self.modules.image(Image::StopUnload),
                 ));
             }
+            // Itanium C++ ABI: it never returns. No argument is read.
+            Service::PureVirtualCall => return Err(Error::PureVirtualCall),
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock
                 // before taking the pool lock (thread admission takes pool first).
@@ -1762,6 +1863,39 @@ impl Dispatcher {
                 let code = self.save_data.call(access, service, &args)?;
                 Ok(Ok(u64::from(code)))
             }
+            // A raw C value; only strtoul touches errno, and only on overflow.
+            Service::MemCopy
+            | Service::MemFill
+            | Service::StrLength
+            | Service::StrCompare
+            | Service::StrCompareBounded
+            | Service::StrCopyBounded
+            | Service::StrAppendBounded
+            | Service::StrFind
+            | Service::StrToUnsignedLong => {
+                // Only strtoul writes errno, so only it needs the word.
+                let errno = match service {
+                    Service::StrToUnsignedLong => Some(self.sync.threads.errno(participant)?),
+                    _ => None,
+                };
+                Ok(Ok(support::crt(access, service, &args, errno)?))
+            }
+            Service::RandomBytes
+            | Service::RtcCurrentTick
+            | Service::RtcCurrentClock
+            | Service::RtcDateToUnix
+            | Service::RtcUnixToDate => {
+                let code = support::console(
+                    access,
+                    service,
+                    &args,
+                    &self.sync.clock,
+                    self.entropy.as_deref_mut(),
+                )?;
+                Ok(Ok(u64::from(code)))
+            }
+            // Answered before decoding in `serve`.
+            Service::PureVirtualCall => Err(Error::Host),
         }
     }
 

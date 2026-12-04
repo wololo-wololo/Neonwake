@@ -21,6 +21,7 @@ pub mod save_data;
 pub mod save_store;
 mod session;
 mod signature;
+pub mod support;
 pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
