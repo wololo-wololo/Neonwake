@@ -7,8 +7,8 @@ evidence. Public wording is "the target title".
 
 ## Starting point
 
-On main `cc79ac10` the real three-input `startup-check` (main plus two
-companions, with or without a private provider manifest) completes its worker
+On main `cc79ac10` the real `startup-check` of the supplied target-title inputs
+(with or without a private provider manifest) completes its worker
 protocol and stops at phase `link`, reason `missing-dependency`, with zero guest
 instructions. Main already contains every component the startup path needs
 except dependency closure:

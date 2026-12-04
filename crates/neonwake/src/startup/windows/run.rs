@@ -329,6 +329,8 @@ impl Record {
             && c[9] <= c[14].saturating_add(c[6]).saturating_add(1)
             && c[4] <= c[3]
             && c[7] <= c[6]
+            // Completed initialization ran every loader-owned call.
+            && (!initialized || c[7] == c[6])
             && c[3] <= MAX_DEFERRED_ENTRIES
             && (self.class != Class::DeferredImport || self.phase == "import")
             && self.options & !DELEGATE_PREINIT == 0
@@ -1078,11 +1080,15 @@ fn classify(
                 cause => cause.to_string(),
             };
             let execution = failure.execution.map(|g| g.failure);
+            // An admission-phase precheck fetched nothing; it is not a reached
+            // instruction (startup admission already checks the entry).
             record.flags |= progress(
                 record.counts[7],
                 initialized,
                 matches!(failure.cause, StartupError::Execution(_)),
-                execution.map(|f| f.steps),
+                execution
+                    .filter(|f| f.phase != Phase::Admission)
+                    .map(|f| f.steps),
             );
             if let Some(f) = execution {
                 record.phase = phase_label(f.phase).into();
@@ -1137,7 +1143,7 @@ mod tests {
         record.code = "missing-import".into();
         record.phase = "import".into();
         record.flags |= FIRST_REACHED | FIRST_RETIRED | INITIALIZED | ENTRY_STARTED;
-        record.counts[1..14].copy_from_slice(&[1024, 2, 3, 2, 1, 4, 3, 10, 12, 3, 64, 1, 1]);
+        record.counts[1..14].copy_from_slice(&[1024, 2, 3, 2, 1, 4, 4, 10, 12, 3, 64, 1, 1]);
         record.private = [0, 16, 0, 32, 0, 5];
         record.identity = "AAAAAAAAAAA:libX:libX".into();
         record
@@ -1231,6 +1237,7 @@ mod tests {
         // Completed calls never exceed planned calls; a deferred import stops in
         // the import phase; deferred entries stay within the loader cap.
         cases.push(mutate(&|r| r.counts[7] = r.counts[6] + 1));
+        cases.push(mutate(&|r| r.counts[7] = r.counts[6] - 1));
         cases.push(mutate(&|r| r.phase = "instruction".into()));
         cases.push(mutate(&|r| r.counts[3] = MAX_DEFERRED_ENTRIES + 1));
         cases.push(mutate(&|r| r.identity = "a b".into()));
