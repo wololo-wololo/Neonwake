@@ -132,6 +132,7 @@ name = "nw-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "nw-gpu",
  "nw-memory",
  "nw-shader",
  "windows-sys",

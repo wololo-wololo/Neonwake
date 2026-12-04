@@ -15,6 +15,7 @@ mod present;
 pub mod residency;
 pub mod schedule;
 mod schedule_driver;
+pub mod submission;
 
 use std::ffi::CStr;
 use std::fmt;

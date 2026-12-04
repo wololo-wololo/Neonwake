@@ -1,13 +1,21 @@
 //! Vulkan-only boundary for the safe scheduler. All child resources are retained
 //! by Gpu, including during partial construction and unknown completion.
-use crate::schedule::{Access, Driver, Error, Operation, Plan, Slice, SubmitError, WordOp};
+use crate::schedule::{
+    Access, Driver, Error, GuestGroups, Operation, Plan, Slice, SubmitError, WordOp,
+};
 use crate::{
-    Context,
-    check::{ComputePipeline, compute_pipeline, record_dispatch, triangle_pipeline},
+    Context, Profile,
+    check::{
+        Bound, ComputePipeline, compute_pipeline, record_dispatch, record_dispatch_ranges,
+        triangle_pipeline,
+    },
     gpu::{Buffer, Features, Gpu},
     messages::Messages,
 };
 use ash::vk;
+use nw_shader::module_cache::Lowered;
+use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface};
+use std::collections::HashMap;
 use std::sync::Arc;
 use vk::{
     AccessFlags2 as Flags, BufferUsageFlags as Usage, MemoryPropertyFlags as Memory,
@@ -33,6 +41,10 @@ pub(crate) struct Vulkan {
     next_batch: u64,
     messages: Messages,
     max_difference: u64,
+    profile: Profile,
+    limits: vk::PhysicalDeviceLimits,
+    // The optional guest-wave features enabled on the device.
+    features: Features,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -47,8 +59,21 @@ pub(crate) struct Batch {
     commands: Vec<vk::CommandBuffer>,
     // One per group; `None` for a group without output.
     readbacks: Vec<Option<Buffer>>,
-    // Each guard's result readback, and whether it is a residency walk's.
-    guards: Vec<(Buffer, bool)>,
+    // Each guard's result readback, and whose guard it is.
+    guards: Vec<(Buffer, Guard)>,
+    // Each guest launch's host-visible control buffer, holding its status.
+    statuses: Vec<Buffer>,
+    // Guest modules, retained until the batch retires.
+    _modules: Vec<Arc<Lowered>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    /// Invalid arguments are a failed run.
+    Plain,
+    Residency,
+    /// Invalid arguments are the guest's request: a rejected outcome.
+    Guest,
 }
 
 impl Vulkan {
@@ -63,6 +88,13 @@ impl Vulkan {
     }
     pub fn messages(&self) -> Vec<String> {
         self.messages.snapshot()
+    }
+    pub fn device_waves(&self) -> nw_shader::wave::DeviceWaves {
+        self.profile
+            .details
+            .as_ref()
+            .map(|d| d.waves())
+            .unwrap_or_default()
     }
     pub fn new(index: usize) -> Result<Self, Error> {
         let context = Context::new(true, false)?;
@@ -85,9 +117,36 @@ impl Vulkan {
                 .get_physical_device_properties2(physical, &mut properties)
         };
         let messages = context.messages();
-        // SAFETY: profile checks every enabled feature; family supports graphics
+        // SAFETY: same enumerated device.
+        let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+        // Guest programs need these where the device has them; a module that
+        // needs a missing one is refused when it is recorded.
+        let feature = |name| {
+            profile
+                .details
+                .as_ref()
+                .is_some_and(|d| crate::guest::has_feature(d, name))
+        };
+        let features = Features {
+            subgroup_size_control: feature("subgroupSizeControl"),
+            compute_full_subgroups: feature("computeFullSubgroups"),
+            shader_int64: feature("shaderInt64"),
+            zero_initialize_workgroup_memory: feature("shaderZeroInitializeWorkgroupMemory"),
+            maximal_reconvergence: feature("shaderMaximalReconvergence"),
+            ..Features::default()
+        };
+        let reconvergence = [ash::khr::shader_maximal_reconvergence::NAME];
+        let extensions: &[&std::ffi::CStr] = if features.maximal_reconvergence {
+            &reconvergence
+        } else {
+            &[]
+        };
+        // SAFETY: profile checks every enabled feature, and each optional
+        // feature above is one the profile reports supported; the maximal
+        // reconvergence extension is passed exactly when its feature is
+        // requested, and needs no instance extension. Family supports graphics
         // and compute and belongs to the physical device from this context.
-        let mut gpu = unsafe { Gpu::new(context, physical, family, &[], Features::default()) }?;
+        let mut gpu = unsafe { Gpu::new(context, physical, family, extensions, features) }?;
         // SAFETY: the three authored compute shaders were built for Vulkan 1.3
         // and validated with `spirv-val`, use only the `Shader` capability, and
         // declare `main` with a literal workgroup of 64 or 1 invocations. The
@@ -135,6 +194,9 @@ impl Vulkan {
             next_batch: 1,
             messages,
             max_difference: timeline.max_timeline_semaphore_value_difference,
+            profile,
+            limits,
+            features,
         })
     }
     fn check(&self) -> Result<(), Error> {
@@ -209,6 +271,10 @@ impl Vulkan {
         unsafe { end(&mut self.gpu, upload) }?;
         commands.push(upload);
         let mut guards = Vec::new();
+        let mut statuses = Vec::new();
+        let mut modules: Vec<Arc<Lowered>> = Vec::new();
+        // One pipeline per distinct module of this batch, retired with it.
+        let mut pipelines: HashMap<*const Lowered, (ComputePipeline, u32)> = HashMap::new();
         for (i, &op) in plan.operations().iter().enumerate() {
             let cmd = self.gpu.begin()?;
             for d in &plan.barriers()[i] {
@@ -326,7 +392,7 @@ impl Vulkan {
                     // distinct new 20-byte buffers, and the barrier above orders
                     // the shader's writes before this transfer read.
                     unsafe { copy(&mut self.gpu, cmd, checked, 0, error_readback, 0, 20) };
-                    guards.push((error_readback, true));
+                    guards.push((error_readback, Guard::Residency));
                 }
                 Operation::Fill { target, value } => {
                     let t = plan.slices()[target];
@@ -389,7 +455,9 @@ impl Vulkan {
                         // SAFETY: `cmd` came from `begin` and records outside
                         // rendering; `buffers` holds this plan's local buffers,
                         // and the barriers above order writes to the arguments.
-                        Some(unsafe { self.guard(plan, &buffers, a, cmd, (true, 3), &mut guards) }?)
+                        Some(unsafe {
+                            self.guard(plan, &buffers, a, cmd, (1, 3, Guard::Plain), &mut guards)
+                        }?)
                     } else {
                         None
                     };
@@ -418,13 +486,158 @@ impl Vulkan {
                             &buffers,
                             arguments,
                             cmd,
-                            (false, s.len.div_ceil(256) as u32),
+                            (0, s.len.div_ceil(256) as u32, Guard::Plain),
                             &mut guards,
                         )
                     }?;
                     // SAFETY: as for `Word`. `guard` returned the INDIRECT_BUFFER
                     // checked for this slice, and made it visible to indirect reads.
                     unsafe { self.words(cmd, buffers[s.group], s, (0, 0), Some(args)) }?;
+                }
+                Operation::Guest { launch } => {
+                    let l = plan.guest().launches.get(launch).ok_or(Error::Invalid)?;
+                    let interface = l.module.module.interface();
+                    let key = Arc::as_ptr(&l.module);
+                    let (pipeline, _) = match pipelines.get(&key) {
+                        Some(&p) => p,
+                        None => {
+                            let subgroup = self.guest_subgroup(interface)?;
+                            // SAFETY: as `guest::run`'s pipeline: `guest_subgroup`
+                            // found the device supports the module at
+                            // `subgroup` (the lowering's required size) with
+                            // every feature it uses enabled on this device. A
+                            // compute `Module` declares exactly `1 + buffers`
+                            // storage buffers at set 0, no push constants, and
+                            // the host workgroup `[subgroup, waves, 1]` that
+                            // `check_support` found within the compute limits.
+                            let p = unsafe {
+                                compute_pipeline(
+                                    &mut self.gpu,
+                                    &l.module.module.bytes(),
+                                    FIRST_BUFFER_BINDING + interface.buffers,
+                                    0,
+                                    Some(subgroup),
+                                )
+                            }?;
+                            pipelines.insert(key, (p, subgroup));
+                            modules.push(l.module.clone());
+                            (p, subgroup)
+                        }
+                    };
+                    let bytes: Vec<u8> = l.control.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    // SAFETY: nonempty (the status word), one storage usage.
+                    let control = unsafe {
+                        self.gpu
+                            .buffer(bytes.len(), Usage::STORAGE_BUFFER, Memory::HOST_VISIBLE)
+                    }?;
+                    // SAFETY: new unmapped host-visible buffer of exactly this
+                    // length; submission makes the host write visible.
+                    unsafe { self.gpu.upload(control, &bytes) }?;
+                    let align = self.limits.min_storage_buffer_offset_alignment.max(4);
+                    let mut bound = Vec::with_capacity(1 + l.buffers.len());
+                    bound.push(Bound::whole(control));
+                    for &b in &l.buffers {
+                        let s = plan.slices()[b];
+                        // A V# base is element 0 of its binding, so the
+                        // binding can't start below it: refuse what the
+                        // device can't bind exactly.
+                        if !(s.offset as u64).is_multiple_of(align) || s.len > 1 << 27 {
+                            return Err(Error::Unsupported);
+                        }
+                        bound.push(Bound {
+                            buffer: buffers[s.group],
+                            offset: s.offset as u64,
+                            range: s.len as u64,
+                        });
+                    }
+                    let (indirect, groups) = match l.groups {
+                        GuestGroups::Direct(g) => (None, g),
+                        GuestGroups::Indirect(a) => {
+                            // SAFETY: `guard` requires (1) `cmd` from
+                            // `self.gpu.begin()`, recording outside rendering:
+                            // it came from `begin` for this operation and
+                            // only barriers were recorded since; (2) `buffers`
+                            // holding this plan's local buffers: it is the
+                            // list `record` made for `plan`; (3) earlier writes
+                            // to slice `a`
+                            // synchronized with compute storage reads:
+                            // `accesses` gives this launch an `IndirectRead`
+                            // of `a`, whose scope includes COMPUTE_SHADER /
+                            // SHADER_STORAGE_READ, and `plan.barriers[i]`,
+                            // recorded above, orders every earlier write of
+                            // `a` before it. `validate_operations` made `a` a
+                            // 12-byte slice, the three words mode 2 reads.
+                            let checked = unsafe {
+                                self.guard(
+                                    plan,
+                                    &buffers,
+                                    a,
+                                    cmd,
+                                    (2, 65_535, Guard::Guest),
+                                    &mut guards,
+                                )
+                            }?;
+                            (Some((checked, 0)), [0; 3])
+                        }
+                    };
+                    // SAFETY: `cmd` records outside rendering. The pipeline has
+                    // `1 + buffers` bindings and no push constants, matching
+                    // `bound`. Each range is a STORAGE_BUFFER range inside its
+                    // local buffer (admission bounds slices), aligned to the
+                    // device's minimum and at most 2^27 bytes, checked above.
+                    // The module checks every buffer index against
+                    // `OpArrayLength` and reads control words below
+                    // `control_words()`, which validation checked against the
+                    // control length. Direct groups were checked to be at most
+                    // 65535; an indirect command comes from `guard`, which
+                    // bounds each axis to 65535 or zero work, at offset 0 of a
+                    // 20-byte INDIRECT_BUFFER, made visible by its barrier.
+                    // The plan's barriers above order earlier accesses to
+                    // these bindings with compute reads and writes.
+                    unsafe {
+                        record_dispatch_ranges(
+                            &mut self.gpu,
+                            cmd,
+                            pipeline,
+                            &bound,
+                            &[],
+                            indirect,
+                            groups,
+                        )
+                    }?;
+                    // SAFETY: recording outside rendering; fixed stages.
+                    unsafe {
+                        self.gpu.barrier(
+                            cmd,
+                            (Stage::COMPUTE_SHADER, Flags::SHADER_STORAGE_WRITE),
+                            (Stage::HOST, Flags::HOST_READ),
+                        )
+                    };
+                    statuses.push(control);
+                }
+                Operation::Write { target, data } => {
+                    let s = plan.slices()[target];
+                    let words = plan.guest().writes.get(data).ok_or(Error::Invalid)?;
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    for (k, chunk) in bytes.chunks(65_536).enumerate() {
+                        // SAFETY: `vkCmdUpdateBuffer` needs a recording command
+                        // buffer outside rendering, exclusive pool access
+                        // (`&mut Gpu`), a live TRANSFER_DST buffer, and a
+                        // 4-aligned offset and nonzero size of at most 65536,
+                        // a multiple of 4, inside the buffer. Admission gives a
+                        // word-aligned slice of exactly these bytes inside its
+                        // local buffer, which has TRANSFER_DST usage; chunks
+                        // are nonempty multiples of 4. The plan's barriers
+                        // order earlier accesses with transfer writes.
+                        unsafe {
+                            self.gpu.device().cmd_update_buffer(
+                                cmd,
+                                buffers[s.group].handle,
+                                (s.offset + k * 65_536) as u64,
+                                chunk,
+                            )
+                        };
+                    }
                 }
             }
             // SAFETY: `cmd` came from `begin`. Every helper above that renders
@@ -472,13 +685,31 @@ impl Vulkan {
             commands,
             readbacks,
             guards,
+            statuses,
+            _modules: modules,
         })
+    }
+    /// The subgroup size a guest module's pipeline requires, after checking
+    /// that the device runs it with the features enabled here.
+    fn guest_subgroup(&self, interface: &Interface) -> Result<u32, Error> {
+        let f = self.features;
+        if !f.subgroup_size_control
+            || !f.compute_full_subgroups
+            || !f.maximal_reconvergence
+            || (interface.int64 && !f.shader_int64)
+            || (interface.lds_bytes > 0 && !f.zero_initialize_workgroup_memory)
+        {
+            return Err(Error::Unsupported);
+        }
+        crate::guest::check_support(&self.profile, &self.limits, interface)
+            .map_err(|_| Error::Unsupported)
     }
     /// Records `guard.comp`, which checks the indirect arguments in slice
     /// `binding` and writes them, or zero work, to a new buffer that it returns.
-    /// `mode` is (draw, limit): a draw is checked against the three fetched
-    /// vertices, a dispatch against `limit` groups. The five result words are
-    /// also copied to a readback added to `guards`.
+    /// `mode` is (kind, limit, guard): kind 1 is a draw, checked against the
+    /// three fetched vertices; kind 0 a one-axis dispatch of at most `limit`
+    /// groups; kind 2 a guest dispatch with at most `limit` groups per axis.
+    /// The five result words are also copied to a readback added to `guards`.
     ///
     /// # Safety
     ///
@@ -496,10 +727,10 @@ impl Vulkan {
         buffers: &[Buffer],
         binding: usize,
         cmd: vk::CommandBuffer,
-        mode: (bool, u32),
-        guards: &mut Vec<(Buffer, bool)>,
+        mode: (u32, u32, Guard),
+        guards: &mut Vec<(Buffer, Guard)>,
     ) -> Result<Buffer, Error> {
-        let (draw, limit) = mode;
+        let (kind, limit, guard) = mode;
         let s = plan.slices()[binding];
         // SAFETY: new bounded mandatory-usage buffers, five u32 words each.
         let (checked, readback) = unsafe {
@@ -526,7 +757,7 @@ impl Vulkan {
                 cmd,
                 self.guard,
                 &[buffers[s.group], checked],
-                &[s.offset as u32 / 4, limit, u32::from(draw)],
+                &[s.offset as u32 / 4, limit, kind],
                 None,
                 1,
             )
@@ -548,7 +779,7 @@ impl Vulkan {
         // new 20-byte buffers. The barrier above orders the guard's writes
         // before this transfer read.
         unsafe { copy(&mut self.gpu, cmd, checked, 0, readback, 0, 20) };
-        guards.push((readback, false));
+        guards.push((readback, guard));
         Ok(checked)
     }
     /// Records `schedule.comp` on the words of slice `s` of `buffer`, with the
@@ -663,11 +894,11 @@ impl Driver for Vulkan {
     fn readback(&mut self, batch: &mut Batch) -> Result<Vec<Vec<u8>>, Error> {
         self.complete_batch(batch, false)?;
         self.check()?;
-        for &(guard, residency) in &batch.guards {
+        for &(guard, kind) in &batch.guards {
             // SAFETY: Core observed the batch's final ALL_COMMANDS signal; all
             // 20 bytes were initialized, copied and made available to HOST.
             let bytes = unsafe { self.gpu.download(guard) }?;
-            if residency {
+            if kind == Guard::Residency {
                 match u32::from_le_bytes(bytes[16..20].try_into().map_err(|_| Error::Invalid)?) {
                     0 => {}
                     1 => return Err(Error::InvalidGuestAddress),
@@ -680,7 +911,26 @@ impl Driver for Vulkan {
                 }
             }
             if bytes[16..20] != [0; 4] {
-                return Err(Error::Invalid);
+                return Err(if kind == Guard::Guest {
+                    Error::GuestGroups
+                } else {
+                    Error::Invalid
+                });
+            }
+        }
+        for &control in &batch.statuses {
+            // SAFETY: the same completion proof; the upload initialized the
+            // buffer, and the launch's barrier made its writes available to
+            // HOST before the batch's final signal.
+            let bytes = unsafe { self.gpu.download(control) }?;
+            let word = Interface::STATUS_WORD as usize * 4;
+            let status = bytes
+                .get(word..word + 4)
+                .and_then(|w| w.first_chunk::<4>())
+                .map(|w| u32::from_le_bytes(*w))
+                .ok_or(Error::Invalid)?;
+            if status != 0 {
+                return Err(Error::GuestStatus(status));
             }
         }
         batch
@@ -721,6 +971,7 @@ fn scope(access: Access) -> (Stage, Flags) {
             Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,
         ),
         Access::VertexRead => (Stage::VERTEX_ATTRIBUTE_INPUT, Flags::VERTEX_ATTRIBUTE_READ),
+        Access::UpdateWrite => (Stage::ALL_TRANSFER, Flags::TRANSFER_WRITE),
         Access::IndirectRead => (
             Stage::COMPUTE_SHADER | Stage::DRAW_INDIRECT,
             Flags::SHADER_STORAGE_READ | Flags::INDIRECT_COMMAND_READ,
