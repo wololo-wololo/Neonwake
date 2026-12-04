@@ -629,12 +629,19 @@ fn authorization_requests_never_produce_a_code_or_token() {
             g.call(Service::NpAuthRequestAbort, &[aborted]),
         ]);
         let p = g.param(auth::CODE_PARAM_SIZE, 1, &[ROM, ROM]);
+        let neg = (-1i64) as u64;
         r.extend([
-            g.call(Service::NpAuthCodeGet, &[aborted, p, OUT, 0]),
+            g.call(Service::NpAuthCodeGet, &[code_id, p, 0, out]),
+            g.call(Service::NpAuthCodeGet, &[code_id, p, out, 0]),
+            g.call(Service::NpAuthCodeGet, &[neg, p, out, out]),
+            g.call(Service::NpAuthRequestPoll, &[neg, OUT]),
+            g.call(Service::NpAuthRequestPoll, &[aborted, OUT]),
+            g.call(Service::NpAuthCodeGet, &[aborted, p, OUT, OUT]),
             g.call(Service::NpAuthRequestAbort, &[0]),
             g.call(Service::NpAuthRequestAbort, &[(-5i64) as u64]),
             g.call(Service::NpAuthRequestAbort, &[unknown]),
             g.call(Service::NpAuthRequestDelete, &[0]),
+            g.call(Service::NpAuthRequestDelete, &[neg]),
             g.call(Service::NpAuthRequestDelete, &[unknown]),
             g.call(Service::NpAuthRequestDelete, &[aborted]),
             g.call(Service::NpAuthRequestDelete, &[aborted]),
@@ -662,7 +669,9 @@ fn authorization_requests_never_produce_a_code_or_token() {
     expected.extend(used(2));
     expected.extend(used(3));
     expected.extend([bad, bad, missing, id, 0, 0, 0]);
-    expected.extend([aborted, bad, bad, missing, bad, missing, 0, missing]);
+    expected.extend([
+        bad, bad, bad, bad, id, aborted, bad, bad, missing, bad, bad, missing, 0, missing,
+    ]);
     assert_eq!(ok(results), expected);
     assert_eq!(polled, [np::SIGNED_OUT, np::SIGNED_OUT]);
     assert!(untouched, "no code, issuer or token bytes are produced");

@@ -49,13 +49,19 @@ pub mod net {
 }
 /// Online-identity results.
 pub mod np {
+    /// A null pointer, negative user id, or invalid request id.
     pub const INVALID_ARGUMENT: u32 = 0x8055_0003;
     /// No online account is signed in.
     pub const SIGNED_OUT: u32 = 0x8055_0006;
+    /// A parameter structure whose size word does not match the expected size.
     pub const INVALID_SIZE: u32 = 0x8055_0011;
+    /// The request was aborted before a data call consumed it.
     pub const ABORTED: u32 = 0x8055_0012;
+    /// Every online-identity request slot is in use.
     pub const REQUEST_MAX: u32 = 0x8055_0013;
+    /// No live online-identity request has this id.
     pub const REQUEST_NOT_FOUND: u32 = 0x8055_0014;
+    /// The request has not been consumed by a data call yet.
     pub const INVALID_ID: u32 = 0x8055_0015;
     /// The only account state offline.
     pub const STATE_SIGNED_OUT: u32 = 1;
@@ -66,14 +72,21 @@ pub mod np {
 }
 /// Authorization results. A signed-out console answers with [`np::SIGNED_OUT`].
 pub mod auth {
+    /// A null pointer, negative user id, or invalid request id.
     pub const INVALID_ARGUMENT: u32 = 0x8055_0301;
+    /// A parameter structure whose size word does not match the expected size.
     pub const INVALID_SIZE: u32 = 0x8055_0302;
+    /// The authorization request was aborted before a data call consumed it.
     pub const ABORTED: u32 = 0x8055_0304;
+    /// Every authorization request slot is in use.
     pub const REQUEST_MAX: u32 = 0x8055_0305;
+    /// No live authorization request has this id.
     pub const REQUEST_NOT_FOUND: u32 = 0x8055_0306;
+    /// The authorization request has not been consumed by a data call yet.
     pub const INVALID_ID: u32 = 0x8055_0307;
     /// The first authorization request id.
     pub const REQUEST_BASE: u32 = 0x1000_0001;
+    /// The size word of an asynchronous authorization request parameter.
     pub const REQUEST_PARAM_SIZE: u64 = 0x18;
     /// `{ size, user id, client id pointer, scope pointer }`.
     pub const CODE_PARAM_SIZE: u64 = 0x20;
@@ -176,7 +189,7 @@ impl<const N: usize> Requests<N> {
                 0
             }
             Some(Request::Aborted) => self.codes.aborted,
-            _ => self.codes.invalid_argument,
+            Some(Request::Done(_)) | None => self.codes.invalid_argument,
         }
     }
     /// 0 (finished) with the result written for a used request; INVALID_ID
@@ -197,7 +210,7 @@ impl<const N: usize> Requests<N> {
                 access.write(GuestVa(result), &code.to_le_bytes())?;
                 Ok(0)
             }
-            _ => Ok(self.codes.invalid_id),
+            Some(Request::Ready | Request::Aborted) | None => Ok(self.codes.invalid_id),
         }
     }
     /// Marks an unused request aborted; a used one keeps its result.
@@ -394,11 +407,13 @@ impl Network {
             }
             NpAuthCodeGet | NpAuthIdTokenGet => {
                 let (id, param, output) = (int(args, 0)?, address(args, 1)?, address(args, 2)?);
+                let null_output =
+                    output == 0 || (service == NpAuthCodeGet && address(args, 3)? == 0);
                 let size = match service {
                     NpAuthCodeGet => auth::CODE_PARAM_SIZE,
                     _ => auth::TOKEN_PARAM_SIZE,
                 };
-                if param == 0 || output == 0 {
+                if param == 0 || null_output {
                     auth::INVALID_ARGUMENT
                 } else if word(access, param)? != size {
                     auth::INVALID_SIZE
