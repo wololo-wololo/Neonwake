@@ -478,12 +478,15 @@ impl Executor {
     /// earlier command has published and before any later one runs; its
     /// error stops the submission there.
     ///
-    /// For C commands, V register values, B bindings per batch and O
-    /// operations: O(V log V + C log V + C log B) host work, O(log M + B)
-    /// for each code range and descriptor word checked against the batch's
-    /// writes (M mappings, B <= `MAX_BINDINGS`), plus each
-    /// program's compilation on a module-cache miss, each batch's
-    /// scheduler admission and each flip's `present`.
+    /// Register planning costs O(V log V + C log V) for C commands and V
+    /// register values. Binding admission costs O(R log B + B log B + O)
+    /// per attempt (at most two), for R range references, B <= 64 unique
+    /// bindings and O <= 256 existing operations, plus O(log M) per range
+    /// resolved among M mappings. Repeated bounded prefix scans can total
+    /// O(O squared) within a batch. Code and descriptor hazard checks cost
+    /// O(log M + B) each. Subgroup/record formation, compilation on cache
+    /// misses, scheduler admission and flip presentation are additional work;
+    /// their bounds are documented in `docs/GPU_SCHEDULING.md`.
     pub fn execute_presenting(
         &mut self,
         scheduler: &mut Scheduler,
