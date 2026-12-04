@@ -266,7 +266,7 @@ pub(crate) unsafe fn record_pass(
             none,
             depth_write,
             Layout::UNDEFINED,
-            Layout::DEPTH_ATTACHMENT_OPTIMAL,
+            Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         ),
     ];
     let to_copy = [
@@ -283,7 +283,7 @@ pub(crate) unsafe fn record_pass(
             depth_aspect,
             depth_write,
             copy_read,
-            Layout::DEPTH_ATTACHMENT_OPTIMAL,
+            Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             Layout::TRANSFER_SRC_OPTIMAL,
         ),
     ];
@@ -299,7 +299,7 @@ pub(crate) unsafe fn record_pass(
         })];
     let depth_attachment = vk::RenderingAttachmentInfo::default()
         .image_view(depth_view)
-        .image_layout(Layout::DEPTH_ATTACHMENT_OPTIMAL)
+        .image_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
         .clear_value(vk::ClearValue {

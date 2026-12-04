@@ -431,10 +431,11 @@ because whether the guest runs the vertex program for the vertices of an
 incomplete triangle is not modelled, and the program can write memory.
 Enforced by `draws_outside_the_modelled_shape_are_refused`.
 
-Cost per draw of W by H pixels: two images and three buffers of
-W·H·(16 + 2) bytes each way, counted in the batch's 8 MiB budget, so a
-target of more than about 230,000 pixels needs a larger budget (a 1080p
-target does not fit yet). The resolve is O(W·H) on the GPU, the host work
+Cost per draw of W by H pixels: a 16-byte-per-pixel color image and a
+2-byte-per-pixel depth image, each copied to a buffer of its size, so
+36·W·H bytes beyond the 4·W·H-byte target. Both count in the batch's
+8 MiB budget, so a target of more than about 210,000 pixels needs a larger
+budget (a 1080p target does not fit yet). The resolve is O(W·H) on the GPU, the host work
 O(1) beyond the dispatch path's.
 
 `tests/draw.rs` (GPU, validation and synchronization validation on) draws an
