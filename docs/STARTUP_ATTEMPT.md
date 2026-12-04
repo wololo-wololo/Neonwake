@@ -7,7 +7,9 @@ neonwake startup-check [--providers <manifest>] [--program-name <argv0>] <main-f
 ```
 
 This command checks how far the supplied files reach in the existing diagnostic
-loader. It does not execute guest instructions. A successful worker protocol is
+loader. It does not execute guest instructions. The separate, explicitly selected
+`startup-run --deferred-stops` diagnostic executes them under deferred stops; see
+[BOUNDED_STARTUP.md](BOUNDED_STARTUP.md). A successful worker protocol is
 distinct from a successful game launch: the public command returns 3 (untested)
 for every completed admission result, including a successfully linked diagnostic
 image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly
@@ -75,9 +77,10 @@ also inside the first 4 GiB slot, and allocated only if one binds.
 
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-128-byte `NWSTART5` record with checked codes, a provider flag matching the request,
+160-byte `NWSTART5` record with checked codes, a provider flag matching the request,
 an attribute gate code in byte 11, program-name/entropy flags in bytes 12–13,
-a weak gate code in byte 15, and bounded, mutually consistent counts (for example,
+an admission preview code in byte 14, a weak gate code in byte 15, and bounded,
+mutually consistent counts (for example,
 uncovered records never exceed missing ones, preflight weak rows never exceed the
 unresolved, catalog-bound and proven-absent rows together, admitted attribute
 records equal raw ones exactly when the gate is `admitted`, and weak bound and
@@ -125,6 +128,16 @@ summary and is reported with every gate, so that record still decodes. A link th
 attribute reports reason `attributes-refused`; one that refuses an absent-weak
 use reports `patches-refused`.
 
+The [startup owner's](STARTUP_OWNERSHIP.md) admission rules are projected onto the
+declared layout before linking, because the real inputs cannot link yet:
+`admission_preview` (`within-profile`, `code-limit`, `split-code`, a
+`parameter-*` refusal or `not-evaluated`), `executable_loads` and `executable_bytes` (initialized bytes of
+executable LOADs), and the main module's `process_parameter_bytes` and
+`relocated_parameter_fields` (both zero when absent or refused). The preview uses
+the default code limits. It is not admission: final views, live permissions,
+relocated values, catalog tokens, pool placement and capacity need a linked image,
+and the diagnostic link here is still closed before any execution gate.
+
 ## Work and memory bounds
 
 For `M` files and `B` total input bytes, input handling is O(M + B) time and
@@ -134,6 +147,9 @@ detection. Plans borrow these buffers. Inspecting counts makes one linear pass
 over the retained module, dependency and symbol records. A manifest adds an
 O(B) read of at most 1 MiB, its parse and catalog construction (see
 [the costs](DEPENDENCY_COVERAGE.md#costs)), and one guest check and summary pass.
+The admission preview reparses each input's headers and reads at most two 64 KiB
+parameter envelopes per module, then makes one pass over LOADs and one
+relocation scan per envelope.
 
 The command inherits the loader's bounded metadata inspection, sorted linkage
 indexes, strict binding and relocation costs; see

@@ -16,7 +16,9 @@ use nw_loader::container::sparse::{ModulePlacement, Role};
 use nw_memory::{GuestVa, Memory};
 
 mod ownership;
-pub use ownership::{DelegatedPreinit, Ownership};
+mod watch;
+pub use ownership::{DelegatedPreinit, Ownership, crt_owned_shared_preinit};
+pub(crate) use watch::SlotWatch;
 
 /// Hard upper bounds, shared with the loader so they cannot drift. A caller's
 /// [`InitCaps`] may be lower, never higher.
@@ -674,7 +676,9 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Runs every remaining initializer, one call at a time.
+    /// Runs every remaining initializer, one call at a time. A delegated
+    /// preinit span is not checked for consumption here; use
+    /// `GuestThread::run_initialized` for that guarantee.
     pub fn run_init(&mut self, caller: &mut impl InitCaller) -> Result<(), Error> {
         while let Some(call) = self.begin_init()? {
             self.finish(caller.call(call))?;

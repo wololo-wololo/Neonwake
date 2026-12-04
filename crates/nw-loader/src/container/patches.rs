@@ -21,6 +21,9 @@ pub enum Error {
     /// A resolver object used by a relocation other than 64-bit or GLOB_DAT,
     /// or by a 64-bit relocation whose addend is outside the object.
     ObjectUse,
+    /// A deferred-stop entry used by a relocation kind other than 64-bit,
+    /// GLOB_DAT or JUMP_SLOT, or with a nonzero addend.
+    DeferredUse,
 }
 /// Whether a relocation may use a proven-absent weak symbol: gABI S = 0, written
 /// only through 64-bit (`R_X86_64_64`), GLOB_DAT and JUMP_SLOT relocations with
@@ -191,6 +194,12 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
                             return Err(Error::ObjectUse);
                         }
                         Some(Value::Address(address.0))
+                    } else if let Resolution::Deferred { entry } = resolution {
+                        // An exact entry keeps the first use attributable.
+                        if !matches!(record.kind, 1 | 6 | 7) || record.addend != 0 {
+                            return Err(Error::DeferredUse);
+                        }
+                        Some(Value::Address(entry.0))
                     } else if let Resolution::Service { entry, .. } = resolution {
                         if matches!(record.kind, 1 | 7) && record.addend != 0 {
                             return Err(Error::ServiceAddend);

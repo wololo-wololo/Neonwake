@@ -172,6 +172,11 @@ impl<'a> SparseModulePlan<'a> {
     pub fn entry(&self) -> Option<u64> {
         self.entry
     }
+    /// Biased, `LAYOUT_PAGE`-rounded address ranges this module owns, including
+    /// LOAD padding. Later placements must not intersect them.
+    pub fn pages(&self) -> &[Range<u64>] {
+        &self.pages
+    }
     pub fn reconstruction_status(&self) -> Result<usize, super::Error> {
         self.source.reconstruction_status()
     }

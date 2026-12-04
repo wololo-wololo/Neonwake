@@ -84,7 +84,7 @@ own rules. Proven-absent rows are not unresolved.
 
 ## Startup record
 
-`startup-check` emits the 120-byte `NWSTART4` record ([STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md),
+`startup-check` emits the 160-byte `NWSTART5` record ([STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md),
 [support imports](SUPPORT_IMPORTS.md)) with `attribute_gate`,
 `admitted_attribute_records`, `weak_gate`, `weak_bound_records`,
 `weak_absent_records` and `weak_blocked_records`, evaluated from the same

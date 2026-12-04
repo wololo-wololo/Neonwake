@@ -18,8 +18,8 @@ pub use entry::{
 };
 pub(crate) use pool::ThreadIdentity;
 pub use pool::{
-    DEFAULT_STACK_BYTES, MAX_STACK_BYTES, MAX_THREAD_SLOTS, PoolConfig, PoolCreateError,
-    ThreadBlock, ThreadPool,
+    DEFAULT_STACK_BYTES, Footprint, MAX_STACK_BYTES, MAX_THREAD_SLOTS, PoolConfig, PoolCreateError,
+    ThreadBlock, ThreadPool, footprint,
 };
 
 /// Hard upper bounds. A caller's [`TlsCaps`] may be lower, never higher.

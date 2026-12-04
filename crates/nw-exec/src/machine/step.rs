@@ -24,7 +24,9 @@ fn load<P: MemoryPort>(
     width: usize,
 ) -> Result<u64, Error> {
     let mut bytes = [0; 8];
-    p.read(access(r.tcb, address, width, false)?, &mut bytes[..width])?;
+    let at = access(r.tcb, address, width, false)?;
+    p.read(at, &mut bytes[..width])?;
+    p.note_load(at, width);
     Ok(u64::from_le_bytes(bytes))
 }
 fn write<P: MemoryPort>(

@@ -82,6 +82,73 @@ pub struct PoolConfig {
     pub guard_bytes: u64,
 }
 
+/// A pool's guest window and the bytes it allocates, before creating it.
+/// `stack_bytes + tls_bytes` is exactly the logical backing the pool allocates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Footprint {
+    /// `[base, base + slots * stride)`, guard gaps included.
+    pub window: ByteRange,
+    /// All slots' guest stacks.
+    pub stack_bytes: u64,
+    /// All slots' page-rounded TLS block backings (block, errno, padding).
+    pub tls_bytes: u64,
+}
+
+struct Geometry {
+    block_offset: u64,
+    errno: u64,
+    backing: u64,
+    stride: u64,
+    end: u64,
+}
+
+/// The same validation and layout as [`ThreadPool::new`], without allocating.
+/// O(1). Refuses an invalid `config` with [`Error::Config`].
+pub fn footprint(plan: &StaticTlsPlan, config: PoolConfig) -> Result<Footprint, Error> {
+    let g = geometry(plan, config)?;
+    let slots = config.slots as u64;
+    Ok(Footprint {
+        window: ByteRange::new(config.base, g.end - config.base.0)?,
+        // Bounded by MAX_THREAD_SLOTS and MAX_STACK_BYTES, and by the stride.
+        stack_bytes: slots * config.stack_bytes,
+        tls_bytes: slots * g.backing,
+    })
+}
+
+fn geometry(plan: &StaticTlsPlan, config: PoolConfig) -> Result<Geometry, Error> {
+    let unit = LAYOUT_PAGE.max(plan.alignment());
+    if config.slots == 0
+        || config.slots > MAX_THREAD_SLOTS
+        || config.stack_bytes == 0
+        || config.stack_bytes > MAX_STACK_BYTES
+        || !config.stack_bytes.is_multiple_of(LAYOUT_PAGE)
+        || config.guard_bytes == 0
+        || config.guard_bytes > MAX_STACK_BYTES
+        || !config.guard_bytes.is_multiple_of(LAYOUT_PAGE)
+        || !config.base.0.is_multiple_of(unit)
+    {
+        return Err(Error::Config);
+    }
+    // Bounded by the caps above and in the plan.
+    let block_offset = round_up(2 * config.guard_bytes + config.stack_bytes, unit)?;
+    let (errno, backing) = thread_bytes(plan)?;
+    let stride = round_up(block_offset + backing, unit)?;
+    let end = (config.slots as u64)
+        .checked_mul(stride)
+        .and_then(|size| config.base.0.checked_add(size))
+        .ok_or(Error::Overflow)?;
+    if config.base.0 < FIXTURE_TLS.end && FIXTURE_TLS.start < end {
+        return Err(Error::Config);
+    }
+    Ok(Geometry {
+        block_offset,
+        errno,
+        backing,
+        stride,
+        end,
+    })
+}
+
 /// One owned backing and, once mapped, its mapping.
 struct Region {
     backing: BackingId,
@@ -289,30 +356,13 @@ impl ThreadPool {
         templates: &[&[u8]],
         config: PoolConfig,
     ) -> Result<Self, PoolCreateError> {
-        let unit = LAYOUT_PAGE.max(plan.alignment());
-        if config.slots == 0
-            || config.slots > MAX_THREAD_SLOTS
-            || config.stack_bytes == 0
-            || config.stack_bytes > MAX_STACK_BYTES
-            || !config.stack_bytes.is_multiple_of(LAYOUT_PAGE)
-            || config.guard_bytes == 0
-            || config.guard_bytes > MAX_STACK_BYTES
-            || !config.guard_bytes.is_multiple_of(LAYOUT_PAGE)
-            || !config.base.0.is_multiple_of(unit)
-        {
-            return Err(Error::Config.into());
-        }
-        // Bounded by the caps above and in the plan.
-        let block_offset = round_up(2 * config.guard_bytes + config.stack_bytes, unit)?;
-        let (errno, backing) = thread_bytes(&plan)?;
-        let stride = round_up(block_offset + backing, unit)?;
-        let end = (config.slots as u64)
-            .checked_mul(stride)
-            .and_then(|size| config.base.0.checked_add(size))
-            .ok_or(Error::Overflow)?;
-        if config.base.0 < FIXTURE_TLS.end && FIXTURE_TLS.start < end {
-            return Err(Error::Config.into());
-        }
+        let Geometry {
+            block_offset,
+            errno,
+            backing,
+            stride,
+            end,
+        } = geometry(&plan, config)?;
         let image = image(&plan, templates)?;
 
         let mut regions = Vec::with_capacity(2 * config.slots);
