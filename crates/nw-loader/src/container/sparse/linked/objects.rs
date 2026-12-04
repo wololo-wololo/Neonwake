@@ -32,6 +32,7 @@ struct Objs {
     exported: usize,
     generation: u32,
     issue: u32,
+    changed_first: Option<std::cell::Cell<bool>>,
 }
 impl Objs {
     fn guard() -> Self {
@@ -44,6 +45,7 @@ impl Objs {
             exported: 1,
             generation: 1,
             issue: 1,
+            changed_first: None,
         }
     }
     fn name() -> Self {
@@ -92,6 +94,18 @@ impl Resolver for Objs {
         self.decls.len()
     }
     fn object(&self, index: usize) -> Option<ObjectDecl<'_>> {
+        if index == 0
+            && self
+                .changed_first
+                .as_ref()
+                .is_some_and(|seen| seen.replace(true))
+        {
+            return Some(ObjectDecl {
+                size: 16,
+                align: 8,
+                init: ObjectInit::Bytes(&GUARD[8..24]),
+            });
+        }
         self.decls.get(index).copied()
     }
     fn find_object(&self, identity: Identity<'_>) -> Result<Option<Self::Token>, SError> {
@@ -246,6 +260,53 @@ fn three_importers_share_one_owned_canonical_object() {
         assert!(image.service_target(GuestVa(BASE)).is_none());
         image.close().unwrap();
     }
+}
+
+#[test]
+fn resolver_object_declarations_are_frozen_before_binding() {
+    let resolver = || Objs {
+        decls: vec![
+            ObjectDecl {
+                size: 8,
+                align: 8,
+                init: ObjectInit::Bytes(&GUARD[..8]),
+            },
+            ObjectDecl {
+                size: 8,
+                align: 8,
+                init: ObjectInit::Bytes(&GUARD[24..32]),
+            },
+        ],
+        changed_first: Some(std::cell::Cell::new(false)),
+        ..Objs::guard()
+    };
+    let mut spec = importer(1, vec![(1, 1)]);
+    spec.symbols[0].size = 0;
+    let valid = vec![bytes_with_addends(&spec, Role::Main, &[0], 0)];
+    let image = link(&valid, Backend::Model, resolver(), layout()).unwrap();
+    assert_eq!(got(&image, 0, 0), BASE);
+    assert_eq!(
+        image.bindings()[1],
+        Resolution::Object {
+            slot: 0,
+            address: GuestVa(BASE),
+            size: 8
+        },
+    );
+    let mut committed = [0; 16];
+    image
+        .memory()
+        .read_exact(GuestVa(BASE), &mut committed)
+        .unwrap();
+    assert_eq!(committed[..8], GUARD[..8]);
+    assert_eq!(committed[8..], GUARD[24..32]);
+    image.close().unwrap();
+
+    let crossing = vec![bytes_with_addends(&spec, Role::Main, &[8], 0)];
+    assert_eq!(
+        cause(link(&crossing, Backend::Model, resolver(), layout())),
+        Error::Patches(patches::Error::ObjectUse),
+    );
 }
 
 #[test]

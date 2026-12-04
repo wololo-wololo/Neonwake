@@ -458,6 +458,60 @@ fn overlapping_copies_larger_than_a_chunk_copy_as_memmove() {
 }
 
 #[test]
+fn copy_uses_canonical_overlap_when_guest_ranges_are_disjoint() {
+    const WHOLE: u64 = 0x10_0000;
+    const LOW_ALIAS: u64 = 0x20_0000;
+    const HIGH_ALIAS: u64 = 0x30_0000;
+    const SHIFT: usize = 4096;
+    const SPAN: usize = 2 * CHUNK as usize + 64;
+
+    let mut driver = Driver::new();
+    let backing = driver.memory.allocate(SPAN + SHIFT).unwrap();
+    for (at, len, offset) in [
+        (WHOLE, SPAN + SHIFT, 0),
+        (LOW_ALIAS, SPAN, SHIFT),
+        (HIGH_ALIAS, SPAN, 0),
+    ] {
+        driver
+            .memory
+            .map(
+                ByteRange::new(GuestVa(at), len as u64).unwrap(),
+                backing,
+                offset,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+    }
+
+    let observed = driver.solo(|guest| {
+        let initial: Vec<_> = (0..SPAN + SHIFT).map(|i| (i * 13 % 251) as u8).collect();
+        let mut observed = Vec::new();
+        for n in [1, CHUNK as usize + 1, 2 * CHUNK as usize + 17] {
+            for (dst, src, dst_offset, src_offset) in [
+                (LOW_ALIAS, HIGH_ALIAS, SHIFT, 0),
+                (HIGH_ALIAS, LOW_ALIAS, 0, SHIFT),
+            ] {
+                guest.put(WHOLE, &initial);
+                let result = guest.call(Service::MemCopy, &[dst, src, n as u64]);
+                let mut expected = initial.clone();
+                expected.copy_within(src_offset..src_offset + n, dst_offset);
+                let mismatch = guest
+                    .bytes(WHOLE, initial.len())
+                    .iter()
+                    .zip(expected)
+                    .position(|(&actual, want)| actual != want);
+                observed.push((dst, n, result, mismatch));
+            }
+        }
+        observed
+    });
+    for (dst, n, result, mismatch) in observed {
+        assert_eq!(result, Ok(dst as i64), "destination {dst:#x}, length {n}");
+        assert_eq!(mismatch, None, "destination {dst:#x}, length {n}");
+    }
+}
+
+#[test]
 fn scans_end_at_the_last_byte_of_a_sub_page_mapping() {
     // The page holding SUB is only partly mapped, so a read to the page end
     // fails; the scan must still succeed up to the last mapped byte.

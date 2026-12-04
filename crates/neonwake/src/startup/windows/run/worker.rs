@@ -393,11 +393,11 @@ fn run_owned(
     let started = Instant::now();
     let result = owner.run_initialized(
         dispatcher,
-        InitializedEntry {
+        InitializedEntry::authored(
             entry,
-            lifecycle: &mut lifecycle,
-            constructor_args: [0; 6],
-        },
+            &mut lifecycle,
+            &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); MAX_MODULES],
+        ),
         RunLimits {
             steps_per_thread: budget,
             timeout: RUN_TIMEOUT,

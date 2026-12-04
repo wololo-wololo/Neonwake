@@ -453,10 +453,12 @@ fn validation_is_an_explicit_reported_choice() {
     let (w, h) = captures[0].extent;
     assert_eq!(at(&captures[0], w / 2, h / 2), want);
     screen.finish().unwrap();
+    assert_eq!(screen.validation(), Validation::Disabled);
     assert!(screen.messages().is_empty());
     let mut screen = WindowScreen::new(0, SIZE, false).unwrap();
     assert_eq!(screen.validation(), Validation::Enabled);
     screen.finish().unwrap();
+    assert_eq!(screen.validation(), Validation::Enabled);
 }
 
 #[test]

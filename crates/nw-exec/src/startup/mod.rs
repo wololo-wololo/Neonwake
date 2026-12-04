@@ -496,7 +496,8 @@ impl<'a> StartupOwner<'a> {
         startup: InitializedEntry<'_>,
         limits: RunLimits,
     ) -> Result<Summary, StartupFailure> {
-        self.begin(&dispatcher, &startup.entry, limits)?;
+        let entry = startup.request(&self.machine)?;
+        self.begin(&dispatcher, &entry, limits)?;
         let Some(coordinator) = &self.coordinator else {
             return Err(crate::Error::OutOfOrder.into());
         };

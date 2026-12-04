@@ -45,6 +45,21 @@ enum InitializedRoot<'a> {
 }
 
 impl<'a> InitializedEntry<'a> {
+    /// Resolve the root request against the Machine that will execute it.
+    pub(crate) fn request(&self, machine: &Machine) -> Result<EntryRequest<'a>, Error> {
+        match &self.entry {
+            InitializedRoot::Authored(entry) => Ok(*entry),
+            InitializedRoot::Crt {
+                target,
+                argv,
+                cleanup,
+            } => {
+                machine.check_cleanup(*cleanup)?;
+                Ok(EntryRequest::crt_process(*target, argv, *cleanup))
+            }
+        }
+    }
+
     /// An explicitly authored entry and its module caller profiles, in module
     /// order. An initializer without a profile is refused before any call.
     pub fn authored(
@@ -235,17 +250,7 @@ pub fn run_initialized_machine_session_reported(
     startup: InitializedEntry<'_>,
     limits: RunLimits,
 ) -> Result<crate::machine::Summary, StartupFailure> {
-    let entry = match startup.entry {
-        InitializedRoot::Authored(entry) => entry,
-        InitializedRoot::Crt {
-            target,
-            argv,
-            cleanup,
-        } => {
-            machine.check_cleanup(cleanup)?;
-            EntryRequest::crt_process(target, argv, cleanup)
-        }
-    };
+    let entry = startup.request(machine)?;
     run_session(
         machine,
         coordinator,

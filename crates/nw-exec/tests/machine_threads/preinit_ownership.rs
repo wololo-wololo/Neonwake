@@ -271,7 +271,12 @@ fn run(case: &Case, native: bool) -> (Result<u64, InitializationFailure>, Lifecy
     let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
     let tls = GuestVa(t.tp().0 - 16);
     let result = t
-        .run_initialized_reported(&s.machine, &mut life, [0; 6], 1_000)
+        .run_initialized_reported(
+            &s.machine,
+            &mut life,
+            &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 4],
+            1_000,
+        )
         .map(|exit| exit.result.unwrap().value);
     let q = s.coordinator.quiesce(Duration::from_secs(3)).unwrap();
     let mut sealed = s.coordinator.seal(q).map_err(|e| e.1).unwrap();
@@ -565,7 +570,12 @@ fn locked_add_on_preinit_slot_is_not_counted_as_consumed() {
     let mut life = planned.unwrap();
     let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
     let result = t
-        .run_initialized_reported(&s.machine, &mut life, [0; 6], 1_000)
+        .run_initialized_reported(
+            &s.machine,
+            &mut life,
+            &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 4],
+            1_000,
+        )
         .map(|exit| exit.result.unwrap().value);
     let q = s.coordinator.quiesce(Duration::from_secs(3)).unwrap();
     let sealed = s.coordinator.seal(q).map_err(|e| e.1).unwrap();

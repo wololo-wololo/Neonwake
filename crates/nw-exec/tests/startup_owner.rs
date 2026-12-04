@@ -1011,11 +1011,11 @@ fn the_initialized_run_uses_a_lifecycle_planned_against_the_owner() {
     let summary = owner
         .run_initialized(
             dispatcher,
-            InitializedEntry {
-                entry: entry(owner.entry()),
-                lifecycle: &mut lifecycle,
-                constructor_args: [0; 6],
-            },
+            InitializedEntry::authored(
+                entry(owner.entry()),
+                &mut lifecycle,
+                &[Some(nw_exec::init::CallerProfile::unchecked([0; 6]))],
+            ),
             RUN,
         )
         .unwrap();
