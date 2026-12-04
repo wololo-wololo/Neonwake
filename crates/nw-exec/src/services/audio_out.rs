@@ -13,8 +13,13 @@
 //! docs/AUDIO_OUTPUT.md); binding a console import to these services is the
 //! private requirement matrix's decision.
 use super::errno::Errno;
+use crate::Error;
+use crate::coordinator::{
+    Coordinator, MAX_PARTICIPANTS, MemoryPort, Notifier, Reply, Sealed, WaitToken,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The only admitted sample rate, in frames per second.
 pub const RATE: u32 = 48_000;
@@ -22,6 +27,8 @@ pub const RATE: u32 = 48_000;
 pub const GRANULE_STEP: u32 = 256;
 /// The largest admitted granule, in frames.
 pub const GRANULE_MAX: u32 = 2048;
+/// The largest granule in bytes: 2048 frames x 8 channels x 4 bytes.
+pub const GRANULE_BYTES_MAX: usize = (GRANULE_MAX * 8 * 4) as usize;
 /// The most ports open at once.
 pub const MAX_PORTS: usize = 32;
 /// The most unplayed granules one port may hold.
@@ -409,6 +416,100 @@ impl Stream for HostStream {
     }
     fn played(&self) -> Result<u64, DeviceError> {
         Ok(self.0.played())
+    }
+}
+/// The dispatcher's audio state: the port table over its blocked callers'
+/// tokens, the device wake flag, and answers waiting for a sealed epoch.
+pub(super) struct Audio {
+    ports: Ports<WaitToken>,
+    /// Set by a device stream when its played count grew.
+    woken: Arc<AtomicBool>,
+    /// Blocked callers ready to be answered (a device result, or ECANCELED
+    /// after a close). Each entry is a distinct blocked participant, so it
+    /// never holds more than MAX_PARTICIPANTS and never grows past `new`.
+    ready: Vec<(WaitToken, Result<(), Errno>)>,
+    /// One granule copied from the guest, reused by every output.
+    pub(super) scratch: Vec<u8>,
+}
+impl Audio {
+    /// `None` for a depth outside 1..=MAX_DEPTH or a failed allocation.
+    pub(super) fn new(sink: Box<dyn Sink>, depth: u32, notifier: Notifier) -> Option<Self> {
+        let woken = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&woken);
+        let wake: Wake = Arc::new(move || {
+            flag.store(true, Ordering::Release);
+            notifier.notify();
+        });
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(GRANULE_BYTES_MAX).ok()?;
+        let mut ready = Vec::new();
+        ready.try_reserve_exact(MAX_PARTICIPANTS).ok()?;
+        Some(Self {
+            ports: Ports::new(sink, depth, wake)?,
+            woken,
+            ready,
+            scratch,
+        })
+    }
+    pub(super) fn ports(&mut self) -> &mut Ports<WaitToken> {
+        &mut self.ports
+    }
+    /// The ports and the last granule copied into the scratch buffer.
+    pub(super) fn split(&mut self) -> (&mut Ports<WaitToken>, &[u8]) {
+        (&mut self.ports, &self.scratch)
+    }
+    /// Closes a port; its blocked caller is answered ECANCELED later.
+    pub(super) fn close(&mut self, handle: u64) -> Result<u64, Errno> {
+        if let Some(token) = self.ports.close(handle)? {
+            self.ready.push((token, Err(Errno::ECANCELED)));
+        }
+        Ok(0)
+    }
+    /// Whether a sealed epoch has audio work: an answer, or a device wake
+    /// while a caller is blocked. A wake with no blocked caller is kept
+    /// (only `complete` clears it), so a playing stream does not seal an
+    /// epoch per granule and a caller that blocks later still sees it. O(1).
+    pub(super) fn has_ready(&self) -> bool {
+        !self.ready.is_empty() || (self.ports.has_pending() && self.woken.load(Ordering::Acquire))
+    }
+    /// Every blocked or answerable token, for session cancellation.
+    pub(super) fn drain(&mut self) -> impl Iterator<Item = WaitToken> + '_ {
+        let blocked = self.ports.drain();
+        self.ready.drain(..).map(|(token, _)| token).chain(blocked)
+    }
+    /// In a sealed epoch: collects device progress if a stream woke, then
+    /// answers every ready caller not blocked in this epoch (those wait for
+    /// the next one) with `reply`. O(P + R).
+    pub(super) fn complete<P: MemoryPort>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        reply: impl Fn(u64) -> Reply,
+    ) -> Result<usize, (usize, Error)> {
+        if self.woken.swap(false, Ordering::AcqRel) {
+            let ready = &mut self.ready;
+            self.ports
+                .progress(|token, result| ready.push((token, result)));
+        }
+        let fresh = sealed
+            .requests()
+            .fold(0u64, |set, (id, _)| set | 1 << id.index());
+        let mut done = 0;
+        let mut i = 0;
+        while i < self.ready.len() {
+            let token = &self.ready[i].0;
+            if token.belongs_to(coordinator) && fresh & 1 << token.participant().index() != 0 {
+                i += 1;
+                continue;
+            }
+            let (token, result) = self.ready.swap_remove(i);
+            let rax = result.map(|()| 0).unwrap_or_else(Errno::ret);
+            coordinator
+                .complete(sealed, token, reply(rax))
+                .map_err(|(_, error)| (done, error))?;
+            done += 1;
+        }
+        Ok(done)
     }
 }
 

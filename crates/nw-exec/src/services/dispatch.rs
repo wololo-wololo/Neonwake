@@ -6,6 +6,7 @@
 //! identical. The dispatcher maps each preflight binding (its position is
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
+use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sample, Sink};
 use super::clock;
 use super::errno::{self, Errno};
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
@@ -138,6 +139,14 @@ pub enum Service {
     InputClose,
     /// `(handle, state out, STATE_LEN bytes) -> 0`. Errors: [`Local::read`].
     InputRead,
+    /// `(channels, sample (0 S16, 1 F32), granule frames, rate) -> port
+    /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md).
+    AudioOutOpen,
+    /// `(handle, granule address or 0 to drain) -> 0`, blocking while the
+    /// port holds its depth of unplayed granules (or until drained).
+    AudioOutOutput,
+    /// `(handle) -> 0`; a caller blocked on the port gets ECANCELED.
+    AudioOutClose,
 }
 
 const I32: Arg = Arg::Int {
@@ -212,7 +221,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 50] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -260,6 +269,9 @@ impl Service {
         Self::InputOpen,
         Self::InputClose,
         Self::InputRead,
+        Self::AudioOutOpen,
+        Self::AudioOutOutput,
+        Self::AudioOutClose,
     ];
 
     /// The authored file service a POSIX-convention file service runs, or
@@ -331,6 +343,11 @@ impl Service {
             Self::InputOpen => signature(&[U32], SIZE),
             Self::InputClose => signature(&[U64], STATUS),
             Self::InputRead => signature(&[U64, STATE_OUT], STATUS),
+            Self::AudioOutOpen => signature(&[U32, U32, U32, U32], SIZE),
+            // The granule length comes from the port's format, so the
+            // address is decoded as a number and checked when copied.
+            Self::AudioOutOutput => signature(&[U64, U64], STATUS),
+            Self::AudioOutClose => signature(&[U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -411,6 +428,8 @@ pub struct Dispatcher {
     modules: SystemModules,
     /// Local users and input devices; none until [`Self::set_local`].
     local: Local,
+    /// Audio output, once a host sink is installed.
+    audio: Option<Audio>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -515,6 +534,7 @@ impl Dispatcher {
             process_exit,
             modules: SystemModules::unissued(),
             local: Local::new(Profile::default(), None),
+            audio: None,
         })
     }
 
@@ -540,6 +560,23 @@ impl Dispatcher {
     /// before the first guest call: it replaces all user and device state.
     pub fn set_local(&mut self, local: Local) {
         self.local = local;
+    }
+
+    /// Installs the host audio device that the audio output services use,
+    /// with `depth` (1 to `audio_out::MAX_DEPTH`) unplayed granules per
+    /// port. Without one, an audio output call stops the session
+    /// (`UnsupportedProfile`); it never succeeds silently. A bad depth is
+    /// `Limits`; a second install replaces nothing and is `Duplicate(0)`.
+    pub fn install_audio(&mut self, sink: Box<dyn Sink>, depth: u32) -> Result<(), DispatchError> {
+        if self.audio.is_some() {
+            return Err(DispatchError::Duplicate(0));
+        }
+        if !(1..=MAX_DEPTH).contains(&depth) {
+            return Err(DispatchError::Limits);
+        }
+        let audio = Audio::new(sink, depth, self.owner.clone()).ok_or(DispatchError::Allocation)?;
+        self.audio = Some(audio);
+        Ok(())
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -758,7 +795,9 @@ impl Dispatcher {
     /// seals another epoch while this holds; otherwise it waits in
     /// `Coordinator::wait_for_request` (a landed slice notifies it).
     pub fn has_ready(&self) -> bool {
-        self.sync.waits.has_ready() || self.reads.has_ready()
+        self.sync.waits.has_ready()
+            || self.reads.has_ready()
+            || self.audio.as_ref().is_some_and(Audio::has_ready)
     }
     /// Removes every blocked wait and read and returns their tokens. For
     /// after `Coordinator::cancel`, `close` or `abort` only (see
@@ -768,6 +807,9 @@ impl Dispatcher {
         self.sync.threads.pending.clear();
         let mut tokens = self.sync.waits.drain();
         tokens.extend(self.reads.drain(&mut self.files)?);
+        if let Some(audio) = &mut self.audio {
+            tokens.extend(audio.drain());
+        }
         Ok(tokens)
     }
 
@@ -1022,6 +1064,43 @@ impl Dispatcher {
                             })? {
                             Step::Blocked => return Ok(()),
                             Step::Answer(answer) => answer,
+                        }
+                    }
+                }
+            }
+            Service::AudioOutOutput => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                let plan = coordinator.service(sealed, |access| {
+                    let args = match decode(access, &signature, &request)? {
+                        Ok(args) => args,
+                        Err(fault) => return Ok(Err(Errno::of_fault(fault, false))),
+                    };
+                    let (handle, at) = (int(&args, 0)? as u64, int(&args, 1)? as u64);
+                    if at == 0 {
+                        return Ok(Ok((handle, false)));
+                    }
+                    let len = match audio.ports().granule_bytes(handle) {
+                        Ok(len) => len,
+                        Err(errno) => return Ok(Err(errno)),
+                    };
+                    if checked(access.check(GuestVa(at), len, false))?.is_err() {
+                        return Ok(Err(Errno::EFAULT));
+                    }
+                    audio.scratch.resize(len, 0);
+                    access.read(GuestVa(at), &mut audio.scratch)?;
+                    Ok(Ok((handle, true)))
+                })?;
+                match plan {
+                    Err(errno) => Err(errno),
+                    Ok((handle, copied)) => {
+                        let (ports, granule) = audio.split();
+                        let granule = copied.then_some(granule);
+                        match ports
+                            .output(handle, granule, || coordinator.block(sealed, participant))?
+                        {
+                            Ok(audio_out::Step::Blocked) => return Ok(()),
+                            Ok(audio_out::Step::Done) => Ok(0),
+                            Err(errno) => Err(errno),
                         }
                     }
                 }
@@ -1281,6 +1360,22 @@ impl Dispatcher {
                     Err(errno) => Ok(Err(errno)),
                 }
             }
+            Service::AudioOutOpen => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                let sample = match int(&args, 1)? {
+                    0 => Sample::S16,
+                    1 => Sample::F32,
+                    _ => return Ok(Err(Errno::EINVAL)),
+                };
+                let [channels, granule, rate] = [0, 2, 3].map(|i| int(&args, i).map(|v| v as u32));
+                Ok(Format::new(channels?, sample, granule?, rate?)
+                    .and_then(|format| audio.ports().open(format)))
+            }
+            Service::AudioOutClose => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                Ok(audio.close(int(&args, 0)? as u64))
+            }
+            Service::AudioOutOutput => Err(Error::Host),
         }
     }
 
@@ -1374,10 +1469,19 @@ impl Dispatcher {
                     .ok_or(Error::Host)?;
                 Ok(service.signature().ret.reply(rax))
             })?;
+        let audio = match &mut self.audio {
+            Some(audio) => audio
+                .complete(coordinator, sealed, |rax| {
+                    Service::AudioOutOutput.signature().ret.reply(rax)
+                })
+                .map_err(|(n, error)| (waits + n, error))?,
+            None => 0,
+        };
+        let done = waits + audio;
         self.reads
             .pump(&mut self.files, coordinator, sealed)
-            .map(|n| waits + n)
-            .map_err(|(n, error)| (waits + n, error))
+            .map(|n| done + n)
+            .map_err(|(n, error)| (done + n, error))
     }
 }
 

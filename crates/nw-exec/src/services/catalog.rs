@@ -60,6 +60,7 @@ const fn family(service: Service) -> Service {
         ImageStopUnload => ImageStopUnload,
         UserInitialize | UserInitial | UserList => UserInitialize,
         InputInitialize | InputOpen | InputClose | InputRead => InputInitialize,
+        AudioOutOpen | AudioOutOutput | AudioOutClose => AudioOutOpen,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

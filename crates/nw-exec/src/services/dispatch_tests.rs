@@ -2239,3 +2239,6 @@ fn a_posix_seek_answered_after_cancellation_writes_no_errno() {
     d.memory.read_exact(GuestVa(errno), &mut word).unwrap();
     assert_eq!(u64::from_le_bytes(word), ERRNO_SENTINEL);
 }
+
+#[path = "dispatch_audio_tests.rs"]
+mod audio;
