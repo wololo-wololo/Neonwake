@@ -24,11 +24,17 @@ memory service stops the session with `UnsupportedProfile`.
   guest mappings of the same physical pages at once are refused (see
   below), although the mechanism (`Vm::apply`) supports them.
 - **Exclusive arena, bounded table.** Before every change and query the
-  provider checks the canonical table: a mapping in the arena that is not
-  one of its own areas (another owner mapped there after construction)
-  stops the session (`UnsupportedProfile`), and a change that would exceed
-  the frozen-epoch table bound (`MAX_CPU_EPOCH_MAPPINGS`) stops it with
-  `Limit`, both before any change.
+  provider checks the canonical table both ways. A mapping in the arena
+  that is not one of its own areas' aliases with that area's backing,
+  offset and protection (another owner mapped there, or re-protected an
+  alias), an alias an area records that is no longer mapped (another owner
+  unmapped it), or a backing the change would map that no longer exists
+  (another owner freed an unmapped allocation's backing) stops the session
+  (`UnsupportedProfile`). A change that would exceed the frozen-epoch table
+  bound (`MAX_CPU_EPOCH_MAPPINGS`) stops it with `Limit`. Both happen before
+  any change. Allocation, release and the size query do not read the arena;
+  release of a backing another owner still maps stops with
+  `Memory(BackingInUse)` and keeps the allocation.
 - **Flexible memory** gets one fresh, zero-filled backing per map call.
 - **Reservations** hold addresses with no backing and no access.
 - **The arena.** A `Vm` owns one guest address window, given explicitly in
@@ -51,7 +57,12 @@ memory service stops the session with `UnsupportedProfile`.
   is restored to the same backing, offset, range and protection (a fresh
   mapping generation), a backing created for the change is freed and the
   error is returned. A failed edit, or a failed restore, ends the session:
-  `edit_service` treats a callback error as terminal.
+  `edit_service` treats a callback error as terminal and shuts canonical
+  memory down, so no partial topology is ever used. After the audit, the
+  only failure a guest call can meet inside `apply` is a pinned table, at
+  the first step (`Busy`, below); a later failure needs another owner to
+  change memory during the edit, or an engine defect
+  (docs/DIRECT_MEMORY_ACCEPTANCE.md).
 - **Memory another owner holds.** Canonical memory never waits for another
   owner. If a lease or a pending publication holds a backing the change would
   unmap, or another owner pins a mapping table, `Vm::apply` changes nothing,
@@ -157,17 +168,17 @@ bounds that host cost.
 ## Complexity
 
 N areas (≤ 2,048), A allocations (≤ 2,048), k areas touched, M canonical
-mappings.
+mappings, B live backings.
 
 | Operation | Cost |
 |---|---|
 | `DirectSize` | O(1) |
 | `DirectAllocate`, `DirectAllocateMain` | O(log A + k) plus one backing creation |
 | `DirectRelease` | O(log A + N) |
-| `VirtualReserve` | O(log N + k) planning + O(M log N) audit; no topology edit |
-| `DirectMap`, `DirectMapTyped` | O(N) alias check + O(log N + k) planning + O(M log N) audit + O(k log M) transaction + O(M log M) refreeze |
+| `VirtualReserve` | O(log N + k) planning + O(M log N + N) audit; no topology edit |
+| `DirectMap`, `DirectMapTyped` | O(N) alias check + O(log N + k) planning + O(M log N + N + k log B) audit + O(k log M) transaction + O(M log M) refreeze |
 | `FlexibleMap(Named)`, `MemoryUnmap`, `MemoryProtect`, `MemoryTypeProtect` | as `DirectMap` without the alias check |
-| `VirtualQuery` | O(M log N) audit + O(log N) |
+| `VirtualQuery` | O(M log N + N) audit + O(log N) |
 | `Vm::new` | O(M) |
 
 ## Binding
@@ -200,14 +211,25 @@ Authored tests, all on synthetic addresses:
   another type and no-overwrite; an output word inside the changed range;
   faulting output pointers allocate nothing; a foreign `Vm` and a native
   port are refused, and the refused flexible backing is freed.
+- `machine_services::memory_services::acceptance` — the #131 acceptance
+  clauses end to end (docs/DIRECT_MEMORY_ACCEPTANCE.md): every alias and
+  split piece is the allocation's one backing with one content version;
+  every entry point refuses another address space, and every arena entry
+  point refuses foreign, removed and re-protected aliases with no change;
+  the native port; guest errors over several areas; double takes of
+  released and reserved ranges; table pins, another owner's lease, a freed
+  backing, every capacity cap and release of a backing another owner maps,
+  each leaving canonical memory unchanged with no backing leaked.
 
 ## Not established
 
 - Any measurement on a console of the refused cases above.
 - Direct aliasing (two live mappings of the same physical pages) in a title
   process, and the aliasing-enable service.
-- An `apply` failure inside a service edit is covered by the mechanism's
-  rollback test and the edit's terminal-error test, not end to end.
+- An `apply` failure after an earlier step of a service edit is covered by
+  the mechanism's rollback tests and the edit's terminal-error test, not end
+  to end: through guest calls it needs another owner to change memory during
+  the edit, which no deterministic test arranges.
 - Whether these calls set the thread's errno variable.
 - Native (exact-address) sessions: topology edits are refused there. Making
   them possible needs a way to change host mappings under parked native
