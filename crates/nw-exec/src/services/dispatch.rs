@@ -7,7 +7,7 @@
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
 use super::clock;
-use super::errno::Errno;
+use super::errno::{self, Errno};
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
 use super::process_exit::ProcessExit;
@@ -94,6 +94,20 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
+    /// FreeBSD amd64 `open(path, int flags, ...) -> int`: [`Self::FileOpen`]
+    /// under the POSIX error convention (see [`Self::posix_file`]).
+    PosixOpen,
+    /// FreeBSD `close(int) -> int`: [`Self::FileClose`], POSIX convention.
+    PosixClose,
+    /// FreeBSD `read(int, void *, size_t) -> ssize_t`: [`Self::FileRead`],
+    /// POSIX convention.
+    PosixRead,
+    /// FreeBSD `pread(int, void *, size_t, off_t) -> ssize_t`:
+    /// [`Self::FilePread`], POSIX convention.
+    PosixPread,
+    /// FreeBSD `lseek(int, off_t, int) -> off_t`: [`Self::FileSeek`],
+    /// POSIX convention.
+    PosixLseek,
 }
 
 const I32: Arg = Arg::Int {
@@ -158,7 +172,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 35] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -189,7 +203,29 @@ impl Service {
         Self::StaticTlsGetAddr,
         Self::CxaExitRegister,
         Self::CxaExitFinalize,
+        Self::PosixOpen,
+        Self::PosixClose,
+        Self::PosixRead,
+        Self::PosixPread,
+        Self::PosixLseek,
     ];
+
+    /// The authored file service a POSIX-convention file service runs, or
+    /// `None`. Both share one provider: descriptors, cursors, read-only
+    /// capabilities and canonical copy-out are the same. Only the error
+    /// answer differs: `-1` in the declared result width, with the code in
+    /// the calling thread's errno word (FreeBSD libc `__error()`), instead
+    /// of the negated code. Success never touches errno. O(1).
+    pub fn posix_file(self) -> Option<Self> {
+        Some(match self {
+            Self::PosixOpen => Self::FileOpen,
+            Self::PosixClose => Self::FileClose,
+            Self::PosixRead => Self::FileRead,
+            Self::PosixPread => Self::FilePread,
+            Self::PosixLseek => Self::FileSeek,
+            _ => return None,
+        })
+    }
 
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
@@ -201,10 +237,13 @@ impl Service {
     pub fn signature(self) -> Signature {
         match self {
             Self::FileOpen => signature(&[PATH, U32], STATUS),
-            Self::FileClose => signature(&[I32], STATUS),
-            Self::FileRead => signature(&[I32, DESTINATION, U64], SIZE),
-            Self::FilePread => signature(&[I32, DESTINATION, U64, I64], SIZE),
-            Self::FileSeek => signature(&[I32, I64, I32], SIZE),
+            // C `int` flags; a mode in the variadic third register is never
+            // consumed, since creation is EROFS on the read-only mounts.
+            Self::PosixOpen => signature(&[PATH, I32], STATUS),
+            Self::FileClose | Self::PosixClose => signature(&[I32], STATUS),
+            Self::FileRead | Self::PosixRead => signature(&[I32, DESTINATION, U64], SIZE),
+            Self::FilePread | Self::PosixPread => signature(&[I32, DESTINATION, U64, I64], SIZE),
+            Self::FileSeek | Self::PosixLseek => signature(&[I32, I64, I32], SIZE),
             Self::FileStat => signature(&[I32, RECORD], STATUS),
             Self::PathStat => signature(&[PATH, RECORD], STATUS),
             Self::EventCreate => signature(&[HANDLE_OUT, U32, U32], STATUS),
@@ -785,6 +824,12 @@ impl Dispatcher {
         coordinator.check_service(sealed, &self.owner)?;
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
+        // A POSIX file service runs its authored provider and answers errors
+        // through the caller's errno word, which outlives a blocked call.
+        let (service, posix) = match service.posix_file() {
+            Some(file) => (file, Some(GuestVa(self.sync.threads.errno(participant)?))),
+            None => (service, None),
+        };
         let answer = match service {
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock
@@ -843,7 +888,7 @@ impl Dispatcher {
                     Plan::Answer(answer) => answer,
                     Plan::Later(call) => {
                         let token = coordinator.block(sealed, participant)?;
-                        return self.reads.start(&mut self.files, call, token);
+                        return self.reads.start(&mut self.files, call, token, posix);
                     }
                     Plan::Now(_) => return Err(Error::Host),
                 }
@@ -863,9 +908,14 @@ impl Dispatcher {
                     Ok((SeekPlan::Answer(answer), ..)) => answer,
                     Ok((SeekPlan::Later(file), offset, whence)) => {
                         let token = coordinator.block(sealed, participant)?;
-                        return self
-                            .reads
-                            .start_seek(&mut self.files, file, offset, whence, token);
+                        return self.reads.start_seek(
+                            &mut self.files,
+                            file,
+                            offset,
+                            whence,
+                            token,
+                            posix,
+                        );
                     }
                 }
             }
@@ -939,7 +989,7 @@ impl Dispatcher {
                 self.call(access, service, &signature, &request, participant)
             })?,
         };
-        let rax = answer.unwrap_or_else(Errno::ret);
+        let rax = errno::answer(coordinator, sealed, posix, answer)?;
         coordinator.respond(sealed, participant, signature.ret.reply(rax))
     }
 
@@ -1018,7 +1068,13 @@ impl Dispatcher {
             | Service::ThreadExit
             | Service::ThreadJoin
             | Service::KeySetValue
-            | Service::StaticTlsGetAddr => Err(Error::Host),
+            | Service::StaticTlsGetAddr
+            // `serve` runs these as their authored file services.
+            | Service::PosixOpen
+            | Service::PosixClose
+            | Service::PosixRead
+            | Service::PosixPread
+            | Service::PosixLseek => Err(Error::Host),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
         }
     }

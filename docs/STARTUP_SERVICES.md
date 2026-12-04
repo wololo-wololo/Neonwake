@@ -597,6 +597,25 @@ whences through `VOP_IOCTL(FIOSEEKDATA/FIOSEEKHOLE)` and returns an error
 when the file system lacks them, so a typed refusal is a FreeBSD outcome; a
 fabricated offset is not.
 
+#### POSIX error convention for files (#132)
+
+`PosixOpen`, `PosixClose`, `PosixRead`, `PosixPread` and `PosixLseek` have
+the FreeBSD amd64 libc signatures of `open`, `close`, `read`, `pread` and
+`lseek`. `open` flags are a C `int`, and its variadic mode is never consumed
+because creation is EROFS. `Service::posix_file` maps each one to its authored
+service, so descriptors, cursors, the offset lock, read-only capabilities,
+prefix copy-out and error order are shared, not duplicated. Only the error
+answer differs, as in the FreeBSD `read(2)`/`open(2)` RETURN VALUES: `-1` in
+the declared result width, with the four-byte code written to the calling
+thread's errno word (`ErrnoLocation`). Success never writes errno. A read or
+seek that blocks keeps the caller's errno word and writes it when it
+completes, in the epoch that answers it (`errno::answer`), after revalidating
+the wait like any partial copy, so a cancelled call writes no errno. The five form one
+catalog family. Stat has no POSIX form: FreeBSD `struct stat` is not the
+authored 16-byte record, and no layout is invented. Binding a console import
+to these services is still the private requirement matrix's decision; this
+admits no import by name.
+
 ### Contract
 
 - **Building.** `Dispatcher::new(registry, bindings, catalog, files, clock,

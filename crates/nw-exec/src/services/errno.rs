@@ -6,6 +6,29 @@
 //! value. No host error is ever mapped here: host failures end the session
 //! with `Coordinator::abort`.
 use super::{ArgError, Fault};
+use crate::Error;
+use crate::coordinator::{Coordinator, MemoryPort, Sealed};
+use nw_memory::GuestVa;
+
+/// The RAX value of a finished call: its value, or the negated code of its
+/// error. Under the POSIX convention (`posix` is the calling thread's errno
+/// word) an error instead writes the four-byte code there and answers `-1`;
+/// success never touches the word. A failed errno write is a host failure.
+pub(super) fn answer<P: MemoryPort>(
+    coordinator: &Coordinator<P>,
+    sealed: &mut Sealed,
+    posix: Option<GuestVa>,
+    result: Result<u64, Errno>,
+) -> Result<u64, Error> {
+    match (result, posix) {
+        (Ok(value), _) => Ok(value),
+        (Err(errno), None) => Ok(errno.ret()),
+        (Err(errno), Some(at)) => coordinator.service(sealed, |access| {
+            access.write(at, &errno.0.to_le_bytes())?;
+            Ok(u64::MAX) // -1, re-extended from the declared result width.
+        }),
+    }
+}
 
 /// A guest-visible error number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
