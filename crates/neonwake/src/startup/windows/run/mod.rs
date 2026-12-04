@@ -64,7 +64,8 @@ const POOL_RESERVED: u64 = 256 << 20;
 const POOL_SLOTS: usize = 4;
 const STACK_BYTES: u64 = 1 << 20;
 const GUARD_BYTES: u64 = LAYOUT_PAGE;
-/// Explicit later-allocation capacity for the pool's stacks and TLS blocks.
+/// Explicit later-allocation capacity: the VM direct budget, the flexible
+/// budget at its held factor, and 64 MiB for the pool's stacks and TLS blocks.
 const HEADROOM: usize = (VM_DIRECT_BYTES
     + VM_FLEXIBLE_BYTES * nw_exec::services::vm::FLEXIBLE_HELD_FACTOR
     + (64 << 20)) as usize;
