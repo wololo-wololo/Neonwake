@@ -1967,7 +1967,10 @@ the session (`UnsupportedProfile`) instead of answering null.
   `the_owner_names_the_main_process_envelope_to_its_dispatcher`,
   `guest_code_reads_the_admitted_envelope_address_from_the_getter` and
   `a_replaced_or_unreadable_envelope_stops_the_getter_instead_of_answering`
-  (owner, with guest code and a real session).
+  (owner, with guest code and a real session);
+  `guest_code_reads_the_admitted_process_envelope_through_the_run` and
+  `the_process_parameter_getter_without_an_envelope_stops_the_run`
+  (`startup-run`, both with clean pool and storage teardown).
 
 ## Registry and clock evidence
 
