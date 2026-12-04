@@ -404,7 +404,7 @@ For each command, the executor:
 | `Release` interrupt | Reported in `Report::interrupts` once its batch, and so all earlier work, has published |
 | `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order. So every command after an `Acquire` sees every write before it, which is one full memory barrier in command order: a superset of any range or cache action the packet names. Every access the executor runs is tracked by canonical backing, aliases included (device-address and other untracked accesses are refused), so no write escapes that order. |
 | `Wait` | The batch is flushed and published, then the condition is checked on canonical memory. A false condition is `WaitUnsatisfied`: nothing on this queue can make it true. |
-| `Draw` | Refused (`Unsupported`). Graphics launches are a later slice. |
+| `Draw` | `Ordered::graphics_launch` gives the modelled graphics state (see "Guest draws" below); both programs are compiled through `ModuleCache` and their descriptors read like a dispatch's, and the draw becomes `Operation::GuestDraw`. Indirect draws, incomplete triangles and a target the programs also bind are refused. A draw with no vertices or instances does nothing. |
 | `Flip` | The batch is flushed and published, then the caller's display performs the flip (`execute_presenting`'s `present`) before any later command runs. Reported in `Report::flips`. A display refusal is `Error::Flip`; `execute` has no display and refuses every flip (`Unsupported`). |
 
 Authority is per operation. Register state comes from the command's own
@@ -453,8 +453,9 @@ whose V#s change between dispatches.
 Limits refused explicitly in this slice: images, samplers, device-address
 (FLAT) accesses, deferred or bindless tables, candidate buffers, zero-length
 V#s, misaligned binding offsets, `TG_SIZE_EN`/scratch/trap launches,
-workgroups of more than 2^32 threads (`Wave`), draws,
-and aliased overlapping outputs across backings (scheduler `Invalid`).
+workgroups of more than 2^32 threads (`Wave`), draws outside the modelled
+shape below, and aliased overlapping outputs across backings (scheduler
+`Invalid`).
 
 Cost, for C commands, V register values and b bindings in a batch: O(V log V)
 to index the registers, O(log V) per launch, O(log b) per bound range, plus
@@ -485,6 +486,105 @@ reports two tokens), a GPU-detected refusal names the batch's first command,
 work the scheduler still held is published before `execute` reads memory
 (`work_the_scheduler_still_holds_publishes_before_memory_is_read`), and a
 thread count that would wrap to 64 is refused rather than wrapped.
+
+### Guest draws
+
+The smallest exact draw: an NGG passthrough vertex program and a pixel
+program drawing triangle lists into one linear 8-bit RGBA or BGRA target,
+with no depth, stencil, blending or MSAA. `nw_gpu::graphics` reads that
+state from the registers as they stood at the draw and refuses every field
+outside it by name (`docs/GPU_COMMANDS.md`, Guest draws).
+`Operation::GuestDraw { draw }` indexes a `GuestDraw`: both stages' modules,
+control words and buffer bindings, the target binding and size, the Vulkan
+viewport and scissor, cull state, vertex and instance counts and an optional
+16- or 32-bit index binding. The driver records it with `draw.rs`:
+
+1. The pipeline is made once per batch for each module pair and cull state,
+   after `guest::graphics_support` and the descriptor limits accept both
+   modules with the features enabled at device creation. It retires with
+   the batch.
+2. The draw renders into a new `R32G32B32A32_UINT` color image (the raw bits
+   of the pixel program's export) and a `D16` image cleared to 1.0. Every
+   fragment writes depth 0 (test `ALWAYS`, viewport depth range 0..0), so
+   depth 0 marks the pixels the draw covered.
+3. Both images are copied to buffers, and `resolve.comp` writes each covered
+   pixel's bytes into the target. Uncovered pixels keep their bytes.
+4. Vertex and pixel buffers use a `VERTEX_SHADER | FRAGMENT_SHADER` storage
+   scope (`GraphicsReadWrite`), indices an `INDEX_INPUT` scope (`IndexRead`),
+   and the target a compute scope. Each draw's control buffers join the
+   batch's statuses, and its resolve status is read after completion.
+
+Decision: a pixel is converted only where the conversion is exact, because
+UNORM rounding of an arbitrary float is a hardware detail the host has not
+measured. `resolve.comp` writes 0 for -0.0, +0.0 and every negative channel
+(the UNORM clamp) and 255 for 1.0 and above (including +inf). Anything
+between 0 and 1, or NaN, sets its status, and the batch is cancelled
+unpublished with `GuestColor`. Enforced by `guest_draws_write_exactly_the_covered_pixels`
+(the clamped case) and `draws_outside_the_modelled_shape_are_refused` (0.5
+and NaN).
+
+Decision: coverage comes from a depth image rather than from comparing the
+color with its clear value, because a program may export any bits,
+including the clear value. Enforced by `guest_draws_write_exactly_the_covered_pixels`,
+whose cull cases leave every sentinel pixel unchanged.
+
+Decision: the guest's `FACE` maps directly to Vulkan's front face (0 to
+counter-clockwise, 1 to clockwise), the inverse of RADV's mapping of
+Vulkan's front face to `FACE`; both work in y-down framebuffer coordinates. Enforced by the four cull cases of
+`guest_draws_write_exactly_the_covered_pixels`.
+
+Decision: a draw writes its target with the resolve dispatch, so a target
+a program also binds as a buffer is refused (`Resources`): the two writes
+would have no defined order. Enforced by `draws_outside_the_modelled_shape_are_refused`.
+
+Decision: a draw of a vertex count that is not a multiple of 3 is refused,
+because whether the guest runs the vertex program for the vertices of an
+incomplete triangle is not modelled, and the program can write memory.
+Enforced by `draws_outside_the_modelled_shape_are_refused`.
+
+A 32-bit index binding requires the device's `fullDrawIndexUint32`
+feature. Index bytes may come from an earlier GPU command, so the feature
+check covers any value the draw can read from the binding.
+
+For a W by H draw, the batch charges approximately 36·W·H logical bytes
+for the two attachments and their storage-buffer copies, plus control
+and status bytes. This is separate from the 8 MiB cap on admitted
+canonical binding bytes. The resolve is O(W·H) on the GPU. Each shader
+stage can bind up to 32 storage buffers. Dependency planning keeps one
+entry per access kind and canonical group, so repeated descriptors do
+not increase the number of barriers for that group.
+
+A batch admits up to 2,097,152 vertex-index items, counting instances,
+and 67,108,864 triangle-scissor pixel candidates. The latter charges the
+whole scissor for each triangle before culling or coverage. These are
+logical bounds for the current subset. They do not predict GPU time.
+An over-budget draw fails before shader compilation, and cumulative
+work is checked before the scheduler stages backing data.
+
+`tests/draw.rs` (GPU, validation and synchronization validation on) draws an
+authored rectangle as two triangles with an authored passthrough vertex
+program that reads positions from a buffer by vertex index, and a pixel
+program that interpolates its color. It checks exact pixels for listed,
+instanced and 16- and 32-bit indexed draws, RGBA and BGRA targets, clamped
+colors, zero instances and all four cull and face combinations. It checks
+command order: positions and indices written by `WRITE_DATA` in the same
+batch just before the draws that read them, writes around the draws, a
+second draw over the first, and a flip in the same command buffer showing
+them. It reads 100 frames concurrently without a torn frame, and checks
+refusals: mid-range and NaN colors (with the write before them in the batch
+unpublished), 8-bit indices, an incomplete triangle, a target bound as a
+program buffer (exactly or in part) and missing state. All four tests pass
+on both local devices (NVIDIA RTX 4070 Ti SUPER and the AMD iGPU).
+
+Ten deliberate mutations were each caught: the vertex stage dropped from
+the graphics storage scope and a shader scope for index reads (both by
+synchronization validation), the copy-to-resolve barrier never reaching
+compute (synchronization validation), the front face inverted, depth cleared
+to the covered value, the resolve status ignored, the target alias check
+dropped, 16- and 32-bit indices swapped (validation), the viewport's y
+flipped, and the guard-band refusal inverted (`src/graphics/tests.rs`). One
+more, moving that barrier's destination to the vertex stage, is not a
+defect: the next barrier's vertex-stage source chains it to the resolve.
 
 ## Integration with concurrent work
 

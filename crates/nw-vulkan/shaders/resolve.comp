@@ -1,0 +1,37 @@
+#version 460
+// Resolves a guest draw into its COLOR_8_8_8_8 UNORM target (#142). Each
+// covered pixel's raw 32-bit export becomes a byte: +-0 and negative values
+// give 0, values from 1 up (including +inf) give 255. NaN and values in
+// (0, 1), whose rounding no public source pins down for the guest, set the
+// status instead and leave the pixel. Uncovered pixels keep their bytes.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Colors { uvec4 colors[]; };
+// D16 depth, two pixels a word: 0 where the draw wrote, 0xFFFF elsewhere.
+layout(set = 0, binding = 1, std430) readonly buffer Depth { uint depth[]; };
+layout(set = 0, binding = 2, std430) buffer Target { uint target[]; };
+layout(set = 0, binding = 3, std430) buffer Status { uint status; };
+layout(push_constant) uniform Parameters { uint pixels; uint first; uint bgra; } p;
+
+// The byte, or 256 for a value the target can't hold exactly.
+uint unorm8(uint bits) {
+    uint magnitude = bits & 0x7FFFFFFFu;
+    if (magnitude > 0x7F800000u) return 256u; // NaN
+    if (magnitude == 0u || (bits >> 31) != 0u) return 0u;
+    if (magnitude >= 0x3F800000u) return 255u;
+    return 256u;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.pixels) return;
+    if (((depth[i >> 1] >> ((i & 1u) * 16u)) & 0xFFFFu) != 0u) return;
+    uvec4 c = colors[i];
+    uint r = unorm8(c.x), g = unorm8(c.y), b = unorm8(c.z), a = unorm8(c.w);
+    if (max(max(r, g), max(b, a)) > 255u) {
+        atomicOr(status, 1u);
+        return;
+    }
+    target[p.first + i] = p.bgra != 0u
+        ? b | g << 8 | r << 16 | a << 24
+        : r | g << 8 | b << 16 | a << 24;
+}

@@ -509,7 +509,6 @@ guest registers that a program is passthrough; the emitter checks only the code.
 - Non-passthrough NGG, which is #88's mesh path.
 - WP5 (`Native`/`Paired` inside mesh shaders).
 - WP6 optimisations.
-- Wiring a guest draw to `ngg_passthrough`. No guest draw path exists yet.
 - The launch primitive's flags (null primitive, edge flags). The program exports them
   unmodified, so they are the draw's: the caller's host draw must reproduce them.
 
@@ -1121,7 +1120,7 @@ guard, helpers excluded from unwritten-target checks (with the wqm-export fixtur
 the status, lane reads past the quad and quad-uniform values.
 
 These are authored and structural checks. They are no evidence about the target title,
-and no guest draw path uses Quad-wave yet. Not tested: other GPUs (AMD's 64-lane fragment
+and the guest draw path of #142 (`docs/GPU_SCHEDULING.md`, Guest draws) is their only user. Not tested: other GPUs (AMD's 64-lane fragment
 subgroups among them) and Linux hardware runs, helper buffer stores, pixel exits through
 the loop limit or an unreachable block, DPP row operations past the quad, and packing
 several quads into one wave.

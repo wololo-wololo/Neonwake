@@ -5,6 +5,7 @@
 pub mod binding;
 mod check;
 pub mod display;
+mod draw;
 mod gpu;
 pub mod guest;
 mod host_import;
@@ -507,6 +508,10 @@ impl Context {
         ];
         let optional = [
             ("shaderInt64", int64 == vk::TRUE),
+            (
+                "fullDrawIndexUint32",
+                core.full_draw_index_uint32 == vk::TRUE,
+            ),
             (
                 "shaderDenormPreserveFloat32",
                 properties12.shader_denorm_preserve_float32 == vk::TRUE,

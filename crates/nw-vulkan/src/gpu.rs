@@ -144,6 +144,8 @@ pub struct Features {
     /// Lets a compute, mesh or task stage require full subgroups.
     pub compute_full_subgroups: bool,
     pub shader_int64: bool,
+    /// Lets indexed draws consume the full UINT32 index range.
+    pub full_draw_index_uint32: bool,
     /// Lets a module zero-initialize workgroup memory (guest LDS).
     pub zero_initialize_workgroup_memory: bool,
     /// Lets a module declare `MaximallyReconvergesKHR`. The caller must also
@@ -428,6 +430,7 @@ impl Gpu {
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_int64(optional.shader_int64)
             .shader_storage_buffer_array_dynamic_indexing(bindless(&optional))
+            .full_draw_index_uint32(optional.full_draw_index_uint32)
             .vertex_pipeline_stores_and_atomics(optional.graphics_stores)
             .fragment_stores_and_atomics(optional.graphics_stores);
         let mut timeline_features = vk::PhysicalDeviceVulkan12Features::default()

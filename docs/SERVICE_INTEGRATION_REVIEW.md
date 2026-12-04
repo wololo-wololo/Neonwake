@@ -8,7 +8,7 @@ in merge ancestry:
 | --- | --- |
 | Startup, teardown and kernel services | #169, #170, #171, #179, #185 |
 | User, controller and audio services | #173, #174, #177, #178, #180, #181, #184, #197 |
-| GPU, display and command builders | #176, #182, #183, #186, #198, #199 |
+| GPU, display and command builders | #176, #182, #183, #186, #198, #199, #200 |
 
 ## Review corrections
 
@@ -32,6 +32,15 @@ in merge ancestry:
 - Built display flips notify registered queues, including accepted prefix flips
   before a later command fails. Each waiting caller receives its event; excess
   events coalesce without work proportional to the guest flip count.
+
+The draw extension also rejects canonical target/index feedback from writable
+shader buffers, checks dimensions and aggregate vertex/raster work before
+expensive processing, validates before expanding dependencies, and coalesces
+duplicate access records. It admits the explicit triangle edge profile only,
+counts writable fragment buffers in device output limits, enables wide-index
+support only when available, uses supported depth layouts and initializes the
+last packed depth word for odd-sized copies. Early draw refusal preserves
+commands that preceded it.
 
 ## Costs and bounds
 

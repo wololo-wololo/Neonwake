@@ -18,7 +18,7 @@ requirement matrix's decision ([Binding](#binding)).
 | `open_display`, `close_display`, `is_open` | Handles 1–4 (`MAX_DISPLAYS`). A closed handle stays invalid until a later open returns it. |
 | `register_buffer(display, index, address, attributes)` | Checks the attributes: one of the [pixel formats](#pixel-formats), 1–8192 pixels, pitch at least the width, and a format the device can present (`supports`, else `UnsupportedFormat`). The range is pitch × height × the format's bytes per pixel. Resolves the whole range to one mapping and takes a nonblocking read lease, released at once, so the range is readable now; no lease is held while registered. Records the mapping identity. Indices 0–15 (`MAX_BUFFERS`); an occupied index is `BufferInUse`. |
 | `unregister_buffer`, `attributes` | Checked against the display and index |
-| `submit(queue, commands, dwords)` | Decodes the commands from canonical memory and executes them in order (`Executor::execute_presenting`). Every earlier submission has published, so this is their fetch point. A flip in the commands is `show` at its place: after every earlier command published, before any later one runs. Returns the submission number and its report: dispatches, transfers, interrupting releases and flips. A refused flip is `Execute(Flip { command, error })`. |
+| `submit(queue, commands, dwords)` | Decodes the commands from canonical memory and executes them in order (`Executor::execute_presenting`). Every earlier submission has published, so this is their fetch point. A flip in the commands is `show` at its place: after every earlier command published, before any later one runs. Returns the submission number and its report: dispatches, draws, transfers, interrupting releases and flips. A refused flip is `Execute(Flip { command, error })`. |
 | `completed(id)` | True for every submission number returned. A submission is complete before `submit` returns. A provider-side query: no guest service exposes it, since no decoded call site asks. |
 | `flip(display, index, argument)` | Accepted only for a registered buffer whose range still resolves to the mapping it was registered with: unmap or remap makes it `StaleBuffer`. A buffer a CPU writer's lease holds is `InvalidRange(Busy)`, not stale. Records the argument, the submission count before the flip and the buffer shown with its canonical backing version, which includes every earlier submission's writes. |
 | `blank(display, argument)` | A flip that shows no buffer, recorded like any other flip. |
@@ -468,7 +468,8 @@ Not served, so a call is a first-stop refusal: the other library calls.
   them as ordering only, because an addressless event writes no guest
   memory, every operation already waits on the accesses it conflicts with
   and batches publish in order, and the host keeps no metadata cache
-  (draws are refused). The hardware index is the one the decoder requires,
+  (a draw writes its target through `resolve.comp` inside its batch). The
+  hardware index is the one the decoder requires,
   so no other event mode can be written. Any other event stays refused
   (enforced by `only_the_listed_events_have_a_packet`,
   `addressless_flushes_require_their_engine_and_hardware_index` and

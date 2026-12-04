@@ -3,7 +3,7 @@
 //! every packet here is written from the public AMD packet layouts the
 //! decoder documents, not captured from a title.
 
-use crate::decode::reg;
+use crate::decode::{RegSpace, reg};
 use crate::ordered::reg as launch;
 use crate::pm4::op;
 use crate::type3_header;
@@ -144,5 +144,202 @@ pub fn wait_equal(address: u64, reference: u32) -> Vec<u32> {
             !0,
             10,
         ],
+    )
+}
+
+/// A draw's register state in the shape [`crate::graphics`] models.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawSetup {
+    /// The NGG passthrough vertex program, 256-byte aligned.
+    pub vertex: u64,
+    /// The pixel program, 256-byte aligned.
+    pub pixel: u64,
+    /// The linear `COLOR_8_8_8_8` UNORM target, 256-byte aligned.
+    pub target: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: bool,
+    /// Both stages run in wave32, else wave64.
+    pub wave32: bool,
+    /// `NUM_INTERP`; the vertex program exports this many params (at
+    /// least one).
+    pub interpolants: u32,
+    /// `SPI_PS_INPUT_ENA` and `SPI_PS_INPUT_ADDR`.
+    pub inputs: u32,
+    pub vertex_user_data: Vec<u32>,
+    pub pixel_user_data: Vec<u32>,
+    /// `ES_VGPR_COMP_CNT` 3: the instance index in v8.
+    pub instance_index: bool,
+    /// `PA_SU_SC_MODE_CNTL`: cull and face bits.
+    pub cull: u32,
+}
+
+impl DrawSetup {
+    /// Every register [`DrawSetup`] writes, as (space, offset, value), in
+    /// the order [`draw_state`] writes them. The viewport maps clip space
+    /// onto the whole target with y down; every scissor is the target.
+    pub fn registers(&self) -> Vec<(RegSpace, u32, u32)> {
+        use crate::graphics::reg as g;
+        let wave = |bit: u32| if self.wave32 { 1u32 << bit } else { 0 };
+        let user = |n: usize| (n as u32 & 0x1F) << 1 | (n as u32 >> 5) << 27;
+        let extent = self.width | self.height << 16;
+        let half = |v: u32| (v as f32 / 2.0).to_bits();
+        let mut r = vec![
+            (
+                RegSpace::Sh,
+                g::SPI_SHADER_PGM_LO_ES,
+                (self.vertex >> 8) as u32,
+            ),
+            (
+                RegSpace::Sh,
+                g::SPI_SHADER_PGM_HI_ES,
+                (self.vertex >> 40) as u32,
+            ),
+            (RegSpace::Sh, g::SPI_SHADER_PGM_RSRC1_GS, 0xC0 << 12),
+            (
+                RegSpace::Sh,
+                g::SPI_SHADER_PGM_RSRC2_GS,
+                user(self.vertex_user_data.len()) | (u32::from(self.instance_index) * 3) << 16,
+            ),
+            (
+                RegSpace::Sh,
+                g::SPI_SHADER_PGM_LO_PS,
+                (self.pixel >> 8) as u32,
+            ),
+            (
+                RegSpace::Sh,
+                g::SPI_SHADER_PGM_HI_PS,
+                (self.pixel >> 40) as u32,
+            ),
+            (RegSpace::Sh, g::SPI_SHADER_PGM_RSRC1_PS, 0xC0 << 12),
+            (
+                RegSpace::Sh,
+                g::SPI_SHADER_PGM_RSRC2_PS,
+                user(self.pixel_user_data.len()),
+            ),
+        ];
+        for (i, &w) in self.vertex_user_data.iter().enumerate() {
+            r.push((RegSpace::Sh, g::SPI_SHADER_USER_DATA_GS_0 + i as u32, w));
+        }
+        for (i, &w) in self.pixel_user_data.iter().enumerate() {
+            r.push((RegSpace::Sh, g::SPI_SHADER_USER_DATA_PS_0 + i as u32, w));
+        }
+        let context = [
+            (
+                g::VGT_SHADER_STAGES_EN,
+                2 << 3 | 1 << 13 | 1 << 25 | wave(22),
+            ),
+            (g::SPI_VS_OUT_CONFIG, (self.interpolants.max(1) - 1) << 1),
+            (g::SPI_PS_INPUT_ENA, self.inputs),
+            (g::SPI_PS_INPUT_ADDR, self.inputs),
+            (g::SPI_PS_IN_CONTROL, self.interpolants | wave(15)),
+            (g::SPI_BARYC_CNTL, 0),
+            (g::SPI_SHADER_IDX_FORMAT, 1),
+            (g::SPI_SHADER_POS_FORMAT, 4),
+            (g::SPI_SHADER_Z_FORMAT, 0),
+            (g::SPI_SHADER_COL_FORMAT, 9),
+            (g::CB_TARGET_MASK, 0xF),
+            (g::CB_SHADER_MASK, 0xF),
+            (g::CB_COLOR_CONTROL, 1 << 4 | 0xCC << 16),
+            (g::CB_BLEND0_CONTROL, 0),
+            (g::CB_COLOR0_BASE, (self.target >> 8) as u32),
+            (g::CB_COLOR0_BASE_EXT, (self.target >> 40) as u32),
+            (g::CB_COLOR0_VIEW, 0),
+            (g::CB_COLOR0_INFO, 10 << 2 | u32::from(self.bgra) << 11),
+            (g::CB_COLOR0_ATTRIB, 0),
+            (
+                g::CB_COLOR0_ATTRIB2,
+                (self.height - 1) | (self.width - 1) << 14,
+            ),
+            (g::CB_COLOR0_ATTRIB3, 1 << 24 | 1 << 27),
+            (g::DB_DEPTH_CONTROL, 0),
+            (g::DB_SHADER_CONTROL, 1 << 11),
+            (g::DB_ALPHA_TO_MASK, 0),
+            (g::PA_SC_AA_CONFIG, 0),
+            (g::PA_SC_AA_MASK_X0Y0_X1Y0, u32::MAX),
+            (g::PA_SC_AA_MASK_X0Y1_X1Y1, u32::MAX),
+            (g::PA_SC_CONSERVATIVE_RASTERIZATION_CNTL, 0),
+            (g::PA_CL_VRS_CNTL, 0),
+            (g::PA_CL_VTE_CNTL, 0x43F),
+            (g::PA_CL_VS_OUT_CNTL, 0),
+            (g::PA_SU_VTX_CNTL, 0x2D),
+            (g::PA_SC_WINDOW_OFFSET, 0),
+            (g::PA_SC_CLIPRECT_RULE, 0xFFFF),
+            (g::PA_SC_EDGERULE, 0xAAAA_AAAA),
+            (g::PA_SC_MODE_CNTL_0, 1 << 1),
+            (g::PA_CL_CLIP_CNTL, 1 << 19 | 1 << 21 | 1 << 24),
+            (g::PA_SU_SC_MODE_CNTL, self.cull),
+            (g::PA_CL_VPORT_XSCALE, half(self.width)),
+            (g::PA_CL_VPORT_XSCALE + 1, half(self.width)),
+            (
+                g::PA_CL_VPORT_XSCALE + 2,
+                (-(self.height as f32) / 2.0).to_bits(),
+            ),
+            (g::PA_CL_VPORT_XSCALE + 3, half(self.height)),
+            (g::PA_SC_SCREEN_SCISSOR_TL, 0),
+            (g::PA_SC_SCREEN_SCISSOR_BR, extent),
+            (g::PA_SC_WINDOW_SCISSOR_TL, 1 << 31),
+            (g::PA_SC_WINDOW_SCISSOR_BR, extent),
+            (g::PA_SC_GENERIC_SCISSOR_TL, 1 << 31),
+            (g::PA_SC_GENERIC_SCISSOR_BR, extent),
+            (g::PA_SC_VPORT_SCISSOR_0_TL, 0),
+            (g::PA_SC_VPORT_SCISSOR_0_BR, extent),
+        ];
+        r.extend(context.map(|(o, v)| (RegSpace::Context, o, v)));
+        for k in 0..self.interpolants {
+            r.push((RegSpace::Context, g::SPI_PS_INPUT_CNTL_0 + k, k));
+        }
+        let uconfig = [
+            (g::VGT_PRIMITIVE_TYPE, 4),
+            (g::GE_MIN_VTX_INDX, 0),
+            (g::GE_MAX_VTX_INDX, u32::MAX),
+            (g::GE_INDX_OFFSET, 0),
+            (g::GE_MULTI_PRIM_IB_RESET_EN, 0),
+        ];
+        r.extend(uconfig.map(|(o, v)| (RegSpace::Uconfig, o, v)));
+        r
+    }
+}
+
+/// One `SET_*_REG` packet per register of `registers`.
+pub fn set_registers(registers: &[(RegSpace, u32, u32)]) -> Vec<u32> {
+    registers
+        .iter()
+        .flat_map(|&(space, offset, value)| {
+            let opcode = match space {
+                RegSpace::Config => op::SET_CONFIG_REG,
+                RegSpace::Sh => op::SET_SH_REG,
+                RegSpace::Context => op::SET_CONTEXT_REG,
+                RegSpace::Uconfig => op::SET_UCONFIG_REG,
+            };
+            packet(opcode, &[offset, value])
+        })
+        .collect()
+}
+
+/// The register state of `setup` ([`DrawSetup::registers`]).
+pub fn draw_state(setup: &DrawSetup) -> Vec<u32> {
+    set_registers(&setup.registers())
+}
+
+pub fn num_instances(instances: u32) -> Vec<u32> {
+    packet(op::NUM_INSTANCES, &[instances])
+}
+
+/// `DRAW_INDEX_AUTO` of `vertices` vertices, auto-index source.
+pub fn draw_auto(vertices: u32) -> Vec<u32> {
+    packet(op::DRAW_INDEX_AUTO, &[vertices, 2])
+}
+
+/// `INDEX_TYPE`: 0 16-bit, 1 32-bit, 2 8-bit.
+pub fn index_type(index: u32) -> Vec<u32> {
+    packet(op::INDEX_TYPE, &[index])
+}
+
+/// `DRAW_INDEX_2` of `count` indices at `indices`, DMA source.
+pub fn draw_indexed(indices: u64, count: u32) -> Vec<u32> {
+    packet(
+        op::DRAW_INDEX_2,
+        &[count, indices as u32, (indices >> 32) as u32, count, 0],
     )
 }

@@ -626,23 +626,7 @@ pub fn run_graphics(
         limits,
         messages,
     } = open(index)?;
-    let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
-    let feature = |name| has_feature(details, name);
-    if !(runs_waves(details, v, vk::ShaderStageFlags::VERTEX)
-        && runs_waves(details, p, vk::ShaderStageFlags::FRAGMENT))
-    {
-        return Err(Error::UnsupportedWave);
-    }
-    let supported = graphics_limits(&limits, v, p, targets)
-        && feature("vertexPipelineStoresAndAtomics")
-        && feature("fragmentStoresAndAtomics")
-        && feature("shaderDemoteToHelperInvocation")
-        && (!p.barycentric || feature("fragmentShaderBarycentric"))
-        && has_float_controls(details, v)
-        && has_float_controls(details, p);
-    if !supported {
-        return Err(Error::UnsupportedDevice);
-    }
+    graphics_support(&profile, &limits, v, p, targets)?;
     let features = Features {
         shader_int64: v.int64 || p.int64,
         maximal_reconvergence: true,
@@ -685,6 +669,40 @@ pub fn run_graphics(
     })
 }
 
+/// Fails with [`Error::UnsupportedWave`] unless the device runs the vertex
+/// module as `LaneWave` vertices and the pixel module as `QuadWave` quads,
+/// and with [`Error::UnsupportedDevice`] unless it has `targets` color
+/// attachments, the interface components, stores in both stages, demotion,
+/// (for a pixel module that interpolates) fragment barycentrics and the
+/// float controls the modules declare. The quad control and reconvergence
+/// the pixel module needs come with its Quad-wave selection. O(1).
+pub(crate) fn graphics_support(
+    profile: &Profile,
+    limits: &vk::PhysicalDeviceLimits,
+    v: &Interface,
+    p: &Interface,
+    targets: u32,
+) -> Result<(), Error> {
+    let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
+    let feature = |name| has_feature(details, name);
+    if !(runs_waves(details, v, vk::ShaderStageFlags::VERTEX)
+        && runs_waves(details, p, vk::ShaderStageFlags::FRAGMENT))
+    {
+        return Err(Error::UnsupportedWave);
+    }
+    let supported = graphics_limits(limits, v, p, targets)
+        && feature("vertexPipelineStoresAndAtomics")
+        && feature("fragmentStoresAndAtomics")
+        && feature("shaderDemoteToHelperInvocation")
+        && (!p.barycentric || feature("fragmentShaderBarycentric"))
+        && has_float_controls(details, v)
+        && has_float_controls(details, p);
+    if !supported {
+        return Err(Error::UnsupportedDevice);
+    }
+    Ok(())
+}
+
 fn graphics_limits(
     limits: &vk::PhysicalDeviceLimits,
     vertex: &Interface,
@@ -696,14 +714,15 @@ fn graphics_limits(
     let param_components = |params: u32| 4 * (32 - params.leading_zeros());
     let vertex_components = param_components(vertex.params) + 4; // Position
     let pixel_components = param_components(pixel.params) + pixel.pixel_builtin_components;
-    // Only the declared color outputs and one fragment status buffer count
-    // against the combined output limit (VUID-RuntimeSpirv-Location-06428).
-    let pixel_outputs = pixel.targets.count_ones() + 1;
+    // The combined output limit includes the color outputs, the status
+    // storage buffer and any guest storage the fragment shader could write
+    // (VUID-RuntimeSpirv-Location-06428).
+    let pixel_outputs = u64::from(pixel.targets.count_ones()) + 1 + u64::from(pixel.buffers);
     targets <= limits.max_color_attachments
         && targets <= limits.max_fragment_output_attachments
         && vertex_components <= limits.max_vertex_output_components
         && pixel_components <= limits.max_fragment_input_components
-        && pixel_outputs <= limits.max_fragment_combined_output_resources
+        && pixel_outputs <= u64::from(limits.max_fragment_combined_output_resources)
 }
 
 /// A draw's status words, target pixels and pipeline creation time.
@@ -991,6 +1010,10 @@ mod tests {
         p.targets |= 1 << 3;
         assert!(!graphics_limits(&limits, &v, &p, 4));
         p.targets = 0b1000_0011;
+        assert!(graphics_limits(&limits, &v, &p, 8));
+        p.buffers = 1;
+        assert!(!graphics_limits(&limits, &v, &p, 8));
+        limits.max_fragment_combined_output_resources += 1;
         assert!(graphics_limits(&limits, &v, &p, 8));
         limits.max_fragment_output_attachments -= 1;
         assert!(!graphics_limits(&limits, &v, &p, 8));

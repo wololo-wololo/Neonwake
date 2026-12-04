@@ -245,6 +245,10 @@ fn resource_errors_are_guest_codes_and_refused_commands_stop_the_session() {
             command: 0,
             error: ScheduleError::GuestGroups,
         },
+        Execution::Schedule {
+            command: 0,
+            error: ScheduleError::GuestColor,
+        },
     ];
     for refusal in refusals {
         assert_eq!(stop(E::Execute(refusal)), Error::UnsupportedProfile);
