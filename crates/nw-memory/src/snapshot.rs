@@ -78,44 +78,26 @@ impl MappingSnapshot {
     /// O(log M + S log S) time and O(S) memory for S total mapping spans.
     /// This grants no byte ownership; the snapshot pins translation only.
     pub fn overlaps(&self, a: ByteRange, b: ByteRange) -> Result<bool, Error> {
-        for range in [a, b] {
-            self.check_access(
-                range.start(),
-                usize::try_from(range.len()).map_err(|_| Error::Overflow)?,
-                false,
-            )?;
-        }
-        let first = |range: ByteRange| -> Result<_, Error> {
-            let info = self.mapping_at(range.start())?;
-            let within = range.start.0 - info.mapping.range.start.0;
-            Ok((
-                info.backing,
-                info.offset as u64 + within,
-                range.len() <= info.mapping.range.len() - within,
-            ))
-        };
-        let (ab, ao, ac) = first(a)?;
-        let (bb, bo, bc) = first(b)?;
-        if ac && bc {
-            return Ok(ab == bb && ao < bo + b.len() && bo < ao + a.len());
+        let mut a = self.canonical_spans(a)?.peekable();
+        let mut b = self.canonical_spans(b)?.peekable();
+        let first_a = a.next().ok_or(Error::OutOfBounds)?;
+        let first_b = b.next().ok_or(Error::OutOfBounds)?;
+        if a.peek().is_none() && b.peek().is_none() {
+            let (a_backing, a_start, a_end) = first_a;
+            let (b_backing, b_start, b_end) = first_b;
+            return Ok(a_backing == b_backing && a_start < b_end && b_start < a_end);
         }
         let mut spans = Vec::new();
-        for (side, range) in [a, b].into_iter().enumerate() {
-            let index = self
-                .entries
-                .partition_point(|e| e.mapping.range.start <= range.start)
-                - 1; // Complete coverage was checked above.
-            let end = range.start.0 + range.len();
-            for info in &self.entries[index..] {
-                let mapping = info.mapping.range;
-                if mapping.start.0 >= end {
-                    break;
-                }
-                let start = range.start.0.max(mapping.start.0);
-                let stop = end.min(mapping.start.0 + mapping.len());
-                let offset = info.offset as u64 + (start - mapping.start.0);
+        for (side, intervals) in [
+            std::iter::once(first_a).chain(a),
+            std::iter::once(first_b).chain(b),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (backing, start, end) in intervals {
                 spans.try_reserve(1).map_err(|_| Error::Capacity)?;
-                spans.push((info.backing, offset, offset + (stop - start), side));
+                spans.push((backing, start, end, side));
             }
         }
         spans.sort_unstable_by_key(|&(backing, start, _, side)| (backing, start, side));
@@ -132,6 +114,57 @@ impl MappingSnapshot {
             ends[side] = ends[side].max(end);
         }
         Ok(false)
+    }
+
+    /// Whether distinct bytes in a readable guest range resolve to the same
+    /// backing byte. O(log M) time and no allocation for one mapping; otherwise
+    /// O(log M + S log S) time and O(S) memory for S spans. No byte ownership
+    /// is granted.
+    pub fn range_has_aliases(&self, range: ByteRange) -> Result<bool, Error> {
+        let mut spans = self.canonical_spans(range)?.peekable();
+        let first = spans.next().ok_or(Error::OutOfBounds)?;
+        if spans.peek().is_none() {
+            return Ok(false);
+        }
+        let mut intervals = Vec::new();
+        for span in std::iter::once(first).chain(spans) {
+            intervals.try_reserve(1).map_err(|_| Error::Capacity)?;
+            intervals.push(span);
+        }
+        intervals.sort_unstable_by_key(|&(backing, start, _)| (backing, start));
+        Ok(intervals.windows(2).any(|pair| {
+            let (a, _, end) = pair[0];
+            let (b, start, _) = pair[1];
+            a == b && start < end
+        }))
+    }
+
+    /// Project a fully checked readable range to its half-open backing
+    /// intervals in guest address order.
+    fn canonical_spans(
+        &self,
+        range: ByteRange,
+    ) -> Result<impl Iterator<Item = (BackingId, u64, u64)> + '_, Error> {
+        self.check_access(
+            range.start(),
+            usize::try_from(range.len()).map_err(|_| Error::Overflow)?,
+            false,
+        )?;
+        let index = self
+            .entries
+            .partition_point(|e| e.mapping.range.start <= range.start)
+            - 1; // Complete coverage was checked above.
+        let end = range.start.0 + range.len();
+        Ok(self.entries[index..]
+            .iter()
+            .take_while(move |info| info.mapping.range.start.0 < end)
+            .map(move |info| {
+                let mapping = info.mapping.range;
+                let start = range.start.0.max(mapping.start.0);
+                let stop = end.min(mapping.start.0 + mapping.len());
+                let offset = info.offset as u64 + (start - mapping.start.0);
+                (info.backing, offset, offset + (stop - start))
+            }))
     }
 }
 impl Drop for MappingSnapshot {
@@ -270,6 +303,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn one_range_detects_repeated_backing_bytes_but_allows_adjacency() {
+        let m = Memory::new(1024);
+        let backing = m.allocate(128).unwrap();
+        let range = |at, len| ByteRange::new(GuestVa(at), len).unwrap();
+        for (at, offset, protection) in [
+            (0x1000, 0, Protection::ReadWrite),
+            (0x1010, 16, Protection::ReadWrite),
+            (0x1020, 24, Protection::ReadWrite),
+            (0x1030, 40, Protection::None),
+        ] {
+            m.map(range(at, 16), backing, offset, protection).unwrap();
+        }
+        let snapshot = m.snapshot_mappings(4).unwrap();
+        assert_eq!(snapshot.range_has_aliases(range(0x1000, 16)), Ok(false));
+        assert_eq!(snapshot.range_has_aliases(range(0x1000, 32)), Ok(false));
+        assert_eq!(snapshot.range_has_aliases(range(0x1000, 48)), Ok(true));
+        // The clipped portions of these two mappings do not share bytes.
+        assert_eq!(snapshot.range_has_aliases(range(0x101e, 4)), Ok(false));
+        // A self-alias earlier in the range cannot mask a permission fault.
+        assert_eq!(
+            snapshot.range_has_aliases(range(0x1000, 49)),
+            Err(Error::Permission)
+        );
     }
 
     #[test]

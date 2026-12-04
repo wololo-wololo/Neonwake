@@ -577,12 +577,11 @@ impl Executor {
                 reads.lock().ok()?.push(address);
                 Some(u32::from_le_bytes(word))
             };
-            let (resources, _) =
-                nw_shader::memory::materialize_with(&lowered.plan, launch.user_data(), &read)
-                    .map_err(|_| Error::Resources {
-                        command,
-                        what: "descriptors",
-                    })?;
+            // Stale pointer words can make materialization fail before it
+            // reaches a descriptor. Retain that provisional result until
+            // every successful read has been checked for an earlier writer.
+            let materialized =
+                nw_shader::memory::materialize_with(&lowered.plan, launch.user_data(), &read);
             // A poisoned list would hide which words were read, and so a
             // hazard: refuse rather than assume none.
             let reads = reads.into_inner().map_err(|_| Error::Resources {
@@ -607,9 +606,16 @@ impl Executor {
             }
             if stale {
                 self.flush(scheduler, batch, command, report)?;
+                // Flush empties the batch; this retry cannot encounter
+                // another unpublished writer from the same command prefix.
                 continue;
             }
-            break resources;
+            break materialized
+                .map_err(|_| Error::Resources {
+                    command,
+                    what: "descriptors",
+                })?
+                .0;
         };
         let unsupported = |what| Error::Resources { command, what };
         if !resources.images.is_empty() || !resources.samplers.is_empty() {

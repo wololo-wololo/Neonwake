@@ -6,6 +6,9 @@
 //! provider run without the `gpu` feature.
 #![cfg_attr(not(feature = "gpu"), allow(dead_code))]
 use super::*;
+
+#[path = "dispatch_gpu_alias_tests.rs"]
+mod alias_tests;
 use crate::coordinator::{AddressMode, CheckedCanonicalPort, Participant, Reply, Wakeup};
 use crate::services::ReadLimits;
 use crate::services::preflight::{Import, check};

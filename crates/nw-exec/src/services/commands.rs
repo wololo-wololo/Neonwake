@@ -115,9 +115,10 @@ impl Packet {
     }
 }
 
-/// Serves one builder call. O(1) for a fixed packet: one object read and
-/// two writes, each O(log M + k) for M mappings; padding adds one write per
-/// `MAX_NOP_DWORDS` dwords.
+/// Serves one builder call. A fixed packet performs a constant number of
+/// checks and copies. Canonical alias checks across S mapping spans cost
+/// O(log M + S log S) for M mappings and allocate only for fragmented
+/// ranges. Padding writes one header and payload prefix per NOP packet.
 pub(super) fn serve<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     service: Service,
@@ -207,15 +208,10 @@ fn append<P: MemoryPort>(
         .checked_add(packet.len())
         .filter(|&next| cursor.is_multiple_of(4) && limit.is_some_and(|limit| next <= limit))
         .ok_or(Error::UnsupportedProfile)?;
-    // Preflight the complete output before comparing canonical identities.
+    let output = packet_range(access, cursor, packet)?;
     // A distant guest VA may alias the object's beginning, cursor or callback.
-    let len = usize::try_from(packet.len()).map_err(|_| Error::UnsupportedProfile)?;
-    if checked(access.check(GuestVa(cursor), len, true))?.is_err() {
-        return Err(Error::UnsupportedProfile);
-    }
     let object_range = ByteRange::new(object, u64::from(COMMAND_BUFFER_LEN))?;
-    let packet_range = ByteRange::new(GuestVa(cursor), packet.len())?;
-    if access.ranges_overlap(object_range, packet_range)? {
+    if access.ranges_overlap(object_range, output)? {
         return Err(Error::UnsupportedProfile);
     }
     packet.write(access, cursor)?;
@@ -234,24 +230,28 @@ fn set_nop<P: MemoryPort>(
     if !at.is_multiple_of(4) {
         return Err(Error::UnsupportedProfile);
     }
-    place(access, at, &packet)?;
+    if packet.len() != 0 {
+        packet_range(access, at, &packet)?;
+        packet.write(access, at)?;
+    }
     Ok(Ok(at))
 }
 
-/// Checks `packet`'s range at `at` writable, then writes it; a refused
-/// range stops the session with nothing written. Nothing is checked or
-/// written for an empty packet.
-fn place<P: MemoryPort>(
-    access: &mut ServiceAccess<'_, P>,
+/// Checks a nonempty packet's entire destination before either builder can
+/// write. Distinct guest bytes must have distinct canonical backing bytes
+/// so one command header cannot overwrite another through an alias.
+fn packet_range<P: MemoryPort>(
+    access: &ServiceAccess<'_, P>,
     at: u64,
     packet: &Packet,
-) -> Result<(), Error> {
-    if packet.len() == 0 {
-        return Ok(());
-    }
+) -> Result<ByteRange, Error> {
     let len = usize::try_from(packet.len()).map_err(|_| Error::UnsupportedProfile)?;
     if checked(access.check(GuestVa(at), len, true))?.is_err() {
         return Err(Error::UnsupportedProfile);
     }
-    packet.write(access, at)
+    let range = ByteRange::new(GuestVa(at), packet.len())?;
+    if access.range_has_aliases(range)? {
+        return Err(Error::UnsupportedProfile);
+    }
+    Ok(range)
 }

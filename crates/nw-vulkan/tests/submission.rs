@@ -296,6 +296,78 @@ fn code_written_through_an_alias_runs_after_the_barrier() {
 
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
+fn stale_descriptor_pointer_errors_retry_after_the_alias_writer_publishes() {
+    const TABLE: u64 = 0x10_0070_0000;
+    const ALIAS: u64 = 0x10_0080_0000;
+    let m = memory();
+    let backing = m.allocate(4096).unwrap();
+    for base in [TABLE, ALIAS] {
+        m.map(
+            ByteRange::new(GuestVa(base), 4096).unwrap(),
+            backing,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    }
+    // Load the table pointer into s[16:17], then the two V#s into
+    // s[0:7]. The original program still takes its addend from s8.
+    let code = [
+        smem(0x01, 16, 0, 0, NULL),
+        vec![sopp(0x0C, 0)],
+        smem(0x03, 0, 8, 0, NULL),
+        vec![sopp(0x0C, 0)],
+        program(),
+    ]
+    .concat();
+    m.write_exact(GuestVa(CODE), &bytes(&code)).unwrap();
+    m.write_exact(GuestVa(C), &bytes(&user(A, B, 0)[..8]))
+        .unwrap();
+    let input: Vec<u32> = (0..WORDS as u32).collect();
+    m.write_exact(GuestVa(A), &bytes(&input)).unwrap();
+    let data = [TABLE as u32, (TABLE >> 32) as u32, 0, 0, 0, 0, 0, 0, 17];
+    let mut executed = 0;
+    for (device, mut scheduler) in schedulers(&m) {
+        for wave32 in [true, false] {
+            let mut executor = Executor::new(scheduler.device_waves());
+            m.write_exact(GuestVa(TABLE), &[0; 8]).unwrap();
+            let launch = [
+                program_state(),
+                user_data(&data),
+                dispatch([GROUPS, 1, 1], wave32),
+            ]
+            .concat();
+            // Without a producer the same null pointer must still refuse.
+            let decoded = decode_submission(&m, &launch);
+            match executor.execute(&mut scheduler, &decoded) {
+                Err(Error::Wave { .. }) => continue,
+                Err(Error::Resources {
+                    what: "descriptors",
+                    ..
+                }) => {}
+                other => panic!("device {device}: missing pointer: {other:?}"),
+            }
+            // The initially missing data is provisional: an earlier alias
+            // write publishes the pointer that materialization must retry.
+            let words = [write_data(ALIAS, &[C as u32, (C >> 32) as u32]), launch].concat();
+            let decoded = decode_submission(&m, &words);
+            let report = executor.execute(&mut scheduler, &decoded).unwrap();
+            assert_eq!(report.dispatches, 1);
+            assert_eq!(
+                read(&m, B, WORDS),
+                input.iter().map(|value| value + 17).collect::<Vec<_>>(),
+                "device {device}, wave32 {wave32}: the published table was used"
+            );
+            executed += 1;
+        }
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+    assert!(executed > 0, "no supported wave executed the regression");
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
 fn unexecutable_commands_are_refused_after_earlier_work_publishes() {
     let input: Vec<u32> = (0..WORDS as u32).collect();
     let m = memory();

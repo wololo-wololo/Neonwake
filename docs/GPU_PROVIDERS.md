@@ -590,8 +590,8 @@ Not served, so a call is a first-stop refusal: the other library calls.
 | Registering `count` buffers | O(count) entries copied (at most 512 bytes) and registered |
 | Unregistering a set | O(`MAX_BUFFERS`) |
 | Submission | The decoder's and executor's documented costs; a flip in the commands adds one flush and one O(log M) flip |
-| A builder call | O(1): one 0x38-byte object read, at most a 28-byte packet and an 8-byte cursor write, each O(log M) to check |
-| Padding `n` dwords | One range check, then one write of at most 8 bytes per 0x4000 dwords: O(n / 0x4000 · log M) |
+| A builder call | A fixed packet performs a constant number of checks and copies. Canonical alias checks use O(log M) time and no allocation for single mappings, or O(log M + S log S) time and O(S) memory over S mapping spans. |
+| Padding `n` dwords | Checks the full writable destination for canonical self-aliasing before issuing one write of at most 8 bytes per 0x4000 dwords. Appending also checks that the output and command object are disjoint in canonical memory. |
 | A guest service call | O(1) dispatch and identity check, plus marshalling and the call above |
 
 Displays and buffers are fixed arrays, so nothing grows per frame.

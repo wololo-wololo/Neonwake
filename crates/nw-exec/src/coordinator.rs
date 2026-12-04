@@ -111,6 +111,11 @@ pub trait MemoryPort: Send {
     fn ranges_overlap(&self, _epoch: u64, _a: ByteRange, _b: ByteRange) -> Result<bool, Error> {
         Err(Error::UnsupportedProfile)
     }
+    /// Whether distinct guest bytes in one range alias in the current frozen
+    /// address space. Ports without canonical identity refuse.
+    fn range_has_aliases(&self, _epoch: u64, _range: ByteRange) -> Result<bool, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// One indivisible scalar transaction. The coordinator holds its mutex for
     /// the complete operation; unsupported ports reject before touching bytes.
     fn atomic(
@@ -1424,6 +1429,19 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
         }
         state.port.ranges_overlap(self.epoch, a, b)
     }
+    /// Whether distinct guest bytes in a readable range alias in this epoch.
+    pub fn range_has_aliases(&self, range: ByteRange) -> Result<bool, Error> {
+        self.check(
+            range.start(),
+            usize::try_from(range.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.range_has_aliases(self.epoch, range)
+    }
 }
 impl<P: MemoryPort> Drop for ServiceAccess<'_, P> {
     /// A service that unwinds leaves access lent: end the session.
@@ -1987,6 +2005,19 @@ impl MemoryPort for ModelPort {
             _ => return Err(Error::OutOfOrder),
         };
         Ok(space.overlaps(a, b)?)
+    }
+    fn range_has_aliases(&self, epoch: u64, range: ByteRange) -> Result<bool, Error> {
+        self.resolve(
+            epoch,
+            range.start(),
+            usize::try_from(range.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        let space = match &self.state {
+            PortState::Active { space, .. } | PortState::Sealed { space, .. } => space,
+            _ => return Err(Error::OutOfOrder),
+        };
+        Ok(space.range_has_aliases(range)?)
     }
     fn claim_stack_frame(&self, epoch: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
         self.resolve(epoch, address, 16, true)?;

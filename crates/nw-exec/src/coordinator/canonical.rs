@@ -231,6 +231,10 @@ impl MemoryPort for CheckedCanonicalPort {
         self.access(epoch)?;
         Ok(self.snapshot()?.overlaps(a, b)?)
     }
+    fn range_has_aliases(&self, epoch: u64, range: nw_memory::ByteRange) -> Result<bool, Error> {
+        self.access(epoch)?;
+        Ok(self.snapshot()?.range_has_aliases(range)?)
+    }
 
     fn read(&mut self, epoch: u64, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         self.check(epoch, address, out.len(), false)?;

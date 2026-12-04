@@ -2390,8 +2390,10 @@ impl Dispatcher {
                     let after = self.gpu.as_deref_mut().ok_or(Error::Host)?.flip_counts()?;
                     for (i, (before, after)) in before.into_iter().zip(after).enumerate() {
                         let flips = after.checked_sub(before).ok_or(Error::Host)?;
-                        self.flips
-                            .flipped_many(i as u32 + 1, flips, &mut self.sync.waits)?;
+                        if flips != 0 {
+                            self.flips
+                                .flipped_many(i as u32 + 1, flips, &mut self.sync.waits)?;
+                        }
                     }
                 }
                 // Accepted prefix flips remain observable even if a later
