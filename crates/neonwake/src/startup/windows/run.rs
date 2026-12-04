@@ -24,10 +24,10 @@ use nw_loader::container::{
 use nw_memory::{ByteRange, GuestVa};
 use std::{
     ffi::{OsStr, OsString},
-    fs::OpenOptions,
-    io::Write,
+    fs::{File, OpenOptions},
+    io::{ErrorKind, Write},
     num::NonZeroU64,
-    path::{PathBuf, absolute},
+    path::{Path, absolute},
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -429,6 +429,51 @@ fn unavailable(reason: &str) -> ExitCode {
     ExitCode::from(3)
 }
 
+/// A failure after the worker launched. The worker may have executed guest
+/// instructions, so the line claims neither execution nor its absence.
+fn unreported(reason: &str) -> ExitCode {
+    println!(
+        r#"{{"startup":"untested","command":"startup-run","reason":"{reason}","execution":"unreported"}}"#
+    );
+    ExitCode::from(3)
+}
+
+/// The private evidence file, created new before the worker launches so that
+/// every refusal of its path happens while nothing has executed. Removed on
+/// drop unless a record was written to it.
+struct Evidence<'a> {
+    path: &'a Path,
+    file: File,
+    written: bool,
+}
+impl<'a> Evidence<'a> {
+    fn create(path: &'a Path) -> Result<Self, &'static str> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists => "evidence-exists",
+                ErrorKind::NotFound => "evidence-directory-unavailable",
+                _ => "evidence-unavailable",
+            })?;
+        Ok(Self {
+            path,
+            file,
+            written: false,
+        })
+    }
+}
+impl Drop for Evidence<'_> {
+    fn drop(&mut self) {
+        if !self.written {
+            // Best effort: an empty or partial file this run created is not
+            // evidence. A failed removal leaves only that file behind.
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let Some(options) = parse(args) else {
         eprintln!(
@@ -450,16 +495,12 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let Ok(evidence) = options.evidence.map(absolute).transpose() else {
         return unavailable("evidence-path-unavailable");
     };
-    // Refuse an existing evidence file before running; it is created new later.
-    if evidence.as_ref().is_some_and(|p| p.exists()) {
-        return unavailable("evidence-exists");
-    }
-    if evidence
-        .as_ref()
-        .is_some_and(|p| !p.parent().is_some_and(|d| d.is_dir()))
-    {
-        return unavailable("evidence-directory-unavailable");
-    }
+    // Create the evidence file before anything runs: an existing file, a
+    // missing directory or any other refusal of the path never follows a run.
+    let mut evidence = match evidence.as_deref().map(Evidence::create).transpose() {
+        Ok(evidence) => evidence,
+        Err(reason) => return unavailable(reason),
+    };
     let Ok(executable) = std::env::current_exe() else {
         return unavailable("worker-path-unavailable");
     };
@@ -512,7 +553,8 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
                 && r.counts[14] == options.budget
         });
     let Some(record) = record else {
-        // Never forward raw worker output or OS error text.
+        // Never forward raw worker output or OS error text. The worker ran,
+        // so whether it executed guest instructions is not known here.
         let reason = if matches!(report.stop, Stop::Deadline) {
             "worker-deadline"
         } else if !matches!(report.exit, ExitObservation::Exited(0)) {
@@ -520,12 +562,13 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         } else {
             "worker-protocol-incomplete"
         };
-        return unavailable(reason);
+        return unreported(reason);
     };
-    if let Some(path) = &evidence
-        && write_evidence(path, &record).is_err()
-    {
-        return unavailable("evidence-write-failed");
+    if let Some(evidence) = &mut evidence {
+        if write_evidence(&mut evidence.file, &record).is_err() {
+            return unreported("evidence-write-failed");
+        }
+        evidence.written = true;
     }
     print_public(&record, manifest.is_some(), evidence.is_some());
     ExitCode::from(3)
@@ -585,8 +628,9 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
     );
 }
 
-/// The private coordinates and the public fields, in a new file only.
-fn write_evidence(path: &PathBuf, record: &Record) -> std::io::Result<()> {
+/// The private coordinates and the public fields, into the evidence file the
+/// parent created new before the run.
+fn write_evidence(file: &mut File, record: &Record) -> std::io::Result<()> {
     let p = &record.private;
     let opt = |v: u64| {
         if v == NONE {
@@ -614,7 +658,6 @@ fn write_evidence(path: &PathBuf, record: &Record) -> std::io::Result<()> {
         opt(p[5]),
         record.identity,
     );
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
 }
@@ -1258,6 +1301,27 @@ mod tests {
             r.class = Class::EntryReturned;
             r.flags &= !ENTRY_STARTED;
         }));
+        // More trap imports than deferred entries; budget used beyond the
+        // step budget plus one per planned initializer call and the entry.
+        cases.push(mutate(&|r| r.counts[4] = r.counts[3] + 1));
+        cases.push(mutate(&|r| r.counts[9] = r.counts[14] + r.counts[6] + 2));
+        // A refusal before linking carries no link, admission or lifecycle
+        // counts; the same refusal without them is a valid record.
+        let before_link = |counts: [u64; 6]| {
+            let mut r = record();
+            r.refuse(Stage::Plan, "plan-limit");
+            r.flags &= !(FIRST_REACHED | FIRST_RETIRED | INITIALIZED | ENTRY_STARTED);
+            r.delegated = 0;
+            r.identity.clear();
+            r.counts[2..8].copy_from_slice(&counts);
+            r.counts[8] = 0;
+            r.counts[9] = 0;
+            r.phase = "none".into();
+            r
+        };
+        let valid = before_link([0; 6]);
+        assert_eq!(Record::decode(&valid.encode()), Some(valid));
+        cases.push(before_link([2, 3, 2, 1, 4, 4]).encode());
         for (i, bad) in cases.iter().enumerate() {
             assert_eq!(Record::decode(bad), None, "case {i}");
         }

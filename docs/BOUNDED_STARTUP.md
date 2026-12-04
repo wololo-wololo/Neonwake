@@ -29,8 +29,11 @@ conflict between #190, #192 and #194.
 Every completed protocol exits 3 with one redacted JSON line whose
 `"startup"` is always `"untested"`, including an entry that returns. Exit 2 is
 a usage error on every host. The JSON never contains a path, name, symbol,
-address or byte. An existing evidence file (`evidence-exists`) or a missing
-evidence directory (`evidence-directory-unavailable`) refuses before any run.
+address or byte. The parent creates the `--evidence` file new before the
+worker launches, so an existing file (`evidence-exists`), a missing directory
+(`evidence-directory-unavailable`) or any other refusal of the path
+(`evidence-unavailable`) refuses with `"execution":"not-attempted"` before
+anything runs. The file is removed again unless a record was written to it.
 
 ## Deferred-stop binding policy (loader)
 
@@ -128,7 +131,11 @@ A zero memory limit is an input error. The parent reports only a complete
 protocol: exit 0, closed pipes, nothing discarded, empty stderr and a record
 whose module count, provider flag, main owner, preinit option and budget match
 the request. Anything else is `worker-deadline`, `worker-exit-failed` or
-`worker-protocol-incomplete`, without forwarding worker output.
+`worker-protocol-incomplete`, without forwarding worker output. Those lines,
+and a failed evidence write (`evidence-write-failed`), say
+`"execution":"unreported"`: the worker launched and may have executed guest
+instructions, so neither execution nor its absence is claimed. Only a refusal
+before the worker launches says `"not-attempted"`.
 
 ## Record
 
@@ -184,7 +191,8 @@ one before running anything (`evidence-exists`).
 - Containment (`nw-host` worker tests): a 128 MiB Job limit refuses a 256 MiB
   commit that succeeds without the limit; zero is an input error.
 - Command (`neonwake/tests/startup_run.rs` and unit tests): usage refusals,
-  a deferred-import stop with private evidence and overwrite refusal, a budget
+  a deferred-import stop with private evidence and overwrite refusal, an
+  uncreatable evidence path refused before anything runs, a budget
   stop, a refused link that never executes, record round trips and
   inconsistency refusals. Authored containers carry no initializer records;
   initializer ordering and failure are covered by the existing lifecycle and
