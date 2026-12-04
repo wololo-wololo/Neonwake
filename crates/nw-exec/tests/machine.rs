@@ -15,6 +15,8 @@ static NEXT: AtomicU64 = AtomicU64::new(0x0000_0060_0000_0000);
 mod report;
 #[path = "machine/vector.rs"]
 mod vector;
+#[path = "machine/vector_qword.rs"]
+mod vector_qword;
 
 struct Setup {
     memory: Memory,
