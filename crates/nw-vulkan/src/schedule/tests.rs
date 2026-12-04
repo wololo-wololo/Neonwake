@@ -1350,3 +1350,48 @@ fn every_publication_path_reports_exact_versions_and_bytes() {
     }
     assert_eq!(version(binding.mapping), (backing, base + 3));
 }
+
+#[test]
+fn published_writes_are_maximal_contiguous_runs() {
+    let memory = Memory::with_backend(256, Backend::Model);
+    let (a, b) = (memory.allocate(64).unwrap(), memory.allocate(64).unwrap());
+    let part = |group, offset, len, backing, at| Part {
+        group,
+        offset,
+        len,
+        backing,
+        at,
+    };
+    let bytes = vec![(0..64).collect::<Vec<u8>>(), (100..164).collect()];
+    let parts = vec![
+        vec![
+            // Two tails of overlapping bindings, then an adjacent binding.
+            part(0, 0, 8, a, 16),
+            part(0, 8, 8, a, 24),
+            part(0, 16, 4, a, 32),
+            // A gap, then another run.
+            part(0, 24, 4, a, 40),
+            // Adjacent in staging but not in the backing.
+            part(0, 28, 4, a, 48),
+            // Adjacent in the backing but not in staging.
+            part(0, 40, 4, a, 52),
+        ],
+        // Adjacent in both, but another group and backing.
+        vec![part(1, 44, 4, b, 56)],
+    ];
+    let runs: Vec<_> = written(&parts, &bytes)
+        .iter()
+        .map(|w| (w.backing, w.offset, w.bytes.to_vec()))
+        .collect();
+    assert_eq!(
+        runs,
+        vec![
+            (a, 16, (0..20).collect()),
+            (a, 40, (24..28).collect()),
+            (a, 48, (28..32).collect()),
+            (a, 52, (40..44).collect()),
+            (b, 56, (144..148).collect()),
+        ]
+    );
+    assert!(written(&[], &bytes).is_empty());
+}
