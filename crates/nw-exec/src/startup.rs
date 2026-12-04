@@ -287,6 +287,9 @@ pub struct StartupOwner<'a> {
     coordinator: Option<Coordinator<CheckedCanonicalPort>>,
     pool: Arc<Mutex<ThreadPool>>,
     services: Box<[Service]>,
+    /// Deferred-stop function entries admitted as trap imports after the
+    /// services (docs/BOUNDED_STARTUP.md); 0 without that policy.
+    deferred_imports: usize,
     parameters: Vec<ParameterRange>,
     entry: GuestVa,
     accounting: Accounting,
@@ -320,6 +323,7 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
 struct Code {
     machine: Machine,
     services: Box<[Service]>,
+    deferred_imports: usize,
     entry: GuestVa,
     ranges: usize,
     bytes: u64,
@@ -448,6 +452,7 @@ impl<'a> StartupOwner<'a> {
             Code {
                 machine,
                 services,
+                deferred_imports,
                 entry,
                 ranges: code_ranges,
                 bytes: code_bytes,
@@ -481,6 +486,7 @@ impl<'a> StartupOwner<'a> {
             coordinator: None,
             pool,
             services,
+            deferred_imports,
             parameters,
             entry,
             accounting: Accounting {
@@ -548,6 +554,39 @@ impl<'a> StartupOwner<'a> {
                     .is_some()
             })
             .count();
+        // Deferred-stop entries that a call can reach: NOTYPE and FUNC rows.
+        // Data rows stay unmapped addresses whose access faults.
+        let deferred: Vec<GuestVa> = match image.deferred_range() {
+            None => Vec::new(),
+            Some(range) => {
+                let callable = |row: usize| {
+                    image
+                        .row_symbol(row)
+                        .map(|(m, s)| image.plan().modules()[m].metadata().symbols()[s].kind)
+                        .is_some_and(|kind| matches!(kind, 0 | 2))
+                };
+                let count = image
+                    .deferred_rows()
+                    .iter()
+                    .filter(|&&row| callable(row))
+                    .count();
+                charge(
+                    workspace,
+                    count * (2 * size_of::<(GuestVa, ImportId)>()),
+                    profile.workspace,
+                )?;
+                let mut entries = reserve(count)?;
+                for (k, &row) in image.deferred_rows().iter().enumerate() {
+                    if callable(row) {
+                        entries.push(GuestVa(
+                            range.start().0
+                                + k as u64 * nw_loader::container::binding::DEFERRED_STRIDE,
+                        ));
+                    }
+                }
+                entries
+            }
+        };
         charge(
             workspace,
             2 * count * size_of::<ByteRange>()
@@ -558,7 +597,7 @@ impl<'a> StartupOwner<'a> {
         for view in views(image) {
             ranges.extend(view?.code());
         }
-        let mut imports = reserve(bound)?;
+        let mut imports = reserve(bound + deferred.len())?;
         let mut services = reserve(bound)?;
         for slot in 0..slots {
             let Some(address) = address(slot) else { break };
@@ -571,8 +610,14 @@ impl<'a> StartupOwner<'a> {
                 services.push(service);
             }
         }
-        let machine =
-            Machine::with_limit(memory, &ranges, &imports, limits.bytes).map_err(Error::Code)?;
+        // Trap imports follow the services: their dispatcher slots are empty,
+        // so a call stops with `missing-import` at the entry, never answered.
+        for (j, &entry) in deferred.iter().enumerate() {
+            imports.push((entry, ImportId((services.len() + j) as u32)));
+        }
+        let machine = Machine::with_limit(memory, &ranges, &imports, limits.bytes)
+            .map_err(Error::Code)?
+            .with_traps_from(ImportId(services.len() as u32));
         let main = image
             .plan()
             .modules()
@@ -586,6 +631,7 @@ impl<'a> StartupOwner<'a> {
         Ok(Code {
             machine,
             services: services.into_boxed_slice(),
+            deferred_imports: deferred.len(),
             entry: GuestVa(main),
             ranges: count,
             bytes,
@@ -853,6 +899,11 @@ impl<'a> StartupOwner<'a> {
     pub fn services(&self) -> &[Service] {
         &self.services
     }
+    /// Deferred-stop function entries admitted as trap imports; their import
+    /// IDs follow the services'. 0 unless the image used that policy.
+    pub fn deferred_imports(&self) -> usize {
+        self.deferred_imports
+    }
     /// Every admitted parameter envelope, in module and declaration order.
     pub fn parameters(&self) -> &[ParameterRange] {
         &self.parameters
@@ -921,6 +972,7 @@ impl<'a> StartupOwner<'a> {
         Dispatcher::linked(
             self.generation,
             &self.services,
+            self.deferred_imports,
             files,
             clock,
             limits,

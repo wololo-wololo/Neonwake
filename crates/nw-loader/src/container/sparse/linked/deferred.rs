@@ -119,6 +119,9 @@ fn each_object_function_and_weak_row_gets_a_distinct_entry_in_row_order() {
     let image = link(&inputs, stops(&[])).unwrap();
     assert_eq!(image.usage().deferred_entries, 3);
     assert_eq!(image.deferred_rows(), &[1, 2, 3]);
+    assert_eq!(image.row_symbol(0), Some((0, 0)));
+    assert_eq!(image.row_symbol(3), Some((0, 3)));
+    assert_eq!(image.row_symbol(4), None);
     for (row, slot) in [(1, 0), (2, 1), (3, 2)] {
         let entry = GuestVa(STOPS + slot * DEFERRED_STRIDE);
         assert_eq!(image.bindings()[row], Resolution::Deferred { entry });

@@ -113,6 +113,20 @@ impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
     pub fn deferred_rows(&self) -> &[usize] {
         &self.deferred_rows
     }
+    /// The module index and symbol-table index of requirement `row`: rows
+    /// enumerate every module's symbol table, null symbol included, in module
+    /// order, as the linkage report does. O(M) for M modules.
+    pub fn row_symbol(&self, row: usize) -> Option<(usize, usize)> {
+        let mut first = 0usize;
+        for (module, m) in self.plan().modules().iter().enumerate() {
+            let len = m.metadata().symbols().len();
+            if row < first.checked_add(len)? {
+                return Some((module, row - first));
+            }
+            first += len;
+        }
+        None
+    }
     pub fn memory(&self) -> &Memory {
         self.storage.memory()
     }

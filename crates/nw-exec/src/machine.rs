@@ -102,6 +102,10 @@ pub struct Machine {
     memory: Memory,
     code: Vec<CodeRange>,
     imports: BTreeMap<GuestVa, ImportId>,
+    /// Import IDs at or above this are deferred-stop traps
+    /// (docs/BOUNDED_STARTUP.md): reaching one stops the call in the Machine
+    /// with `MissingImport` at the import address, never asking a provider.
+    traps_from: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,7 +217,15 @@ impl Machine {
             memory: memory.clone(),
             code,
             imports: table,
+            traps_from: u32::MAX,
         })
+    }
+    /// Makes every import ID at or above `first` a trap. An owner that built
+    /// the import table with its deferred-stop entries last (`crate::startup`)
+    /// sets this once, before any run. O(1).
+    pub(crate) fn with_traps_from(mut self, first: ImportId) -> Self {
+        self.traps_from = first.0;
+        self
     }
     fn range(&self, ip: u64) -> Result<&CodeRange, Error> {
         let i = self.code.partition_point(|c| c.range.start().0 <= ip);

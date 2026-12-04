@@ -775,17 +775,24 @@ impl Dispatcher {
     }
 
     /// The import table of an admitted startup owner (`crate::startup`): import
-    /// `i` is `services[i]`, each one resolved from its exact catalog token.
-    /// Every other part is as [`Self::new`]. O(I) for I imports.
+    /// `i` is `services[i]`, each one resolved from its exact catalog token,
+    /// then `traps` deferred-stop imports that stop the session when called
+    /// (`MissingImport`). Every other part is as [`Self::new`]. O(I) for I
+    /// imports.
     pub(crate) fn linked(
         startup_owner: u64,
         services: &[Service],
+        traps: usize,
         files: Services,
         clock: GuestClock,
         limits: Limits,
         reads: ReadPath,
     ) -> Result<Self, DispatchError> {
-        let mut by_import = table(services.len(), None)?;
+        let len = services
+            .len()
+            .checked_add(traps)
+            .ok_or(DispatchError::Allocation)?;
+        let mut by_import = table(len, None)?;
         for (slot, &service) in by_import.iter_mut().zip(services) {
             *slot = Some(service);
         }
