@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_ATTRIBUTES: usize = 1024;
 const MAX_MUTEXES: usize = 1024;
+const MAX_CONDITIONS: usize = 1024;
 const FIRST_ATTRIBUTE: u64 = 0x6fff_0000_0000;
 
 pub(super) struct Pthreads {
@@ -256,7 +257,7 @@ impl Pthreads {
             if checked(access.check(GuestVa(slot), 8, true))?.is_err() {
                 return Ok(Err(Errno::EFAULT));
             }
-            if self.conditions.len() >= 1024 {
+            if self.conditions.len() >= MAX_CONDITIONS {
                 return Ok(Err(Errno::ENOMEM));
             }
             let id = self.next;
