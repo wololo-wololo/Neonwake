@@ -12,6 +12,7 @@
 //! The format subset is the repository's own admitted subset (see
 //! docs/AUDIO_OUTPUT.md); binding a console import to these services is the
 //! private requirement matrix's decision.
+use super::audio_context::Context;
 use super::errno::Errno;
 use crate::Error;
 use crate::coordinator::{
@@ -33,6 +34,11 @@ pub const GRANULE_BYTES_MAX: usize = (GRANULE_MAX * 8 * 4) as usize;
 pub const MAX_PORTS: usize = 32;
 /// The most unplayed granules one port may hold.
 pub const MAX_DEPTH: u32 = 8;
+/// The largest handle: handles are answered in a 32-bit signed result, so
+/// a larger one would read as a negative error. A negative handle argument
+/// (a refused open's answer), sign-extended to u64, is above it and so
+/// names no port: EBADF, never another port.
+pub const MAX_HANDLE: u64 = i32::MAX as u64;
 
 /// One sample's encoding. Little-endian, interleaved by frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +97,20 @@ impl Format {
     /// Bytes in one granule: at most 2048 * 8 * 4 = 64 KiB (`MAX_COPY`).
     pub fn granule_bytes(self) -> usize {
         (self.granule * self.channels * self.sample.bytes()) as usize
+    }
+    /// The format an open call's data-format word `param` names, with
+    /// `granule` frames at `rate`. The word's admitted values are 0 to 5:
+    /// mono, stereo and 8 channels, each as S16 (0 to 2) then F32 (3 to
+    /// 5). Every other word is EINVAL, like any value outside
+    /// [`Format::new`]'s subset. O(1).
+    pub fn from_param(param: u32, granule: u32, rate: u32) -> Result<Self, Errno> {
+        let sample = match param {
+            0..=2 => Sample::S16,
+            3..=5 => Sample::F32,
+            _ => return Err(Errno::EINVAL),
+        };
+        let channels = [1, 2, 8][(param % 3) as usize];
+        Self::new(channels, sample, granule, rate)
     }
 }
 
@@ -216,10 +236,11 @@ impl<T> Ports<T> {
         })
     }
     /// Opens a device stream and returns a new handle. EAGAIN at
-    /// MAX_PORTS, EOPNOTSUPP if the device refuses the format, EIO if it
-    /// fails. A refused open creates no handle. O(log P).
+    /// MAX_PORTS or once MAX_HANDLE handles were issued, EOPNOTSUPP if the
+    /// device refuses the format, EIO if it fails. A refused open creates
+    /// no handle. O(log P).
     pub fn open(&mut self, format: Format) -> Result<u64, Errno> {
-        if self.ports.len() >= MAX_PORTS {
+        if self.ports.len() >= MAX_PORTS || self.next > MAX_HANDLE {
             return Err(Errno::EAGAIN);
         }
         let stream = self
@@ -240,6 +261,10 @@ impl<T> Ports<T> {
             },
         );
         Ok(handle)
+    }
+    /// Whether `handle` names an open port. O(log P).
+    pub fn is_open(&self, handle: u64) -> bool {
+        self.ports.contains_key(&handle)
     }
     /// The bytes one output on `handle` copies from the guest. EBADF for an
     /// unknown or closed handle. O(log P).
@@ -418,16 +443,27 @@ impl Stream for HostStream {
         Ok(self.0.played())
     }
 }
-/// The dispatcher's audio state: the port table over its blocked callers'
-/// tokens, the device wake flag, and answers waiting for a sealed epoch.
+/// A blocked audio caller: its token, and whether it is a context push,
+/// whose only answers are 0 or a session stop (no status of that library
+/// is established).
+pub(super) struct Waiter {
+    pub(super) token: WaitToken,
+    pub(super) push: bool,
+}
+
+/// The dispatcher's audio state: the port table over its blocked callers,
+/// the context library's sequence, the device wake flag, and answers
+/// waiting for a sealed epoch.
 pub(super) struct Audio {
-    ports: Ports<WaitToken>,
+    ports: Ports<Waiter>,
+    /// The context library's objects; its port is in `ports`.
+    pub(super) context: Context,
     /// Set by a device stream when its played count grew.
     woken: Arc<AtomicBool>,
     /// Blocked callers ready to be answered (a device result, or ECANCELED
     /// after a close). Each entry is a distinct blocked participant, so it
     /// never holds more than MAX_PARTICIPANTS and never grows past `new`.
-    ready: Vec<(WaitToken, Result<(), Errno>)>,
+    ready: Vec<(Waiter, Result<(), Errno>)>,
     /// One granule copied from the guest, reused by every output.
     pub(super) scratch: Vec<u8>,
 }
@@ -446,22 +482,28 @@ impl Audio {
         ready.try_reserve_exact(MAX_PARTICIPANTS).ok()?;
         Some(Self {
             ports: Ports::new(sink, depth, wake)?,
+            context: Context::default(),
             woken,
             ready,
             scratch,
         })
     }
-    pub(super) fn ports(&mut self) -> &mut Ports<WaitToken> {
+    pub(super) fn ports(&mut self) -> &mut Ports<Waiter> {
         &mut self.ports
     }
     /// The ports and the last granule copied into the scratch buffer.
-    pub(super) fn split(&mut self) -> (&mut Ports<WaitToken>, &[u8]) {
+    pub(super) fn split(&mut self) -> (&mut Ports<Waiter>, &[u8]) {
         (&mut self.ports, &self.scratch)
+    }
+    /// A port-style call's `handle`, or `None` (EBADF to the caller) if it
+    /// is the context port's, which only context calls reach. O(1).
+    pub(super) fn classic(&self, handle: u64) -> Option<u64> {
+        self.context.classic(handle)
     }
     /// Closes a port; its blocked caller is answered ECANCELED later.
     pub(super) fn close(&mut self, handle: u64) -> Result<u64, Errno> {
-        if let Some(token) = self.ports.close(handle)? {
-            self.ready.push((token, Err(Errno::ECANCELED)));
+        if let Some(waiter) = self.ports.close(handle)? {
+            self.ready.push((waiter, Err(Errno::ECANCELED)));
         }
         Ok(0)
     }
@@ -474,12 +516,15 @@ impl Audio {
     }
     /// Every blocked or answerable token, for session cancellation.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = WaitToken> + '_ {
-        let blocked = self.ports.drain();
-        self.ready.drain(..).map(|(token, _)| token).chain(blocked)
+        let blocked = self.ports.drain().into_iter().map(|w| w.token);
+        self.ready.drain(..).map(|(w, _)| w.token).chain(blocked)
     }
     /// In a sealed epoch: collects device progress if a stream woke, then
     /// answers every ready caller not blocked in this epoch (those wait for
-    /// the next one) with `reply`. O(P + R).
+    /// the next one) with `reply`. Port-style outputs and context pushes
+    /// share it: both answer a 32-bit status. A failed push is not answered
+    /// but stops the session (`UnsupportedHost`), its token kept for
+    /// `drain`. O(P + R).
     pub(super) fn complete<P: MemoryPort>(
         &mut self,
         coordinator: &Coordinator<P>,
@@ -497,15 +542,19 @@ impl Audio {
         let mut done = 0;
         let mut i = 0;
         while i < self.ready.len() {
-            let token = &self.ready[i].0;
+            let (waiter, result) = &self.ready[i];
+            let token = &waiter.token;
             if token.belongs_to(coordinator) && fresh & 1 << token.participant().index() != 0 {
                 i += 1;
                 continue;
             }
-            let (token, result) = self.ready.swap_remove(i);
+            if waiter.push && result.is_err() {
+                return Err((done, Error::UnsupportedHost));
+            }
+            let (waiter, result) = self.ready.swap_remove(i);
             let rax = result.map(|()| 0).unwrap_or_else(Errno::ret);
             coordinator
-                .complete(sealed, token, reply(rax))
+                .complete(sealed, waiter.token, reply(rax))
                 .map_err(|(_, error)| (done, error))?;
             done += 1;
         }

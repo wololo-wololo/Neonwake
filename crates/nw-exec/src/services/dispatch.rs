@@ -6,7 +6,11 @@
 //! identical. The dispatcher maps each preflight binding (its position is
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
-use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sample, Sink};
+use super::audio_context::{
+    self as context, ATTRS_LEN, BUFFER_LEN, CONTEXT, MEMORY, PARAM_LEN, PORT, PORT_ATTRS_MAX,
+    PORT_PARAM_LEN, PUSH_ARG, PortShape, SILENCE, Stage, USER, USER_KIND, require,
+};
+use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sink, Waiter};
 use super::clock;
 use super::equeue::{self, Flips};
 use super::errno::{self, Bridge, Convention, Errno};
@@ -152,11 +156,12 @@ pub enum Service {
     /// `(handle, state out, STATE_LEN bytes) -> 0` (#136). Errors
     /// (answered, the site skips the frame): [`Local::read`].
     InputRead,
-    /// `(channels, sample (0 S16, 1 F32), granule frames, rate) -> port
-    /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md).
+    /// `(user, port type, index, granule frames, rate, data format) -> port
+    /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md). A
+    /// controller-speaker port is ENODEV.
     AudioOutOpen,
-    /// `(handle, granule address or 0 to drain) -> 0`, blocking while the
-    /// port holds its depth of unplayed granules (or until drained).
+    /// `(handle, granule address or 0 to flush) -> 0`, blocking while the
+    /// port holds its depth of unplayed granules (or until flushed).
     AudioOutOutput,
     /// `(handle) -> 0`; a caller blocked on the port gets ECANCELED.
     AudioOutClose,
@@ -342,6 +347,47 @@ pub enum Service {
     /// `() -> 0` (#136): the host shows no splash screen, so none remains
     /// after the call. Arguments are not read.
     SplashHide,
+    /// `(handle, channel mask, volume array address) -> 0`.
+    AudioOutSetVolume,
+    /// `(handle, level) -> 0`: a controller-speaker mix level.
+    AudioOutSetSpeakerMix,
+    /// The context library (docs/AUDIO_OUTPUT.md, "Context library"): each
+    /// call admits exactly its recorded arguments, in the recorded order;
+    /// anything else stops the session. `() -> 0`, once.
+    AudioCtxInitialize,
+    /// `(parameter record) -> 0`. Writes nothing (the defaults are not
+    /// decoded); the record must be writable.
+    AudioCtxResetParam,
+    /// `(parameter record, size out) -> 0`, writing `audio_context::MEMORY`.
+    AudioCtxQueryMemory,
+    /// `(parameter record, memory, size, context out) -> 0`.
+    AudioCtxCreate,
+    /// `(context, attribute records, count) -> 0`. No attribute is applied.
+    AudioCtxSetAttributes,
+    /// `(kind, user out) -> 0` for the system user; EOPNOTSUPP, writing
+    /// nothing, for any other user.
+    AudioCtxUserCreate,
+    /// `(context, port parameter record, port out) -> 0`, opening the port
+    /// in the shared port table; EOPNOTSUPP, writing nothing, for a
+    /// recorded non-main record.
+    AudioCtxPortCreate,
+    /// `(port, state record) -> EOPNOTSUPP`: the record is not decoded, and
+    /// the recorded caller skips the port on any non-zero answer. EBADF
+    /// for a handle never issued.
+    AudioCtxPortGetState,
+    /// `(port, attribute entries, count 1 or 3) -> 0`: names the PCM buffer
+    /// the next pushes read, and stores two undecoded 32-bit words. EBADF
+    /// for a handle never issued.
+    AudioCtxPortSetAttributes,
+    /// `(context) -> 0`. Nothing to do: each push plays its own granule.
+    AudioCtxAdvance,
+    /// `(context, 1) -> 0`: one granule through the context port (the
+    /// named PCM buffer, read now, or silence before one is named),
+    /// blocking while the port holds its depth of unplayed granules.
+    AudioCtxPush,
+    /// `(port) -> EBADF` for a handle never issued; destroying an issued
+    /// handle is not established and stops the session.
+    AudioCtxPortDestroy,
 }
 
 /// Bytes of the display buffer attribute record.
@@ -425,7 +471,14 @@ const SIZE: Ret = Ret::Int {
     width: Width::W64,
     signed: true,
 };
-/// A fixed-length output record that must not be null.
+/// A fixed-size guest record the provider reads.
+const fn record_in(len: u32) -> Arg {
+    Arg::In {
+        len: Len::Fixed(len),
+        null: Null::Rejected,
+    }
+}
+/// A fixed-size guest record the provider writes.
 const fn out(len: u32) -> Arg {
     Arg::Out {
         len: Len::Fixed(len),
@@ -435,12 +488,24 @@ const fn out(len: u32) -> Arg {
 const USER_OUT: Arg = out(4);
 const USER_LIST_OUT: Arg = out(USER_LIST_LEN as u32);
 const STATE_OUT: Arg = out(STATE_LEN as u32);
+const PARAM_IN: Arg = record_in(PARAM_LEN);
+const PARAM_OUT: Arg = out(PARAM_LEN);
+const SIZE_OUT: Arg = out(8);
+const ATTRS_IN: Arg = record_in(ATTRS_LEN);
+const PORT_PARAM_IN: Arg = record_in(PORT_PARAM_LEN);
+/// A context-library handle is 32 bits in guest memory.
+const AUDIO_HANDLE_OUT: Arg = out(4);
+const MEMORY_ARG: Arg = Arg::Buffer {
+    len: Len::Arg(2),
+    null: Null::Rejected,
+    write: true,
+};
 const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
     Signature { args, ret }
 }
 
 impl Service {
-    pub const ALL: [Self; 104] = [
+    pub const ALL: [Self; 118] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -545,6 +610,20 @@ impl Service {
         Self::DisplayAddFlipEvent,
         Self::InputInformation,
         Self::SplashHide,
+        Self::AudioOutSetVolume,
+        Self::AudioOutSetSpeakerMix,
+        Self::AudioCtxInitialize,
+        Self::AudioCtxResetParam,
+        Self::AudioCtxQueryMemory,
+        Self::AudioCtxCreate,
+        Self::AudioCtxSetAttributes,
+        Self::AudioCtxUserCreate,
+        Self::AudioCtxPortCreate,
+        Self::AudioCtxPortGetState,
+        Self::AudioCtxPortSetAttributes,
+        Self::AudioCtxAdvance,
+        Self::AudioCtxPush,
+        Self::AudioCtxPortDestroy,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -761,6 +840,13 @@ impl Service {
         )
     }
 
+    /// Whether this is a context-library call, whose guest faults stop the
+    /// session instead of answering an errno (no status of that library is
+    /// established).
+    fn context(self) -> bool {
+        matches!(super::catalog::family(self), Self::AudioCtxInitialize)
+    }
+
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
     pub(super) fn path_arg(self, i: usize) -> bool {
@@ -845,11 +931,32 @@ impl Service {
             Self::InputClose => signature(&[I32], STATUS),
             Self::InputRead => signature(&[I32, STATE_OUT], STATUS),
             Self::InputInformation => signature(&[I32, U64], STATUS),
-            Self::AudioOutOpen => signature(&[U32, U32, U32, U32], SIZE),
+            Self::AudioOutOpen => signature(&[I32, I32, I32, U32, U32, U32], STATUS),
             // The granule length comes from the port's format, so the
             // address is decoded as a number and checked when copied.
-            Self::AudioOutOutput => signature(&[U64, U64], STATUS),
-            Self::AudioOutClose => signature(&[U64], STATUS),
+            Self::AudioOutOutput => signature(&[I32, U64], STATUS),
+            Self::AudioOutClose => signature(&[I32], STATUS),
+            // No volume is applied (see `AudioOutSetVolume` in `answer`),
+            // so the array address is never read.
+            Self::AudioOutSetVolume => signature(&[I32, I32, U64], STATUS),
+            Self::AudioOutSetSpeakerMix => signature(&[I32, I32], STATUS),
+            Self::AudioCtxInitialize => signature(&[], STATUS),
+            Self::AudioCtxResetParam => signature(&[PARAM_OUT], STATUS),
+            Self::AudioCtxQueryMemory => signature(&[PARAM_IN, SIZE_OUT], STATUS),
+            // The memory is the size argument's bytes, checked writable.
+            Self::AudioCtxCreate => {
+                signature(&[PARAM_IN, MEMORY_ARG, U64, AUDIO_HANDLE_OUT], STATUS)
+            }
+            Self::AudioCtxSetAttributes => signature(&[U32, ATTRS_IN, U32], STATUS),
+            Self::AudioCtxUserCreate => signature(&[I32, AUDIO_HANDLE_OUT], STATUS),
+            Self::AudioCtxPortCreate => signature(&[U32, PORT_PARAM_IN, AUDIO_HANDLE_OUT], STATUS),
+            // The state record is not decoded, so its address is not read.
+            Self::AudioCtxPortGetState => signature(&[U32, U64], STATUS),
+            // The entries' length follows from the count, so their address
+            // is decoded as a number and checked once the count is.
+            Self::AudioCtxPortSetAttributes => signature(&[U32, U64, U32], STATUS),
+            Self::AudioCtxAdvance | Self::AudioCtxPortDestroy => signature(&[U32], STATUS),
+            Self::AudioCtxPush => signature(&[U32, U32], STATUS),
             // #131: pointers are plain 64-bit addresses the provider checks
             // and copies itself, so a bad pointer is a guest fault, not EFAULT.
             Self::DirectAllocate => signature(&[I64, I64, U64, U64, I32, U64], STATUS),
@@ -1113,6 +1220,10 @@ pub(super) fn int(args: &Args, i: usize) -> Result<i64, Error> {
         _ => Err(Error::Host),
     }
 }
+/// The open call's port types (public declaration values): the main
+/// output, and a controller speaker, which has no host device.
+const PORT_MAIN: i64 = 0;
+const PORT_CONTROLLER_SPEAKER: i64 = 4;
 
 impl Dispatcher {
     pub(super) fn check_start<P: MemoryPort>(
@@ -1853,7 +1964,10 @@ impl Dispatcher {
                         Ok(args) => args,
                         Err(fault) => return Ok(Err(Errno::of_fault(fault, false))),
                     };
-                    let (handle, at) = (int(&args, 0)? as u64, int(&args, 1)? as u64);
+                    let Some(handle) = audio.classic(int(&args, 0)? as u64) else {
+                        return Ok(Err(Errno::EBADF));
+                    };
+                    let at = int(&args, 1)? as u64;
                     if at == 0 {
                         return Ok(Ok((handle, false)));
                     }
@@ -1873,14 +1987,47 @@ impl Dispatcher {
                     Ok((handle, copied)) => {
                         let (ports, granule) = audio.split();
                         let granule = copied.then_some(granule);
-                        match ports
-                            .output(handle, granule, || coordinator.block(sealed, participant))?
-                        {
+                        let block = || {
+                            let token = coordinator.block(sealed, participant)?;
+                            Ok::<_, Error>(Waiter { token, push: false })
+                        };
+                        match ports.output(handle, granule, block)? {
                             Ok(audio_out::Step::Blocked) => return Ok(()),
                             Ok(audio_out::Step::Done) => Ok(0),
                             Err(errno) => Err(errno),
                         }
                     }
+                }
+            }
+            Service::AudioCtxPush => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                // The named PCM buffer is read now, at the push, into the
+                // shared scratch granule; before one is named, silence.
+                let (port, copied) = coordinator.service(sealed, |access| {
+                    let args = decode(access, &signature, &request)?
+                        .map_err(|_| Error::UnsupportedProfile)?;
+                    let port = audio.context.port(int(&args, 0)?)?;
+                    require(int(&args, 1)? == PUSH_ARG)?;
+                    let Some(at) = audio.context.buffer() else {
+                        return Ok((port, false));
+                    };
+                    audio.scratch.resize(BUFFER_LEN, 0);
+                    read_in(access, at, &mut audio.scratch)?;
+                    Ok((port, true))
+                })?;
+                let (ports, scratch) = audio.split();
+                let granule = if copied { scratch } else { &SILENCE[..] };
+                let block = || {
+                    let token = coordinator.block(sealed, participant)?;
+                    Ok::<_, Error>(Waiter { token, push: true })
+                };
+                match ports.output(port, Some(granule), block)? {
+                    Ok(audio_out::Step::Blocked) => return Ok(()),
+                    Ok(audio_out::Step::Done) => Ok(0),
+                    // A second pusher while one is blocked is not
+                    // established; a device failure is the host's.
+                    Err(Errno::EBUSY) => return Err(Error::UnsupportedProfile),
+                    Err(_) => return Err(Error::UnsupportedHost),
                 }
             }
             Service::FileRead | Service::FilePread => {
@@ -2112,6 +2259,7 @@ impl Dispatcher {
     ) -> Result<Result<u64, Errno>, Error> {
         let args = match decode(access, signature, request)? {
             Ok(args) => args,
+            Err(_) if service.context() => return Err(Error::UnsupportedProfile),
             Err(fault) => return Ok(Err(Errno::of_fault(fault, service.path_arg(fault.arg)))),
         };
         let path = || args.input(0).ok_or(Error::Host);
@@ -2297,22 +2445,56 @@ impl Dispatcher {
             }
             Service::AudioOutOpen => {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
-                let sample = match int(&args, 1)? {
-                    0 => Sample::S16,
-                    1 => Sample::F32,
-                    _ => return Ok(Err(Errno::EINVAL)),
-                };
-                let [channels, granule, rate] = [0, 2, 3].map(|i| int(&args, i).map(|v| v as u32));
-                Ok(Format::new(channels?, sample, granule?, rate?)
-                    .and_then(|format| audio.ports().open(format)))
+                // The user (argument 0) is not checked: a main port plays
+                // on the host device whichever user opens it.
+                match (int(&args, 1)?, int(&args, 2)?) {
+                    (PORT_CONTROLLER_SPEAKER, _) => Ok(Err(Errno::ENODEV)),
+                    (PORT_MAIN, 0) => {
+                        let [granule, rate, param] =
+                            [3, 4, 5].map(|i| int(&args, i).map(|v| v as u32));
+                        Ok(Format::from_param(param?, granule?, rate?)
+                            .and_then(|format| audio.ports().open(format)))
+                    }
+                    // Another port type or index has unestablished
+                    // behaviour: a first-stop refusal, not a guess.
+                    _ => Err(Error::UnsupportedProfile),
+                }
             }
             Service::AudioOutClose => {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
-                Ok(audio.close(int(&args, 0)? as u64))
+                match audio.classic(int(&args, 0)? as u64) {
+                    Some(handle) => Ok(audio.close(handle)),
+                    None => Ok(Err(Errno::EBADF)),
+                }
             }
-            Service::AudioOutOutput
+            // No level is applied to a stream, so a setter on an open
+            // (main) port stops the session rather than answering a
+            // success nothing honours; on any other handle it is EBADF.
+            Service::AudioOutSetVolume | Service::AudioOutSetSpeakerMix => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                let handle = audio.classic(int(&args, 0)? as u64);
+                if handle.is_some_and(|h| audio.ports().is_open(h)) {
+                    return Err(Error::UnsupportedProfile);
+                }
+                Ok(Err(Errno::EBADF))
+            }
+            Service::AudioOutOutput | Service::AudioCtxPush => Err(Error::Host),
+            Service::AudioCtxInitialize
+            | Service::AudioCtxResetParam
+            | Service::AudioCtxQueryMemory
+            | Service::AudioCtxCreate
+            | Service::AudioCtxSetAttributes
+            | Service::AudioCtxUserCreate
+            | Service::AudioCtxPortCreate
+            | Service::AudioCtxPortGetState
+            | Service::AudioCtxPortSetAttributes
+            | Service::AudioCtxPortDestroy
+            | Service::AudioCtxAdvance => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                audio_context_call(audio, access, service, &args)
+            }
             // Served by `vm_calls::serve` before this point.
-            | Service::DirectAllocate
+            Service::DirectAllocate
             | Service::DirectAllocateMain
             | Service::DirectRelease
             | Service::DirectSize
@@ -2494,6 +2676,155 @@ fn joined<P: MemoryPort>(
     }
     access.write(GuestVa(at), &value.to_le_bytes())?;
     Ok(Ok(0))
+}
+
+/// One synchronous context-library call (every one but the push). Each is
+/// admitted only at its stage of the sequence and with exactly its
+/// recorded values (`audio_context`), or declined with a recorded error
+/// (a non-main port record or a non-system user: EOPNOTSUPP; a port call
+/// on a handle never issued: EBADF); anything else, a guest fault
+/// included, stops the session (`UnsupportedProfile`), and a device that
+/// cannot open the port stops it as `UnsupportedHost`. O(1): every record
+/// is a fixed size.
+fn audio_context_call<P: MemoryPort>(
+    audio: &mut Audio,
+    access: &mut ServiceAccess<'_, P>,
+    service: Service,
+    args: &Args,
+) -> Result<Result<u64, Errno>, Error> {
+    let record = |i| args.input(i).ok_or(Error::Host);
+    // A staged output that faults at write time stops the session too.
+    let write_out = |access: &mut ServiceAccess<'_, P>, bytes: &[u8]| {
+        deliver(access, args, bytes)?.map_err(|_| Error::UnsupportedProfile)?;
+        Ok::<Result<u64, Errno>, Error>(Ok(0))
+    };
+    let ctx = &mut audio.context;
+    // The port calls answer EBADF, before reading anything, for a handle
+    // the sequence never issued; an issued handle of another kind still
+    // stops the session below.
+    if matches!(
+        service,
+        Service::AudioCtxPortGetState
+            | Service::AudioCtxPortSetAttributes
+            | Service::AudioCtxPortDestroy
+    ) && !ctx.issued(int(args, 0)?)
+    {
+        return Ok(Err(Errno::EBADF));
+    }
+    match service {
+        Service::AudioCtxInitialize => ctx.step(Stage::Fresh, Stage::Initialized).map(|()| Ok(0)),
+        // The record was checked writable; nothing is written to it.
+        Service::AudioCtxResetParam => ctx.step(Stage::Initialized, Stage::Reset).map(|()| Ok(0)),
+        Service::AudioCtxQueryMemory => {
+            ctx.at(Stage::Reset)?;
+            require(context::param(record(0)?))?;
+            let answer = write_out(access, &MEMORY.to_le_bytes())?;
+            ctx.step(Stage::Reset, Stage::Queried)?;
+            Ok(answer)
+        }
+        Service::AudioCtxCreate => {
+            ctx.at(Stage::Queried)?;
+            require(context::param(record(0)?) && int(args, 2)? as u64 == MEMORY)?;
+            let answer = write_out(access, &CONTEXT.to_le_bytes())?;
+            ctx.step(Stage::Queried, Stage::Created)?;
+            Ok(answer)
+        }
+        Service::AudioCtxSetAttributes => {
+            ctx.at(Stage::Created)?;
+            require(int(args, 0)? == i64::from(CONTEXT) && int(args, 2)? == 2)?;
+            let values = context::attributes(record(1)?).ok_or(Error::UnsupportedProfile)?;
+            for at in values {
+                let mut byte = [0];
+                read_in(access, at, &mut byte)?;
+                require(context::attribute_value(byte[0]))?;
+            }
+            ctx.step(Stage::Created, Stage::Attributed).map(|()| Ok(0))
+        }
+        // Everything is read and checked before anything is stored, so a
+        // refused call changes nothing; `set_port` refuses a call before
+        // the port exists.
+        Service::AudioCtxPortSetAttributes => {
+            // The count only bounds the read; `port_attributes` admits
+            // exactly the recorded lists (1 or 3 entries).
+            let count = int(args, 2)?;
+            let bounded = (1..=i64::from(PORT_ATTRS_MAX)).contains(&count);
+            require(int(args, 0)? == i64::from(PORT) && bounded)?;
+            let mut records = [0; (context::ATTR_LEN * PORT_ATTRS_MAX) as usize];
+            let records = &mut records[..count as usize * context::ATTR_LEN as usize];
+            read_in(access, int(args, 1)? as u64, records)?;
+            let (buffer_at, words_at) =
+                context::port_attributes(records).ok_or(Error::UnsupportedProfile)?;
+            let mut buffer = [0; 8];
+            read_in(access, buffer_at, &mut buffer)?;
+            let buffer = u64::from_le_bytes(buffer);
+            // Checked now so a bad address stops at the call that names it;
+            // the push checks it again when it reads.
+            require(checked(access.check(GuestVa(buffer), BUFFER_LEN, false))?.is_ok())?;
+            let words = match words_at {
+                None => None,
+                Some(at) => {
+                    let mut words = [[0; 4]; 2];
+                    for (word, at) in words.iter_mut().zip(at) {
+                        read_in(access, at, word)?;
+                    }
+                    Some(words.map(u32::from_le_bytes))
+                }
+            };
+            ctx.set_port(buffer, words).map(|()| Ok(0))
+        }
+        // Any user but the system user is declined at any stage: nothing
+        // is created or written, so no stage changes.
+        Service::AudioCtxUserCreate if int(args, 0)? != USER_KIND => Ok(Err(Errno::EOPNOTSUPP)),
+        Service::AudioCtxUserCreate => {
+            ctx.at(Stage::Attributed)?;
+            let answer = write_out(access, &USER.to_le_bytes())?;
+            ctx.step(Stage::Attributed, Stage::User)?;
+            Ok(answer)
+        }
+        Service::AudioCtxPortCreate => {
+            let shape = context::port_param(record(1)?);
+            // A recorded non-main record, after the main port and on the
+            // context, is declined: no port opens and nothing is written.
+            if shape == Some(PortShape::Declined) {
+                ctx.at_port()?;
+                require(int(args, 0)? == i64::from(CONTEXT))?;
+                return Ok(Err(Errno::EOPNOTSUPP));
+            }
+            ctx.at(Stage::User)?;
+            require(int(args, 0)? == i64::from(CONTEXT) && shape == Some(PortShape::Main))?;
+            // The handle is written before the port opens, so a refused
+            // write leaves no stream behind.
+            let answer = write_out(access, &PORT.to_le_bytes())?;
+            let port = audio
+                .ports()
+                .open(context::format()?)
+                .map_err(|_| Error::UnsupportedHost)?;
+            audio.context.step(Stage::User, Stage::Port(port))?;
+            Ok(answer)
+        }
+        // The handle was issued (checked above), so it is the port once
+        // it is the port's handle.
+        Service::AudioCtxPortGetState => {
+            require(int(args, 0)? == i64::from(PORT))?;
+            Ok(Err(Errno::EOPNOTSUPP))
+        }
+        // Destroying an issued handle is not established.
+        Service::AudioCtxPortDestroy => Err(Error::UnsupportedProfile),
+        Service::AudioCtxAdvance => ctx.port(int(args, 0)?).map(|_| Ok(0)),
+        _ => Err(Error::Host),
+    }
+}
+
+/// Reads `out.len()` guest bytes at `at` for a context-library call; a
+/// range that is not readable stops the session, as every guest fault of
+/// that library does. O(len).
+fn read_in<P: MemoryPort>(
+    access: &mut ServiceAccess<'_, P>,
+    at: u64,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    require(checked(access.check(GuestVa(at), out.len(), false))?.is_ok())?;
+    access.read(GuestVa(at), out)
 }
 
 /// Writes one staged output, all or nothing; a fault is EFAULT.

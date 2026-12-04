@@ -109,7 +109,7 @@ impl Errno {
     pub const EBUSY: Self = Self(16);
     /// File exists: `O_CREAT | O_EXCL` on an existing file.
     pub const EEXIST: Self = Self(17);
-    /// No such device: a display output that is not provided.
+    /// No such device: an unavailable audio or display device.
     pub const ENODEV: Self = Self(19);
     /// Not a directory: `O_DIRECTORY` on a regular file.
     pub const ENOTDIR: Self = Self(20);

@@ -100,7 +100,7 @@ type Mask = u128;
 /// members, by convention the first declared. A new family is one new arm
 /// naming its own leader, so there is no family number to pick and two
 /// branches adding families cannot collide (`fits` checks the leader).
-const fn family(service: Service) -> Service {
+pub(super) const fn family(service: Service) -> Service {
     use Service::*;
     match service {
         FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => FileOpen,
@@ -124,7 +124,23 @@ const fn family(service: Service) -> Service {
         UserInitialize | UserInitial | UserList => UserInitialize,
         InputInitialize | InputOpen | InputClose | InputRead | InputInformation => InputInitialize,
         SplashHide => SplashHide,
-        AudioOutOpen | AudioOutOutput | AudioOutClose => AudioOutOpen,
+        AudioOutOpen
+        | AudioOutOutput
+        | AudioOutClose
+        | AudioOutSetVolume
+        | AudioOutSetSpeakerMix => AudioOutOpen,
+        AudioCtxInitialize
+        | AudioCtxResetParam
+        | AudioCtxQueryMemory
+        | AudioCtxCreate
+        | AudioCtxSetAttributes
+        | AudioCtxUserCreate
+        | AudioCtxPortCreate
+        | AudioCtxPortGetState
+        | AudioCtxPortSetAttributes
+        | AudioCtxAdvance
+        | AudioCtxPush
+        | AudioCtxPortDestroy => AudioCtxInitialize,
         // One shared address space and direct pool: every memory service
         // sees the others' areas, so the family is bound together (#131).
         DirectAllocate | DirectAllocateMain | DirectRelease | DirectSize | VirtualReserve
