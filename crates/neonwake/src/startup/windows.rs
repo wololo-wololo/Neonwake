@@ -1,13 +1,18 @@
 use super::{ExitCode, OsString, unavailable};
-use nw_exec::services::{
-    catalog::Catalog,
-    manifest::{self, MAX_MANIFEST_BYTES, ManifestError},
+use nw_exec::{
+    services::{
+        catalog::Catalog,
+        manifest::{self, MAX_MANIFEST_BYTES, ManifestError},
+    },
+    startup::{self, CodeLimits, ParameterError, PreviewGate},
 };
 use nw_host::worker::{ExitObservation, Limits, OutputState, Stop, run_worker};
 use nw_loader::container::{
+    Container,
     attributes::{self, AttributePlan},
     binding::BindingPlan,
     linkage::{self, LinkageReport, Outcome},
+    parameters::{MAX_PARAMETER_BYTES, PREFIX_BYTES},
     sparse::{
         self, ModuleInput, ModulePlacement, Role, SparseProcessPlan,
         linked::{
@@ -28,8 +33,8 @@ use std::{
 
 const MAX_MODULES: usize = 16;
 const MAX_INPUT: u64 = 512 << 20;
-const RECORD_BYTES: usize = 112;
-const VERSION: &[u8; 8] = b"NWSTART3";
+const RECORD_BYTES: usize = 144;
+const VERSION: &[u8; 8] = b"NWSTART4";
 const PROVIDERS: &str = "--providers";
 /// Explicit diagnostic service-entry base inside the first 4 GiB slot, which
 /// holds no module (input biases start at 4 GiB). The loader still refuses any
@@ -214,6 +219,64 @@ impl AttributeGate {
     }
 }
 
+/// The pre-link admission preview (#143), a projection of the owner's code and
+/// parameter rules over the declared layout under the default code limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreviewCode {
+    NotEvaluated,
+    Evaluated(PreviewGate),
+}
+impl PreviewCode {
+    const PARAMETERS: [ParameterError; 6] = [
+        ParameterError::Extent,
+        ParameterError::Unreadable,
+        ParameterError::RelocatedPrefix,
+        ParameterError::Straddle,
+        ParameterError::CompanionProcess,
+        ParameterError::Duplicate,
+    ];
+    fn code(self) -> u8 {
+        match self {
+            Self::NotEvaluated => 0,
+            Self::Evaluated(PreviewGate::WithinProfile) => 1,
+            Self::Evaluated(PreviewGate::CodeLimit) => 2,
+            Self::Evaluated(PreviewGate::Parameters(e)) => match e {
+                ParameterError::Extent => 3,
+                ParameterError::Unreadable => 4,
+                ParameterError::RelocatedPrefix => 5,
+                ParameterError::Straddle => 6,
+                ParameterError::CompanionProcess => 7,
+                ParameterError::Duplicate => 8,
+            },
+        }
+    }
+    fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::NotEvaluated,
+            1 => Self::Evaluated(PreviewGate::WithinProfile),
+            2 => Self::Evaluated(PreviewGate::CodeLimit),
+            n => Self::Evaluated(PreviewGate::Parameters(
+                *Self::PARAMETERS.get(usize::from(n).checked_sub(3)?)?,
+            )),
+        })
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotEvaluated => "not-evaluated",
+            Self::Evaluated(PreviewGate::WithinProfile) => "within-profile",
+            Self::Evaluated(PreviewGate::CodeLimit) => "code-limit",
+            Self::Evaluated(PreviewGate::Parameters(e)) => match e {
+                ParameterError::Extent => "parameter-extent",
+                ParameterError::Unreadable => "parameter-unreadable",
+                ParameterError::RelocatedPrefix => "parameter-relocated-prefix",
+                ParameterError::Straddle => "parameter-straddle",
+                ParameterError::CompanionProcess => "parameter-companion-process",
+                ParameterError::Duplicate => "parameter-duplicate",
+            },
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct Record {
     reason: Reason,
@@ -221,14 +284,17 @@ struct Record {
     /// Whether a provider manifest was supplied.
     providers: bool,
     attribute_gate: AttributeGate,
+    preview: PreviewCode,
     // Supplied modules, input bytes, missing dependency records, raw attributes,
     // unresolved weak symbol records, dependency records still missing after
     // coverage, unresolved undefined symbol requirements after guest and catalog
     // lookup, catalog-bound symbol requirements, admitted attribute records,
     // weak rows bound (weak definitions, weak-involved exact candidates and
     // catalog-bound weak references), proven-absent weak references, weak rows
-    // still refused. No names, addresses, hashes, identities or file paths.
-    counts: [u64; 12],
+    // still refused; then the admission preview's executable LOADs, initialized
+    // executable bytes, main process-parameter bytes and relocated parameter
+    // fields. No names, addresses, hashes, identities or file paths.
+    counts: [u64; 16],
 }
 impl Record {
     fn encode(&self) -> [u8; RECORD_BYTES] {
@@ -238,6 +304,7 @@ impl Record {
         bytes[9] = u8::from(self.cleanup_failed);
         bytes[10] = u8::from(self.providers);
         bytes[11] = self.attribute_gate.code();
+        bytes[12] = self.preview.code();
         for (out, value) in bytes[16..]
             .as_chunks_mut::<8>()
             .0
@@ -253,14 +320,15 @@ impl Record {
             || &bytes[..8] != VERSION
             || bytes[9] > 1
             || bytes[10] > 1
-            || bytes[12..16] != [0; 4]
+            || bytes[13..16] != [0; 3]
         {
             return None;
         }
         let reason = *Reason::ALL.get(usize::from(bytes[8]))?;
         let providers = bytes[10] != 0;
         let attribute_gate = AttributeGate::from_code(bytes[11])?;
-        let mut counts = [0; 12];
+        let preview = PreviewCode::from_code(bytes[12])?;
+        let mut counts = [0; 16];
         for (value, input) in counts.iter_mut().zip(bytes[16..].as_chunks::<8>().0) {
             *value = u64::from_le_bytes(*input);
         }
@@ -287,6 +355,7 @@ impl Record {
             }
             || counts[9] > max_symbols
             || counts[11] > max_symbols - counts[9]
+            || !preview_consistent(preview, &counts)
         {
             return None;
         }
@@ -295,8 +364,34 @@ impl Record {
             cleanup_failed: bytes[9] != 0,
             providers,
             attribute_gate,
+            preview,
             counts,
         })
+    }
+}
+
+/// Preview counts agree with their gate: none unless evaluated; at least one
+/// executable LOAD (planning admits only executable entries); default limits
+/// hold exactly unless the gate is `code-limit`; parameters only within the
+/// profile, at most one 64 KiB envelope whose fields are whole 8-byte words
+/// after the 24-byte prefix.
+fn preview_consistent(preview: PreviewCode, counts: &[u64; 16]) -> bool {
+    let [ranges, bytes, parameter_bytes, fields] = [counts[12], counts[13], counts[14], counts[15]];
+    let within = ranges <= CodeLimits::DEFAULT.ranges as u64 && bytes <= CodeLimits::DEFAULT.bytes;
+    let parameters = parameter_bytes == 0 && fields == 0
+        || (PREFIX_BYTES as u64..=MAX_PARAMETER_BYTES as u64).contains(&parameter_bytes)
+            && fields <= (parameter_bytes - PREFIX_BYTES as u64) / 8;
+    match preview {
+        PreviewCode::NotEvaluated => counts[12..] == [0; 4],
+        PreviewCode::Evaluated(gate) => {
+            ranges != 0
+                && ranges <= bytes
+                && match gate {
+                    PreviewGate::WithinProfile => within && parameters,
+                    PreviewGate::CodeLimit => !within && parameter_bytes == 0 && fields == 0,
+                    PreviewGate::Parameters(_) => within && parameter_bytes == 0 && fields == 0,
+                }
+        }
     }
 }
 
@@ -393,11 +488,16 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         weak_bound,
         weak_absent,
         weak_blocked,
+        executable_loads,
+        executable_bytes,
+        parameter_bytes,
+        parameter_fields,
     ] = record.counts;
     let attribute_gate = record.attribute_gate.label();
+    let preview = record.preview.label();
     let providers = if record.providers { "manifest" } else { "none" };
     println!(
-        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
+        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"admission_preview":"{preview}","executable_loads":{executable_loads},"executable_bytes":{executable_bytes},"process_parameter_bytes":{parameter_bytes},"relocated_parameter_fields":{parameter_fields},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
         record.cleanup_failed,
     );
     ExitCode::from(3)
@@ -413,7 +513,25 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
         cleanup_failed: false,
         providers: manifest.is_some(),
         attribute_gate: AttributeGate::NotEvaluated,
-        counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        preview: PreviewCode::NotEvaluated,
+        counts: [
+            paths.len() as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
     };
     if let Err(reason) = attempt(manifest, paths, &mut record) {
         record.reason = reason;
@@ -562,6 +680,24 @@ fn attempt(
             sparse::Error::MissingSource => Reason::MissingSource,
             sparse::Error::Memory(_) => Reason::Memory,
         })?;
+    // The owner's code and parameter rules over the declared layout. Planning
+    // already parsed every input, so a parse failure here leaves the preview
+    // not evaluated rather than refusing the check.
+    let parameters: Option<Vec<_>> = buffers
+        .iter()
+        .map(|bytes| {
+            let payloads = Container::parse(bytes).ok()?.program_payloads().ok()?;
+            Some(payloads.inspect_parameters())
+        })
+        .collect();
+    if let Some(parameters) = parameters {
+        let preview = startup::preview(&plan, &parameters, CodeLimits::DEFAULT);
+        record.preview = PreviewCode::Evaluated(preview.gate);
+        record.counts[12] = preview.code_ranges as u64;
+        record.counts[13] = preview.code_bytes;
+        record.counts[14] = preview.process_parameter_bytes;
+        record.counts[15] = preview.relocated_parameter_fields as u64;
+    }
     record.counts[3] = plan
         .modules()
         .iter()
@@ -637,10 +773,11 @@ mod tests {
             cleanup_failed: false,
             providers,
             attribute_gate: AttributeGate::Admitted,
+            preview: PreviewCode::Evaluated(PreviewGate::WithinProfile),
             counts: if providers {
-                [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2]
+                [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2, 2, 64, 48, 3]
             } else {
-                [3, 1024, 2, 1, 0, 2, 5, 0, 1, 3, 0, 2]
+                [3, 1024, 2, 1, 0, 2, 5, 0, 1, 3, 0, 2, 2, 64, 48, 3]
             },
         }
     }
@@ -667,7 +804,9 @@ mod tests {
             (11, 12),
             (11, 0),
             (11, 2),
-            (12, 1),
+            // Unknown preview code; reserved bytes.
+            (12, 9),
+            (13, 1),
             (15, 1),
             (16, 0),
             (16, 17),
@@ -688,6 +827,18 @@ mod tests {
             // More proven-absent rows than preflight weak rows.
             (96, 1),
             (106, 4),
+            // Preview: no executable LOAD; fewer bytes than LOADs; a parameter
+            // envelope below the prefix or above 64 KiB; more fields than
+            // whole words after the prefix; a refusal or code-limit gate with
+            // in-profile counts; not evaluated with counts.
+            (112, 0),
+            (120, 1),
+            (128, 23),
+            (130, 1),
+            (136, 4),
+            (12, 2),
+            (12, 3),
+            (12, 0),
         ] {
             let mut bad = good;
             bad[index] = value;
@@ -700,10 +851,28 @@ mod tests {
             cleanup_failed: false,
             providers: true,
             attribute_gate: AttributeGate::Admitted,
-            counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0],
+            preview: PreviewCode::NotEvaluated,
+            counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0, 0, 0, 0, 0],
         };
         let over = Record {
-            counts: [3, 1024, 2, 1, weak + 1, 1, weak + 1, 0, 1, weak, 0, 0],
+            counts: [
+                3,
+                1024,
+                2,
+                1,
+                weak + 1,
+                1,
+                weak + 1,
+                0,
+                1,
+                weak,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
             ..at_limit
         }
         .encode();
@@ -732,7 +901,28 @@ mod tests {
         refused.counts[3] = 0;
         refused.counts[8] = 0;
         assert!(Record::decode(&refused.encode()).is_none());
+        // Every preview code round-trips with counts consistent with it.
+        for code in 0..9u8 {
+            let preview = PreviewCode::from_code(code).unwrap();
+            assert_eq!(preview.code(), code);
+            let mut record = record(true);
+            record.preview = preview;
+            match preview {
+                PreviewCode::NotEvaluated => record.counts[12..].fill(0),
+                PreviewCode::Evaluated(PreviewGate::WithinProfile) => {}
+                PreviewCode::Evaluated(PreviewGate::CodeLimit) => {
+                    record.counts[12..].copy_from_slice(&[1, CodeLimits::DEFAULT.bytes + 1, 0, 0])
+                }
+                PreviewCode::Evaluated(PreviewGate::Parameters(_)) => record.counts[14..].fill(0),
+            }
+            assert_eq!(Record::decode(&record.encode()), Some(record));
+        }
         assert!(Record::decode(&good[..RECORD_BYTES - 1]).is_none());
+        // The previous 112-byte version is refused rather than misread.
+        let mut third = [0; 112];
+        third[..8].copy_from_slice(b"NWSTART3");
+        third[16] = 1;
+        assert!(Record::decode(&third).is_none());
         assert!(Record::decode(&[good.as_slice(), b"extra"].concat()).is_none());
         // The previous 80-byte version is refused rather than misread.
         let mut previous = [0; 80];

@@ -64,8 +64,8 @@ reported by the link as `services-refused`.
 
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-112-byte `NWSTART3` record with checked codes, a provider flag matching the request,
-an attribute gate code and bounded, mutually consistent counts (for example,
+144-byte `NWSTART4` record with checked codes, a provider flag matching the request,
+an attribute gate code, an admission preview code and bounded, mutually consistent counts (for example,
 uncovered records never exceed missing ones, preflight weak rows never exceed the
 unresolved, catalog-bound and proven-absent rows together, and admitted attribute
 records equal raw ones exactly when the gate is `admitted`). It never echoes arbitrary worker
@@ -94,6 +94,16 @@ functions resolving to zero) and `weak_blocked_records` (weak rows still refused
 A link that passes the dependency gate and then refuses an attribute reports
 reason `attributes-refused`.
 
+The [startup owner's](STARTUP_OWNERSHIP.md) admission rules are projected onto the
+declared layout before linking, because the real inputs cannot link yet:
+`admission_preview` (`within-profile`, `code-limit`, a `parameter-*` refusal or
+`not-evaluated`), `executable_loads` and `executable_bytes` (initialized bytes of
+executable LOADs), and the main module's `process_parameter_bytes` and
+`relocated_parameter_fields` (both zero when absent or refused). The preview uses
+the default code limits. It is not admission: final views, live permissions,
+relocated values, catalog tokens, pool placement and capacity need a linked image,
+and the diagnostic link here is still closed before any execution gate.
+
 ## Work and memory bounds
 
 For `M` files and `B` total input bytes, input handling is O(M + B) time and
@@ -103,6 +113,9 @@ detection. Plans borrow these buffers. Inspecting counts makes one linear pass
 over the retained module, dependency and symbol records. A manifest adds an
 O(B) read of at most 1 MiB, its parse and catalog construction (see
 [the costs](DEPENDENCY_COVERAGE.md#costs)), and one guest check and summary pass.
+The admission preview reparses each input's headers and reads at most two 64 KiB
+parameter envelopes per module, then makes one pass over LOADs and one
+relocation scan per envelope.
 
 The command inherits the loader's bounded metadata inspection, sorted linkage
 indexes, strict binding and relocation costs; see

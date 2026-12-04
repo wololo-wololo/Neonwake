@@ -1,7 +1,7 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 use nw_loader::container::{
     sparse::Role,
-    test_fixtures::{Spec, bytes},
+    test_fixtures::{Envelope, Extras, Spec, bytes, bytes_with},
 };
 use std::{
     fs,
@@ -106,6 +106,13 @@ fn diagnostic_link_success_still_refuses_execution_at_increasing_module_counts()
         );
         assert!(text.contains(&format!(r#""modules":{count},"input_bytes":{total}"#)));
         assert!(text.contains(r#""missing_dependency_records":0,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":0,"cleanup_failed":false"#));
+        // The admission preview: one executable LOAD of authored code bytes
+        // per module and no parameter envelope.
+        let code = 16 * count;
+        assert!(
+            text.contains(&format!(r#""cleanup_failed":false,"admission_preview":"within-profile","executable_loads":{count},"executable_bytes":{code},"process_parameter_bytes":0,"relocated_parameter_fields":0,"worker_exit":0"#)),
+            "{text}"
+        );
         for (input, original) in inputs.iter().zip(originals) {
             assert_eq!(fs::read(&input.0).unwrap(), original);
         }
@@ -377,6 +384,56 @@ fn attribute_and_weak_gates_are_reported_independently_of_dependencies() {
     let text = run(&[&refused, &companion]);
     assert!(
         text.contains(r#""phase":"link","reason":"attributes-refused""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_admission_preview_reports_relocated_parameter_fields_and_refusals() {
+    // A main process envelope holding two RELATIVE fields after its prefix.
+    let mut main = empty();
+    main.relocs = vec![(8, 0), (8, 0)];
+    let with_head = |head: usize| Extras {
+        envelope: Some(Envelope {
+            kind: 0x6100_0001,
+            head: vec![0x5a; head],
+            fields: 2,
+            extra: 0,
+            repeat: 0,
+        }),
+        seal_envelope: true,
+        ..Extras::default()
+    };
+    let input = Input::new(&bytes_with(
+        &main,
+        Role::Main,
+        &[0x8000, 0x8008],
+        &with_head(24),
+    ));
+    let text = run(&[&input]);
+    assert!(
+        text.contains(r#""reason":"execution-policy-unverified""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""admission_preview":"within-profile","executable_loads":1,"executable_bytes":16,"process_parameter_bytes":48,"relocated_parameter_fields":2,"#),
+        "{text}"
+    );
+    // A relocation inside the typed prefix is refused by the preview only;
+    // diagnostic linking itself is unaffected.
+    let input = Input::new(&bytes_with(
+        &main,
+        Role::Main,
+        &[0x8000, 0x8008],
+        &with_head(8),
+    ));
+    let text = run(&[&input]);
+    assert!(
+        text.contains(r#""reason":"execution-policy-unverified""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""admission_preview":"parameter-relocated-prefix","executable_loads":1,"executable_bytes":16,"process_parameter_bytes":0,"relocated_parameter_fields":0,"#),
         "{text}"
     );
 }
