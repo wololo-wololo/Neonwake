@@ -122,7 +122,8 @@ const fn family(service: Service) -> Service {
         ImageLoadStart => ImageLoadStart,
         ImageStopUnload => ImageStopUnload,
         UserInitialize | UserInitial | UserList => UserInitialize,
-        InputInitialize | InputOpen | InputClose | InputRead => InputInitialize,
+        InputInitialize | InputOpen | InputClose | InputRead | InputInformation => InputInitialize,
+        SplashHide => SplashHide,
         AudioOutOpen | AudioOutOutput | AudioOutClose => AudioOutOpen,
         // One shared address space and direct pool: every memory service
         // sees the others' areas, so the family is bound together (#131).

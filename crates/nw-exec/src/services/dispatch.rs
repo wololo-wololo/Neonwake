@@ -129,20 +129,28 @@ pub enum Service {
     ImageLoadStart,
     /// Runtime ELF image stop/unload: always stops the run; no argument is read.
     ImageStopUnload,
-    /// `() -> 0` (#136). Errors: [`Local::user_init`].
+    /// `(initialization parameters: null) -> 0` (#136). A non-null record
+    /// is refused. Errors (refused: the session ends, no code is answered):
+    /// [`Local::user_init`].
     UserInitialize,
-    /// `(user id out, 4 bytes) -> 0`. Errors: [`Local::initial_user`].
+    /// `(user id out, 4 bytes) -> 0`. Errors (refused):
+    /// [`Local::initial_user`].
     UserInitial,
-    /// `(user list out, USER_LIST_LEN bytes) -> user count`. Errors:
+    /// `(user list out, USER_LIST_LEN bytes) -> 0`. Errors (refused):
     /// [`Local::user_list`].
     UserList,
-    /// `() -> 0`. Errors: [`Local::input_init`].
+    /// `() -> 0` (#136). Errors (refused): [`Local::input_init`].
     InputInitialize,
-    /// `(user id) -> device handle`. Errors: [`Local::open`].
+    /// `(user id, type, index, parameters) -> device handle` (#136). Only
+    /// type 0, index 0 and a null parameter record are proven; any other
+    /// is refused. Errors (answered, the site skips the user):
+    /// [`Local::open`].
     InputOpen,
-    /// `(handle) -> 0`. Errors: [`Local::close`].
+    /// `(handle) -> 0` (#136). Errors (answered, the shutdown site closes
+    /// never-opened slots and ignores the answer): [`Local::close`].
     InputClose,
-    /// `(handle, state out, STATE_LEN bytes) -> 0`. Errors: [`Local::read`].
+    /// `(handle, state out, STATE_LEN bytes) -> 0` (#136). Errors
+    /// (answered, the site skips the frame): [`Local::read`].
     InputRead,
     /// `(channels, sample (0 S16, 1 F32), granule frames, rate) -> port
     /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md).
@@ -326,6 +334,14 @@ pub enum Service {
     /// `(queue, display, user data) -> 0`: the queue gets an event for
     /// every flip the display accepts. Display family and convention.
     DisplayAddFlipEvent,
+    /// `(handle, information out)` (#136): always EOPNOTSUPP, and nothing
+    /// is read or written, because neither the record nor the call the
+    /// sites make after a 0 answer is proven. Both sites keep their
+    /// defaults on any non-zero answer.
+    InputInformation,
+    /// `() -> 0` (#136): the host shows no splash screen, so none remains
+    /// after the call. Arguments are not read.
+    SplashHide,
 }
 
 /// Bytes of the display buffer attribute record.
@@ -424,7 +440,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 102] = [
+    pub const ALL: [Self; 104] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -527,6 +543,8 @@ impl Service {
         Self::EventQueueDelete,
         Self::EventQueueWait,
         Self::DisplayAddFlipEvent,
+        Self::InputInformation,
+        Self::SplashHide,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -752,6 +770,23 @@ impl Service {
         ) && i == 0
     }
 
+    /// Whether this service answers a decoded console call site whose error
+    /// convention is unproven: every error, a bad-argument fault included,
+    /// is then refused (`Error::UnsupportedProfile`) rather than answered
+    /// with an invented code. Success, where there is one, is 0. The open,
+    /// read and information sites branch on any failure, and the close site
+    /// ignores its answer, so those errors are answered.
+    fn refuses_errors(self) -> bool {
+        matches!(
+            self,
+            Self::UserInitialize
+                | Self::UserInitial
+                | Self::UserList
+                | Self::SplashHide
+                | Self::InputInitialize
+        )
+    }
+
     /// The declared System V signature. O(1).
     pub fn signature(self) -> Signature {
         match self {
@@ -802,12 +837,14 @@ impl Service {
             // and result pointer, as raw words: they are never decoded.
             Self::ImageLoadStart => signature(&[U64, U64, U64, U32, U64, U64], STATUS),
             Self::ImageStopUnload => signature(&[I32, U64, U64, U32, U64, U64], STATUS),
-            Self::UserInitialize | Self::InputInitialize => signature(&[], STATUS),
+            Self::UserInitialize => signature(&[U64], STATUS),
+            Self::InputInitialize | Self::SplashHide => signature(&[], STATUS),
             Self::UserInitial => signature(&[USER_OUT], STATUS),
             Self::UserList => signature(&[USER_LIST_OUT], STATUS),
-            Self::InputOpen => signature(&[U32], SIZE),
-            Self::InputClose => signature(&[U64], STATUS),
-            Self::InputRead => signature(&[U64, STATE_OUT], STATUS),
+            Self::InputOpen => signature(&[I32, I32, I32, U64], SIZE),
+            Self::InputClose => signature(&[I32], STATUS),
+            Self::InputRead => signature(&[I32, STATE_OUT], STATUS),
+            Self::InputInformation => signature(&[I32, U64], STATUS),
             Self::AudioOutOpen => signature(&[U32, U32, U32, U32], SIZE),
             // The granule length comes from the port's format, so the
             // address is decoded as a number and checked when copied.
@@ -1173,7 +1210,8 @@ impl Dispatcher {
     }
 
     /// Supplies the session's local users and input source. Without it
-    /// there is no user (ENOENT) and no input source (ENODEV). Call it
+    /// there is no user (the user calls are refused) and no input source
+    /// (ENODEV). Call it
     /// before the first guest call: it replaces all user and device state.
     pub fn set_local(&mut self, local: Local) {
         self.local = local;
@@ -1715,8 +1753,10 @@ impl Dispatcher {
     /// [`Coordinator::respond`] (a value or a negated guest error) or, for
     /// a wait that cannot finish now, [`Coordinator::block`]. `Err` is a
     /// host failure that the driver answers with [`Coordinator::abort`]:
-    /// an unbound import or a diagnostic trap (`MissingImport`), a copy
-    /// failure, contention or a kernel failure. O(1) dispatch, then the
+    /// an unbound import or a diagnostic trap (`MissingImport`), an error
+    /// of a service that [refuses errors](Service::refuses_errors)
+    /// (`UnsupportedProfile`), a copy failure, contention or a kernel
+    /// failure. O(1) dispatch, then the
     /// provider's cost.
     fn serve<P: MemoryPort + 'static>(
         &mut self,
@@ -2056,6 +2096,7 @@ impl Dispatcher {
                 self.call(access, service, &signature, &request, participant)
             })?,
         };
+        if answer.is_err() && service.refuses_errors() { return Err(Error::UnsupportedProfile); }
         let rax = errno::answer(coordinator, sealed, convention, answer)?;
         coordinator.respond(sealed, participant, signature.ret.reply(rax))
     }
@@ -2218,26 +2259,32 @@ impl Dispatcher {
                 .map_err(Error::ModuleLifecycle),
             // Refused in `serve` before decoding.
             Service::ImageLoadStart | Service::ImageStopUnload => Err(Error::Host),
-            Service::UserInitialize => Ok(self.local.user_init()),
+            // Only a null parameter record is proven; any other is refused.
+            Service::UserInitialize => match int(&args, 0)? {
+                0 => Ok(self.local.user_init()),
+                _ => Err(Error::UnsupportedProfile),
+            },
+            Service::SplashHide => Ok(Ok(0)),
             Service::UserInitial => match self.local.initial_user() {
                 Ok(user) => deliver(access, &args, &user.to_le_bytes()),
                 Err(errno) => Ok(Err(errno)),
             },
             Service::UserList => match self.local.user_list() {
-                Ok((record, count)) => Ok(deliver(access, &args, &record)?.map(|_| count)),
+                Ok(record) => deliver(access, &args, &record),
                 Err(errno) => Ok(Err(errno)),
             },
             Service::InputInitialize => Ok(self.local.input_init()),
-            Service::InputOpen => Ok(self.local.open(int(&args, 0)? as u32)),
+            // Only type 0, index 0 and a null parameter record are proven.
+            Service::InputOpen => match (int(&args, 1)?, int(&args, 2)?, int(&args, 3)?) {
+                (0, 0, 0) => Ok(self.local.open(int(&args, 0)? as u32)),
+                _ => Err(Error::UnsupportedProfile),
+            },
+            // A negative 32-bit handle widens past every handle: EBADF.
             Service::InputClose => Ok(self.local.close(int(&args, 0)? as u64)),
+            // The out pointer is a plain U64: it is never read or written.
+            Service::InputInformation => Ok(Err(Errno::EOPNOTSUPP)),
             Service::InputRead => {
-                let clock = &self.sync.clock;
-                let now = || {
-                    clock
-                        .read(nw_kernel::clock::Domain::Monotonic)
-                        .map_err(|_| Error::Host)
-                };
-                match self.local.read(int(&args, 0)? as u64, now)? {
+                match self.local.read(int(&args, 0)? as u64)? {
                     // Decode checked the record in this same service
                     // access; a recheck fault now would lose a consumed
                     // sample, so it ends the session instead.

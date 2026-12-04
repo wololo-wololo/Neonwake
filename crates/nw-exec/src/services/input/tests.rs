@@ -24,19 +24,13 @@ fn ready(users: &[(u32, u8)], steps: &[Step]) -> Local {
     assert_eq!(l.input_init(), Ok(0));
     l
 }
-fn fields(record: [u8; STATE_LEN]) -> (u32, [u8; 4], [u8; 2], u8, u64, u64) {
-    assert_eq!(record[11..16], [0; 5]);
-    (
-        u32::from_le_bytes(record[..4].try_into().unwrap()),
-        record[4..8].try_into().unwrap(),
-        record[8..10].try_into().unwrap(),
-        record[10],
-        u64::from_le_bytes(record[16..24].try_into().unwrap()),
-        u64::from_le_bytes(record[24..32].try_into().unwrap()),
-    )
-}
-fn read(l: &mut Local, handle: u64, now: u64) -> (u32, [u8; 4], [u8; 2], u8, u64, u64) {
-    fields(l.read(handle, || Ok(now)).unwrap().unwrap())
+/// The connected byte of one read, after checking that every other byte
+/// of the record is zero: no unproven field is ever written.
+fn read(l: &mut Local, handle: u64) -> u8 {
+    let mut record = l.read(handle).unwrap().unwrap();
+    let connected = std::mem::take(&mut record[CONNECTED_AT]);
+    assert_eq!(record, [0; STATE_LEN], "only the connected byte is set");
+    connected
 }
 
 #[test]
@@ -69,39 +63,39 @@ fn profiles_are_checked_and_never_invented() {
     assert_eq!(l.user_init(), Ok(0));
     assert_eq!(l.user_init(), Err(Errno::EALREADY));
     assert_eq!(l.initial_user(), Err(Errno::ENOENT));
-    assert_eq!(l.user_list(), Ok(([0xff; USER_LIST_LEN], 0)));
+    assert_eq!(l.user_list(), Err(Errno::EOPNOTSUPP));
 }
 
 #[test]
-fn users_come_from_the_profile_in_login_order() {
-    let mut l = local(&[(0x51, 2), (0x7000_0001, 0)], &[]);
-    assert_eq!(l.user_init(), Ok(0));
-    assert_eq!(l.initial_user(), Ok(0x51));
-    let (record, count) = l.user_list().unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(record[..4], 0x51u32.to_le_bytes());
-    assert_eq!(record[4..8], 0x7000_0001u32.to_le_bytes());
-    assert_eq!(record[8..], [0xff; 8]);
-}
-
-#[test]
-fn a_full_profile_lists_every_user() {
-    let users = [(9, 3), (8, 2), (7, 1), (6, 0)];
-    let mut l = local(&users, &[]);
-    l.user_init().unwrap();
-    let (record, count) = l.user_list().unwrap();
-    assert_eq!(count, 4);
-    for (chunk, (id, _)) in record.as_chunks::<4>().0.iter().zip(users) {
-        assert_eq!(u32::from_le_bytes(*chunk), id);
+fn a_list_slot_with_no_user_is_refused_not_invented() {
+    // Every profile size below USERS_MAX leaves a slot whose console value
+    // is unproven.
+    let users = [(0x51, 2), (0x7000_0001, 0), (7, 1)];
+    for n in 0..users.len() {
+        let mut l = local(&users[..n], &[]);
+        assert_eq!(l.user_init(), Ok(0));
+        assert_eq!(l.user_list(), Err(Errno::EOPNOTSUPP), "{n} users");
     }
+    let mut l = local(&users[..1], &[]);
+    l.user_init().unwrap();
+    assert_eq!(l.initial_user(), Ok(0x51));
 }
 
 #[test]
-fn sample_counter_overflow_is_a_host_failure() {
-    let mut l = ready(&[(10, 0)], &[]);
-    let h = l.open(10).unwrap();
-    l.open[0].as_mut().unwrap().samples = u64::MAX;
-    assert_eq!(l.read(h, || Ok(0)), Err(Error::Host));
+fn a_full_profile_lists_every_user_in_login_order() {
+    let users = [(9, 3), (0x7000_0008, 2), (7, 1), (6, 0)];
+    let mut l = local(&users, &[]);
+    assert_eq!(l.user_list(), Err(Errno::ENXIO));
+    l.user_init().unwrap();
+    assert_eq!(l.initial_user(), Ok(9));
+    let record = l.user_list().unwrap();
+    let ids: Vec<u32> = record
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(ids, [9, 0x7000_0008, 7, 6]);
 }
 
 #[test]
@@ -129,24 +123,29 @@ fn handles_are_per_user_and_never_reused() {
     assert_eq!(l.open(20), Ok(2));
     assert_eq!(l.close(1), Ok(0));
     assert_eq!(l.close(1), Err(Errno::EBADF));
-    assert_eq!(l.read(1, || Ok(0)), Ok(Err(Errno::EBADF)));
+    assert_eq!(l.read(1), Ok(Err(Errno::EBADF)));
     assert_eq!(l.open(10), Ok(3));
     // The closed handle stays dead after its user reopened.
-    assert_eq!(l.read(1, || Ok(0)), Ok(Err(Errno::EBADF)));
+    assert_eq!(l.read(1), Ok(Err(Errno::EBADF)));
     for bad in [0, 4, u64::MAX, 1 << 32 | 3] {
         assert_eq!(l.close(bad), Err(Errno::EBADF));
-        assert_eq!(l.read(bad, || Ok(0)), Ok(Err(Errno::EBADF)));
+        assert_eq!(l.read(bad), Ok(Err(Errno::EBADF)));
     }
     assert_eq!(l.close(2), Ok(0));
     assert_eq!(l.close(3), Ok(0));
 }
 
 #[test]
-fn handle_exhaustion_is_eagain() {
-    let mut l = ready(&[(10, 0)], &[]);
-    l.next = u32::MAX;
-    assert_eq!(l.open(10), Err(Errno::EAGAIN));
-    assert_eq!(l.read(u64::from(u32::MAX), || Ok(0)), Ok(Err(Errno::EBADF)));
+fn handles_stay_non_negative_as_32_bit_ints() {
+    let mut l = ready(&[(10, 0), (20, 1)], &[]);
+    l.next = HANDLE_MAX;
+    assert_eq!(l.open(10), Ok(u64::from(HANDLE_MAX)));
+    assert!(i32::try_from(HANDLE_MAX).is_ok());
+    // The next handle would read negative in 32 bits: no handle is left.
+    assert_eq!(l.open(20), Err(Errno::EAGAIN));
+    assert_eq!(l.open(20), Err(Errno::EAGAIN), "exhaustion is permanent");
+    assert_eq!(l.read(u64::from(HANDLE_MAX) + 1), Ok(Err(Errno::EBADF)));
+    assert_eq!(read(&mut l, u64::from(HANDLE_MAX)), 0);
 }
 
 #[test]
@@ -154,13 +153,13 @@ fn no_device_is_always_connected() {
     // No step for the port: it never connects.
     let mut l = ready(&[(10, 3)], &[step(0, 0, connected(PRESS, true))]);
     let h = l.open(10).unwrap();
-    for n in 1..=5 {
-        assert_eq!(read(&mut l, h, 7), (0, [128; 4], [0; 2], 0, n, 7));
+    for _ in 0..5 {
+        assert_eq!(read(&mut l, h), 0);
     }
 }
 
 #[test]
-fn reads_follow_the_fixture_connection_and_focus() {
+fn reads_deliver_only_the_fixture_connection() {
     let steps = [
         step(1, 2, connected(PRESS, true)),
         step(1, 4, connected(PRESS, false)),
@@ -170,30 +169,16 @@ fn reads_follow_the_fixture_connection_and_focus() {
     ];
     let mut l = ready(&[(10, 1)], &steps);
     let h = l.open(10).unwrap();
-    let pressed = (PRESS.buttons, PRESS.sticks, PRESS.triggers);
-    let neutral = (0, [128; 4], [0; 2]);
-    // Disconnected reads neutral too; only the flags differ.
-    let off = (0, [128; 4], [0; 2]);
-    let expected = [
-        (off, 0),
-        (off, 0),
-        (pressed, CONNECTED),
-        (pressed, CONNECTED),
-        (neutral, CONNECTED | INTERCEPTED),
-        (neutral, CONNECTED),
-        (off, 0),
-        (off, 0),
-        (pressed, CONNECTED),
-        (pressed, CONNECTED),
-    ];
-    for (i, ((b, s, t), flags)) in expected.into_iter().enumerate() {
-        let now = 1000 * i as u64;
-        assert_eq!(read(&mut l, h, now), (b, s, t, flags, i as u64 + 1, now));
+    // Pressed or not, focused or not: only the connection reaches the
+    // record (`read` checks every other byte is zero).
+    let expected = [0, 0, 1, 1, 1, 1, 0, 0, 1, 1].map(|c| c * CONNECTED);
+    for (i, want) in expected.into_iter().enumerate() {
+        assert_eq!(read(&mut l, h), want, "read {i}");
     }
-    // A reopened handle counts its own samples; the fixture keeps going.
+    // A reopened handle reads the same port; the fixture keeps going.
     l.close(h).unwrap();
     let h = l.open(10).unwrap();
-    assert_eq!(read(&mut l, h, 5).4, 1);
+    assert_eq!(read(&mut l, h), CONNECTED);
 }
 
 #[test]
@@ -293,7 +278,7 @@ fn host_source_failures_end_the_session_not_the_guest_call() {
         let mut l = Local::new(Profile::new(&[(1, 0)]).unwrap(), Some(Box::new(source)));
         l.input_init().unwrap();
         let h = l.open(1).unwrap();
-        assert_eq!(l.read(h, || Ok(0)), Err(Error::Host));
+        assert_eq!(l.read(h), Err(Error::Host));
     }
     // Undefined bits are refused while unfocused too.
     let mut l = Local::new(
@@ -308,7 +293,7 @@ fn host_source_failures_end_the_session_not_the_guest_call() {
     );
     l.input_init().unwrap();
     let h = l.open(1).unwrap();
-    assert_eq!(l.read(h, || Ok(0)), Err(Error::Host));
+    assert_eq!(l.read(h), Err(Error::Host));
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -381,15 +366,4 @@ mod host {
         }
         assert_eq!(host.sample(PORTS), Err(Error::Host));
     }
-}
-
-#[test]
-fn the_clock_is_read_only_for_an_open_handle() {
-    let mut l = ready(&[(10, 0)], &[]);
-    let never = || -> Result<u64, Error> { panic!("clock read for a bad handle") };
-    assert_eq!(l.read(1, never), Ok(Err(Errno::EBADF)));
-    let h = l.open(10).unwrap();
-    assert_eq!(l.read(h, || Err(Error::Host)), Err(Error::Host));
-    // The failed clock read consumed no sample.
-    assert_eq!(read(&mut l, h, 3).4, 1);
 }

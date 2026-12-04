@@ -790,3 +790,5 @@ mod queued_reads;
 
 #[path = "machine_services/sleep_equeue.rs"]
 mod sleep_equeue;
+#[path = "machine_services/first_launch.rs"]
+mod first_launch;
