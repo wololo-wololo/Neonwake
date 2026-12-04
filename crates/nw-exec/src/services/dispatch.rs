@@ -49,16 +49,6 @@ use std::fmt;
 /// console import to one is the private requirement matrix's decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
-    /// `(handle out, name, attr, initial: int, maximum: int, options) -> kernel status`.
-    KernelSemaphoreCreate,
-    /// `(handle, units: int, timeout or null) -> kernel status`.
-    KernelSemaphoreWait,
-    /// `(handle, units: int) -> kernel status`, without blocking.
-    KernelSemaphorePoll,
-    /// `(handle, units: int) -> kernel status`.
-    KernelSemaphoreSignal,
-    /// `(handle) -> kernel status`, wakes blocked calls with deletion status.
-    KernelSemaphoreDelete,
     /// `(path, flags) -> fd`.
     FileOpen,
     /// `(fd) -> 0`.
@@ -423,6 +413,16 @@ pub enum Service {
     HardwareEnhancedAvailable,
     /// Broadcast on a checked condition variable with no admitted waiters.
     PosixCondBroadcast,
+    /// `(handle out, name, attr, initial: int, maximum: int, options) -> kernel status`.
+    KernelSemaphoreCreate,
+    /// `(handle, units: int, timeout or null) -> kernel status`.
+    KernelSemaphoreWait,
+    /// `(handle, units: int) -> kernel status`, without blocking.
+    KernelSemaphorePoll,
+    /// `(handle, units: int) -> kernel status`.
+    KernelSemaphoreSignal,
+    /// `(handle) -> kernel status`, wakes blocked calls with deletion status.
+    KernelSemaphoreDelete,
     // Offline network family (#138, `network.rs`): console result codes.
     /// `(state out) -> 0`, writing the disconnected state.
     NetStateGet,
@@ -646,11 +646,6 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 
 impl Service {
     pub const ALL: [Self; 149] = [
-        Self::KernelSemaphoreCreate,
-        Self::KernelSemaphoreWait,
-        Self::KernelSemaphorePoll,
-        Self::KernelSemaphoreSignal,
-        Self::KernelSemaphoreDelete,
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -795,6 +790,11 @@ impl Service {
         Self::PosixMutexUnlock,
         Self::HardwareEnhancedAvailable,
         Self::PosixCondBroadcast,
+        Self::KernelSemaphoreCreate,
+        Self::KernelSemaphoreWait,
+        Self::KernelSemaphorePoll,
+        Self::KernelSemaphoreSignal,
+        Self::KernelSemaphoreDelete,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
