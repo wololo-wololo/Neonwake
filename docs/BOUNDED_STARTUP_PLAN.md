@@ -156,6 +156,21 @@ compiled mutations of the new gates, a 100-process repetition sweep, repeated
 cold real runs with unchanged input and executable fingerprints, and an
 independent source, cost and unsafe review.
 
+## Differences found during implementation
+
+- A deferred `OBJECT` entry is not an import: a jump to it is refused at the
+  jumping instruction (`Range`), and a data access stops at the accessing
+  instruction. Only `NOTYPE`/`FUNC` entries become trap imports.
+- The trap is a Machine import limit (`with_traps_from`), not only a
+  dispatcher slot, so the stop keeps the failed call's execution evidence.
+- The real lifecycle refuses a nonempty companion preinit array by default,
+  so the existing explicit delegation policy became the opt-in
+  `--companion-preinit delegate`.
+- The record is 320 bytes: the private stopping-import identity was added so
+  a stop can be mapped to an issue without public names.
+- #190 was not composed: it conflicts with this work in seven files of the
+  same loader paths. Whichever lands later reconciles them.
+
 ## Not claimed
 
 Executing target instructions under this policy is a diagnostic, not startup.

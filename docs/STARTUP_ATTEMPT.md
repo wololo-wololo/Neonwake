@@ -7,7 +7,9 @@ neonwake startup-check [--providers <manifest>] <main-file> [companion-files...]
 ```
 
 This command checks how far the supplied files reach in the existing diagnostic
-loader. It does not execute guest instructions. A successful worker protocol is
+loader. It does not execute guest instructions. The separate, explicitly selected
+`startup-run --deferred-stops` diagnostic executes them under deferred stops; see
+[BOUNDED_STARTUP.md](BOUNDED_STARTUP.md). A successful worker protocol is
 distinct from a successful game launch: the public command returns 3 (untested)
 for every completed admission result, including a successfully linked diagnostic
 image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly

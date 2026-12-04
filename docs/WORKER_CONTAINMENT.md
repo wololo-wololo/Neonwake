@@ -6,6 +6,10 @@ and a per-stream capture bound. Use the fixed installed worker executable.
 Options for any diagnostic input are arguments to that worker. The caller
 interprets the report and validates the worker's own output record.
 
+`run_worker_with_memory` additionally sets the Job's per-process committed
+memory limit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`); a zero limit is an input error.
+`startup-run` uses it ([BOUNDED_STARTUP.md](BOUNDED_STARTUP.md)).
+
 ## Process ownership
 
 The host creates an unnamed Job with an active-process limit of one and
