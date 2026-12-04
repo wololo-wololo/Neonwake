@@ -75,6 +75,8 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-28-",
     b"nid-svc-29-",
     b"nid-svc-30-",
+    b"nid-svc-31-",
+    b"nid-svc-32-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -1759,10 +1761,10 @@ fn a_registered_hook_arms_only_threads_that_can_still_run_it() {
             Ok(())
         }
     };
-    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    assert_eq!(threads.arm(false, &mut call_at_exit), Ok(()));
     // Arming again asks only the unarmed live slot: an armed thread keeps
     // the coordinator's mark it already has.
-    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    assert_eq!(threads.arm(false, &mut call_at_exit), Ok(()));
     assert_eq!(asked, [0, 1, 0], "an exit that began is not armed again");
     // The posted end ended before the hook existed: no refusal, no call.
     assert_eq!(threads.exited(&mut waits, gone.raw(), Ok(1)), Ok(0));
@@ -1793,5 +1795,54 @@ fn a_registered_hook_arms_only_threads_that_can_still_run_it() {
     // The arming callback's errors are returned.
     let mut fresh = Threads::new();
     attach(&mut fresh, &mut waits, 4);
-    assert_eq!(fresh.arm(|_| Err(Error::Closed)), Err(Error::Closed));
+    assert_eq!(fresh.arm(false, |_| Err(Error::Closed)), Err(Error::Closed));
+}
+
+/// A module cleanup hook is never called by a thread's end, so its
+/// registration arms only the main thread (whose return is then refused):
+/// workers, including ones attached later, keep ending without the protocol.
+#[test]
+fn a_module_cleanup_hook_arms_only_the_main_thread() {
+    let mut waits: Waits<u32> = Waits::new(Limits::DEFAULT);
+    let mut threads = Threads::new();
+    let slot = |i| ParticipantId::for_test(i);
+    let attach = |threads: &mut Threads, waits: &mut Waits<u32>, i, main| {
+        threads
+            .attach(waits, slot(i), GuestVa(0x80), true, main)
+            .unwrap()
+    };
+    let worker = attach(&mut threads, &mut waits, 0, false);
+    let main = attach(&mut threads, &mut waits, 1, true);
+    assert_eq!(
+        threads.hooked_main(slot(1)),
+        Ok(false),
+        "nothing registered"
+    );
+    for (query, notice) in [(true, false), (false, true)] {
+        let mut threads = Threads::new();
+        attach(&mut threads, &mut waits, 1, true);
+        threads.query_hook = query.then_some(GuestVa(0x4000));
+        threads.notice_hook = notice.then_some(GuestVa(0x4100));
+        assert_eq!(threads.hooked_main(slot(1)), Ok(true));
+    }
+    threads.query_hook = Some(GuestVa(0x4000));
+    let mut asked = Vec::new();
+    let call_at_exit = |p: ParticipantId| {
+        asked.push(p.index());
+        Ok(())
+    };
+    assert_eq!(threads.arm(true, call_at_exit), Ok(()));
+    assert_eq!(asked, [1], "only the main slot gets an exit call");
+    assert_eq!(threads.hooked_main(slot(1)), Ok(true));
+    assert_eq!(threads.hooked_main(slot(0)), Ok(false));
+    // No hook is due on any exit: the thread hook is not registered.
+    assert_eq!(threads.begin_exit(slot(0), 4), Ok(Reply::Exit { value: 4 }));
+    assert_eq!(threads.exited(&mut waits, worker.raw(), Ok(4)), Ok(0));
+    let late = attach(&mut threads, &mut waits, 2, false);
+    assert_eq!(threads.exited(&mut waits, late.raw(), Ok(5)), Ok(0));
+    // The armed main thread's end without its exit protocol is refused.
+    assert_eq!(
+        threads.exited(&mut waits, main.raw(), Ok(6)),
+        Err(Error::UnsupportedProfile)
+    );
 }

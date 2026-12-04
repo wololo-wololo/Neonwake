@@ -437,6 +437,19 @@ fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
     }
 }
 
+/// The module cleanup hooks are registered next to the thread hook by one
+/// provider scope, so a scope supplies all three or none of them.
+#[test]
+fn teardown_hooks_form_one_family() {
+    let hooks = [
+        Service::ThreadExitHookSet,
+        Service::ModuleCleanupQueryHookSet,
+        Service::ModuleCleanupNoticeHookSet,
+    ];
+    let bits = hooks.iter().fold(0, |all, s| all | bit(*s).unwrap());
+    assert_eq!(complete(Service::ThreadExitHookSet), bits);
+}
+
 #[test]
 fn every_family_is_admitted_only_complete_in_one_scope() {
     const MEMBER_NIDS: [&[u8]; 10] = [

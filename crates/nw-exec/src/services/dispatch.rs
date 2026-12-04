@@ -13,7 +13,9 @@ use super::marshal::checked;
 use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
-use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
+use super::threads::{
+    ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started, Threads,
+};
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
 use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
@@ -98,6 +100,13 @@ pub enum Service {
     /// arguments on each later exiting thread before its key destructors.
     /// One non-null registration only; see `docs/THREAD_EXIT_HOOK.md`.
     ThreadExitHookSet,
+    /// `(hook) -> 0`: a process-wide module cleanup query hook, which takes
+    /// one 32-bit argument. One non-null registration only; the runtime
+    /// path that would call it is refused. See `docs/THREAD_EXIT_HOOK.md`.
+    ModuleCleanupQueryHookSet,
+    /// `(hook) -> 0`: a process-wide module cleanup notice hook, which takes
+    /// one 32-bit argument. Same rules as `ModuleCleanupQueryHookSet`.
+    ModuleCleanupNoticeHookSet,
 }
 
 const I32: Arg = Arg::Int {
@@ -162,7 +171,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 33] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -194,6 +203,8 @@ impl Service {
         Self::CxaExitRegister,
         Self::CxaExitFinalize,
         Self::ThreadExitHookSet,
+        Self::ModuleCleanupQueryHookSet,
+        Self::ModuleCleanupNoticeHookSet,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -233,7 +244,9 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
-            Self::ThreadExitHookSet => signature(&[U64], STATUS),
+            Self::ThreadExitHookSet
+            | Self::ModuleCleanupQueryHookSet
+            | Self::ModuleCleanupNoticeHookSet => signature(&[U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -335,6 +348,17 @@ pub(super) fn catalog_handlers(
         }
     }
     Ok(handlers)
+}
+
+/// The registration of teardown hook `service`; any other service is a
+/// driver bug.
+fn teardown_hook(threads: &mut Threads, service: Service) -> Result<&mut Option<GuestVa>, Error> {
+    match service {
+        Service::ThreadExitHookSet => Ok(&mut threads.hook),
+        Service::ModuleCleanupQueryHookSet => Ok(&mut threads.query_hook),
+        Service::ModuleCleanupNoticeHookSet => Ok(&mut threads.notice_hook),
+        _ => Err(Error::Host),
+    }
 }
 
 /// An unsigned or signed decoded integer as its 64-bit pattern.
@@ -685,26 +709,31 @@ impl Dispatcher {
         machine: Option<&Machine>,
     ) -> Result<(), Error> {
         coordinator.check_service(sealed, &self.owner)?;
-        match call {
-            Call::Import(request)
-                if self.service(request.import) == Some(Service::ThreadExitHookSet) =>
-            {
-                let machine = machine.ok_or(Error::UnsupportedProfile)?;
-                machine.check_session(coordinator)?;
-                return self.set_thread_hook(
-                    coordinator,
-                    sealed,
-                    participant,
-                    machine,
-                    GuestVa(request.args[0]),
-                );
-            }
-            // Whether process exit runs the hook for the main thread is
-            // unproven: refuse before any process callback runs.
-            Call::Exiting { .. } if self.sync.threads.hooked_main(participant)? => {
-                return Err(Error::UnsupportedProfile);
-            }
-            _ => {}
+        if let Call::Import(request) = call
+            && let Some(
+                service @ (Service::ThreadExitHookSet
+                | Service::ModuleCleanupQueryHookSet
+                | Service::ModuleCleanupNoticeHookSet),
+            ) = self.service(request.import)
+        {
+            let machine = machine.ok_or(Error::UnsupportedProfile)?;
+            machine.check_session(coordinator)?;
+            return self.set_teardown_hook(
+                coordinator,
+                sealed,
+                participant,
+                machine,
+                service,
+                GuestVa(request.args[0]),
+            );
+        }
+        // Whether process exit runs a registered teardown hook (for the main
+        // thread, or for module cleanup) is unproven: refuse before any
+        // process callback runs.
+        if let Call::Exiting { .. } = call
+            && self.sync.threads.hooked_main(participant)?
+        {
+            return Err(Error::UnsupportedProfile);
         }
         if let Some(process) = &mut self.process_exit
             && process.main.is_some()
@@ -771,32 +800,37 @@ impl Dispatcher {
         coordinator.respond(sealed, participant, step)
     }
 
-    /// Records the thread teardown hook. Only one non-null registration of
-    /// admitted guest code is supported: a null hook and any second
-    /// registration (replacement, clearing or the same value) are
-    /// `UnsupportedProfile`, because those rules are unproven. Every live
-    /// thread still in the roster gets an exit call, so the hook runs on
-    /// its later end (and the main thread's return is refused before any
-    /// process callback runs); a thread whose end is already on its way
-    /// ended before the hook existed. O(P log T) for P participant slots.
-    fn set_thread_hook<P: MemoryPort>(
+    /// Records a teardown hook for `service`. Only one non-null
+    /// registration of admitted guest code per service is supported: a null
+    /// hook and any second registration (replacement, clearing or the same
+    /// value) are `UnsupportedProfile`, because those rules are unproven.
+    ///
+    /// The thread hook arms every live thread still in the roster, so the
+    /// hook runs on its later end. A module cleanup hook is never called
+    /// here, so it arms only the main thread. Either way the main thread's
+    /// return is then refused before any process callback runs. A thread
+    /// whose end is already on its way ended before the hook existed.
+    /// O(P log T) for P participant slots.
+    fn set_teardown_hook<P: MemoryPort>(
         &mut self,
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
         participant: ParticipantId,
         machine: &Machine,
+        service: Service,
         hook: GuestVa,
     ) -> Result<(), Error> {
         let threads = &mut self.sync.threads;
         threads.caller(participant)?;
-        if hook.0 == 0 || threads.hook.is_some() {
+        if hook.0 == 0 || teardown_hook(threads, service)?.is_some() {
             return Err(Error::UnsupportedProfile);
         }
         machine.check_entry(hook)?;
-        threads.arm(|slot| coordinator.call_at_exit(sealed, slot))?;
-        let reply = Service::ThreadExitHookSet.signature().ret.reply(0);
+        let main_only = service != Service::ThreadExitHookSet;
+        threads.arm(main_only, |slot| coordinator.call_at_exit(sealed, slot))?;
+        let reply = service.signature().ret.reply(0);
         coordinator.respond(sealed, participant, reply)?;
-        threads.hook = Some(hook);
+        *teardown_hook(threads, service)? = Some(hook);
         Ok(())
     }
 
@@ -1082,9 +1116,11 @@ impl Dispatcher {
             | Service::ThreadJoin
             | Service::KeySetValue
             | Service::StaticTlsGetAddr => Err(Error::Host),
-            Service::CxaExitRegister | Service::CxaExitFinalize | Service::ThreadExitHookSet => {
-                Err(Error::UnsupportedProfile)
-            }
+            Service::CxaExitRegister
+            | Service::CxaExitFinalize
+            | Service::ThreadExitHookSet
+            | Service::ModuleCleanupQueryHookSet
+            | Service::ModuleCleanupNoticeHookSet => Err(Error::UnsupportedProfile),
         }
     }
 

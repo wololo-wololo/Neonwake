@@ -86,6 +86,10 @@ pub(super) struct Threads {
     pub(super) pending: Vec<Pending>,
     /// The process-wide thread teardown hook (`ThreadExitHookSet`).
     pub(super) hook: Option<GuestVa>,
+    /// The module cleanup hooks (`ModuleCleanupQueryHookSet`,
+    /// `ModuleCleanupNoticeHookSet`): registered, never called here.
+    pub(super) query_hook: Option<GuestVa>,
+    pub(super) notice_hook: Option<GuestVa>,
 }
 
 /// A wait-table error that a thread operation cannot cause: a driver bug.
@@ -101,6 +105,8 @@ impl Threads {
             keys: Keys::new(),
             pending: Vec::new(),
             hook: None,
+            query_hook: None,
+            notice_hook: None,
         }
     }
 
@@ -223,24 +229,27 @@ impl Threads {
     pub(super) fn main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
         Ok(self.record(participant)?.main)
     }
-    /// Whether the calling participant is the main thread while a
-    /// teardown hook is registered. O(log T).
+    /// Whether the calling participant is the main thread while any
+    /// teardown hook (thread or module cleanup) is registered. O(log T).
     pub(super) fn hooked_main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
-        Ok(self.hook.is_some() && self.main(participant)?)
+        let hooked = self.hook.or(self.query_hook).or(self.notice_hook);
+        Ok(hooked.is_some() && self.main(participant)?)
     }
-    /// Arms every bound thread whose exit has not begun and that is not
-    /// armed yet, giving its slot an exit call with `call_at_exit`
+    /// Arms every bound thread (only the main thread if `main_only`) whose
+    /// exit has not begun and that is not armed yet, giving its slot an
+    /// exit call with `call_at_exit`
     /// ([`Coordinator::call_at_exit`](crate::coordinator::Coordinator::call_at_exit)).
     /// Its `OutOfOrder` means the slot's end is already posted: that thread
     /// stays unarmed. Any other error is returned. O(P log T) for P
     /// participant slots.
     pub(super) fn arm(
         &mut self,
+        main_only: bool,
         mut call_at_exit: impl FnMut(ParticipantId) -> Result<(), Error>,
     ) -> Result<(), Error> {
         for thread in self.by_slot.iter().flatten() {
             let record = self.records.get_mut(thread).ok_or(Error::Host)?;
-            if record.exit.is_none() && !record.armed {
+            if record.exit.is_none() && !record.armed && (record.main || !main_only) {
                 record.armed = match call_at_exit(record.slot) {
                     Ok(()) => true,
                     Err(Error::OutOfOrder) => false,
