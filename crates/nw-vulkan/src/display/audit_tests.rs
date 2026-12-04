@@ -59,16 +59,24 @@ fn a_producer_cancelled_without_publishing_skips_only_its_flip() {
     );
 }
 
-/// Queues a flip after a producer that the scheduler cancels with `error`,
-/// and returns the display's skipped count once the cancellation is seen.
-fn pump_after_cancelled_producer(error: schedule::Error) -> Result<u64, Error> {
+/// Queues a flip after a producer that the scheduler cancels with `error`.
+/// Returns the refusal of a second flip queued after the cancellation, and
+/// the display's skipped count once it sees the cancellation.
+fn flips_after_cancelled_producer(error: schedule::Error) -> (Error, Result<u64, Error>) {
     let mut f = fixture(2);
     let token = f.fill(0, 0x3434_3434);
     f.flip(Some(0), FlipSource::After(token), 1);
     f.core.driver_mut().read_error = Some(error);
     f.complete();
     assert_eq!(f.core.status(token), Err(error));
-    f.display.pump(&f.core).map(|status| status.skipped)
+    let late = FlipRequest {
+        index: Some(1),
+        source: FlipSource::After(token),
+        argument: 2,
+    };
+    let refused = f.display.submit_flip(late, &f.core).unwrap_err();
+    let pumped = f.display.pump(&f.core).map(|status| status.skipped);
+    (refused, pumped)
 }
 
 #[test]
@@ -78,7 +86,11 @@ fn only_a_walk_result_skips_a_flip() {
         schedule::Error::TraversalLimit,
         schedule::Error::TraversalDepth,
     ] {
-        assert_eq!(pump_after_cancelled_producer(walk), Ok(1), "{walk:?}");
+        assert_eq!(
+            flips_after_cancelled_producer(walk),
+            (Error::ProducerCancelled(walk), Ok(1)),
+            "{walk:?}"
+        );
     }
     // The scheduler cancels these the same way, but the guest did not run
     // as required, so the display stops instead of skipping every frame.
@@ -87,8 +99,8 @@ fn only_a_walk_result_skips_a_flip() {
         schedule::Error::GuestGroups,
     ] {
         assert_eq!(
-            pump_after_cancelled_producer(failure),
-            Err(Error::Producer(failure)),
+            flips_after_cancelled_producer(failure),
+            (Error::Producer(failure), Err(Error::Producer(failure))),
             "{failure:?}"
         );
     }
