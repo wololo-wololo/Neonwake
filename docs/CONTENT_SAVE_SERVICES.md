@@ -193,8 +193,9 @@ model-port coordinator.
   commit nothing; a damaged save answers `BROKEN` and is left untouched;
   stored data larger than the slot is not truncated; a host write failure
   ends the session and keeps the last save; the prepared-count and
-  total-size limits with their accepted boundaries; terminate releasing
-  slots and a later setup reloading them; a no-op set committing nothing;
+  total-size limits with their accepted boundaries, a double-buffered slot
+  counting twice; the 64-entry table cap with stale keys still replaced;
+  terminate releasing slot memory, and a later setup reloading the slots; a no-op set committing nothing;
   five ranges in one set; faults on a second range record or source.
 - **Relaunch:** three save/exit/relaunch/load cycles, each on a fresh
   dispatcher and session over the same profile, load exactly the previous

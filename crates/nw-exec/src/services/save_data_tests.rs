@@ -852,6 +852,14 @@ fn prepared_count_and_total_size_are_bounded() {
     }
     refused("fifth prepared slot", four, |g| g.setup(0, 1, 16, 0, 0));
     refused("total plus one", full, |g| g.setup(0, 1, 1, 0, 0));
+    refused(
+        "double-buffered slot counts twice",
+        |g| {
+            g.init().unwrap();
+            assert_eq!(g.setup(OPTION_DOUBLE_BUFFER, 0, MAX_TOTAL / 2, 0, 0), Ok(0));
+        },
+        |g| g.setup(0, 1, 1, 0, 0),
+    );
     refused("double-buffered over half", init, |g| {
         g.setup(OPTION_DOUBLE_BUFFER, 0, MAX_TOTAL / 2 + 1, 0, 0)
     });
@@ -892,6 +900,49 @@ fn terminate_releases_slots_and_a_later_setup_reloads_them() {
     assert_eq!(ok(results), [0, 0, 0, 0]);
     assert_eq!((existed, loaded), (64, b"abc".to_vec()));
     assert_eq!(d.dispatcher.save_data_live(), (true, 2));
+}
+
+#[test]
+fn terminate_releases_the_slot_memory() {
+    let profile = Profile::new();
+    let mut d = Driver::new(Some(profile.path()));
+    let results = d.solo(|g| {
+        g.init().unwrap();
+        let mut r = vec![g.setup(OPTION_SET_PARAM, 0, 64, 0, 0)];
+        r.push(g.setup(OPTION_DOUBLE_BUFFER, 0, 128, 0, 1));
+        r
+    });
+    assert_eq!(ok(results), [0, 0]);
+    assert_eq!(d.dispatcher.save_data_held(), 64 + 128);
+    let result = d.solo(|g| g.call(Service::SaveDataTerminate, &[]));
+    assert_eq!(result, Ok(0));
+    assert_eq!(d.dispatcher.save_data_live(), (false, 0));
+    assert_eq!(d.dispatcher.save_data_held(), 0);
+}
+
+#[test]
+fn the_slot_table_holds_at_most_its_entry_cap() {
+    // Stale markers of distinct keys fill the table; a new key past the cap
+    // is refused, while a stale key is still replaced in place.
+    fn fill(g: &mut Guest) {
+        for cycle in 0..(MAX_ENTRIES / MAX_PREPARED) as i32 {
+            g.init().unwrap();
+            for slot in 0..MAX_PREPARED as u32 {
+                assert_eq!(g.setup(0, 1 + cycle, 16, 0, slot), Ok(0));
+            }
+            assert_eq!(g.call(Service::SaveDataTerminate, &[]), Ok(0));
+        }
+        g.init().unwrap();
+    }
+    refused("entry past the cap", fill, |g| g.setup(0, 0, 16, 0, 0));
+    let profile = Profile::new();
+    let mut d = Driver::new(Some(profile.path()));
+    let result = d.solo(|g| {
+        fill(g);
+        g.setup(0, 1, 16, 0, 0)
+    });
+    assert_eq!(result, Ok(0));
+    assert_eq!(d.dispatcher.save_data_live(), (true, 1));
 }
 
 #[test]

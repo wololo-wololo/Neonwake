@@ -162,6 +162,14 @@ impl SaveMemory {
             self.slots.iter().filter(|s| !s.stale).count(),
         )
     }
+    /// Host bytes held for slot data and parameters.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|s| s.data.len() + s.param.as_ref().map_or(0, |_| PARAM_LEN))
+            .sum()
+    }
     fn find(&self, user: u32, slot: u32) -> Option<usize> {
         self.slots
             .iter()

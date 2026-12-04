@@ -1059,6 +1059,11 @@ impl Dispatcher {
     pub fn save_data_live(&self) -> (bool, usize) {
         self.save_data.live()
     }
+    /// Host bytes held by save-data memory slots.
+    #[cfg(test)]
+    pub(super) fn save_data_held(&self) -> usize {
+        self.save_data.held()
+    }
     /// Open guest file descriptors.
     pub fn open_files(&self) -> usize {
         self.files.open_count()
