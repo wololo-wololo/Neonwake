@@ -155,6 +155,16 @@ fn a_call_to_a_missing_function_is_a_recorded_deferred_import_stop() {
     assert!(private.contains(r#""deferred_row_module":0"#), "{private}");
     assert!(private.contains(r#""deferred_row_symbol":1"#), "{private}");
     assert!(private.contains(r#""first_module":0,"first_offset":"#));
+    // The identity value itself never reaches stdout, which is one line.
+    let identity = private
+        .split(r#""deferred_identity":""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap();
+    let nid = identity.split(':').next().unwrap();
+    assert!(identity.contains(':') && nid.len() >= 8, "{private}");
+    assert!(!text.contains(identity) && !text.contains(nid), "{text}");
+    assert_eq!(text.lines().count(), 1, "{text}");
     // An existing evidence file is never overwritten; nothing runs.
     let again = report(&[
         "--deferred-stops".as_ref(),
