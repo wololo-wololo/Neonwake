@@ -307,16 +307,17 @@ fn failed_in(
     (failure.error, execution)
 }
 
-fn assert_unconsumed(execution: nw_exec::machine::Failure, retired: u64) {
+/// The owner ran and returned: its call's evidence is kept. An owner that
+/// reads nothing still retires at least its prologue, walk test and log.
+fn assert_unconsumed(execution: nw_exec::machine::Failure) {
     assert_eq!(execution.error, nw_exec::Error::PreinitUnconsumed);
     assert_eq!(
         nw_exec::Error::PreinitUnconsumed.code(),
         "preinit-unconsumed"
     );
-    // The owner ran and returned: its call's evidence is kept.
     assert_eq!(execution.phase, nw_exec::machine::Phase::EntryReturn);
-    assert_eq!(execution.steps, retired);
-    assert!(execution.budget_used > retired);
+    assert!(execution.steps >= 15, "{execution:?}");
+    assert!(execution.budget_used > execution.steps);
 }
 
 const ONE: Owner = Owner {
@@ -433,9 +434,7 @@ fn an_owner_that_does_not_read_every_slot_is_refused_after_it_returns() {
             // the entry did not.
             let called = walked != 0 && slots[0].is_ok();
             assert_eq!(log, if called { 0x2a123 } else { 0x2a13 });
-            assert_eq!(execution.error, nw_exec::Error::PreinitUnconsumed);
-            assert!(execution.steps > 0);
-            assert_unconsumed(execution, execution.steps);
+            assert_unconsumed(execution);
             assert_eq!(life.completed(), [2]);
         }
     }
@@ -457,7 +456,7 @@ fn reads_by_another_module_do_not_consume_the_owners_span() {
             native,
         );
         let (_, execution) = failed_in(1, result, &life);
-        assert_unconsumed(execution, execution.steps);
+        assert_unconsumed(execution);
         assert_eq!(life.completed(), [2]);
         assert_eq!(log, 0x2a13);
         // The same snooping dependency does not disturb a consuming owner.
@@ -509,7 +508,7 @@ fn each_delegated_owner_is_judged_on_its_own_span_and_call() {
             native,
         );
         let (_, execution) = failed_in(1, result, &life);
-        assert_unconsumed(execution, execution.steps);
+        assert_unconsumed(execution);
         assert_eq!((life.completed(), log), (&[3, 2][..], 0x2a5613));
         // The second owner does not consume: it fails first, nothing else runs.
         let (result, life, log) = run(
@@ -524,7 +523,7 @@ fn each_delegated_owner_is_judged_on_its_own_span_and_call() {
             native,
         );
         let (_, execution) = failed_in(3, result, &life);
-        assert_unconsumed(execution, execution.steps);
+        assert_unconsumed(execution);
         assert!(life.completed().is_empty());
         assert_eq!(log, 0x2a6);
     }

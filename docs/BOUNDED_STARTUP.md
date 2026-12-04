@@ -151,7 +151,11 @@ delegation without the option or before the lifecycle; more completed than
 planned initializer calls; deferred entries above the loader cap; steps above
 budget used; a budget out of range.
 
-Initializer stops carry `init:` before the execution code. Progress flags come
+Initializer stops carry `init:` before the execution code. An owning
+`DT_INIT` refused as `init:preinit-unconsumed` (#195) has class
+`initializer-refused` and phase `entry-return`: it returned, so its steps and
+budget are those of the returned call. A successful entry has class
+`entry-returned` with the same phase. Progress flags come
 from measured evidence only: an instruction was reached when the stopping call
 has guest evidence or a loader-owned initializer call returned, and retired
 when the stopping call retired a step or such a call returned. Completed
