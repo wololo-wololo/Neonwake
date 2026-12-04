@@ -431,6 +431,25 @@ mod tests {
     }
 
     #[test]
+    fn dropping_evidence_leaves_a_replacement_at_its_original_path() {
+        let root = std::env::temp_dir();
+        let id = std::process::id();
+        let path = root.join(format!("nw-evidence-replacement-{id}.json"));
+        let renamed = root.join(format!("nw-evidence-renamed-{id}.json"));
+        let evidence = Evidence::create(&path).unwrap();
+        std::fs::rename(&path, &renamed).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+
+        drop(evidence);
+        let replacement = std::fs::read(&path);
+        let kept_original = renamed.exists();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&renamed);
+        assert_eq!(replacement.unwrap(), b"replacement");
+        assert!(!kept_original);
+    }
+
+    #[test]
     fn dropping_unwritten_evidence_removes_empty_file() {
         let path = std::env::temp_dir().join(format!(
             "nw-evidence-drop-sentinel-{}.json",

@@ -1309,3 +1309,36 @@ fn a_pool_reservation_over_module_pages_is_refused() {
         Err(e) => panic!("link refused the reservation: {:?}", e.cause),
     }
 }
+
+#[test]
+fn replacing_a_parameter_mapping_invalidates_its_envelope_in_both_epochs() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let mut owner = fixture.owner();
+    let parameter = owner.process_parameters().unwrap().clone();
+    let mut word = [0; 8];
+    owner.read_parameter(&parameter, 0, &mut word).unwrap();
+    assert_eq!(u64::from_le_bytes(word), parameter.size());
+
+    let old = parameter.mapping();
+    let memory = owner.memory();
+    let replacement = memory.allocate(old.range().len() as usize).unwrap();
+    memory.unmap(old).unwrap();
+    memory
+        .map(old.range(), replacement, 0, Protection::ReadWrite)
+        .unwrap();
+    memory
+        .write_exact(parameter.range().start(), &99u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(self::word(&owner, parameter.range().start().0), 99);
+
+    let guard = [0x71; 8];
+    let mut before = guard;
+    let before_result = owner.read_parameter(&parameter, 0, &mut before);
+    let kernel = Kernel::new(false);
+    let _dispatcher = dispatcher(&mut owner, &kernel);
+    let mut during = guard;
+    let during_result = owner.read_parameter(&parameter, 0, &mut during);
+    assert_eq!(before_result, Err(Error::StaleCapability));
+    assert_eq!(during_result, Err(Error::StaleCapability));
+    assert_eq!((before, during), (guard, guard));
+}

@@ -254,3 +254,49 @@ fn companion_preinit_option_propagates_to_the_public_line() {
         );
     }
 }
+
+#[test]
+fn exhaustion_after_initialization_does_not_report_entry_started() {
+    let mut spec = spec();
+    // Main starts at 0x8000, and its loader-owned DT_INIT at 0x8001.
+    spec.attrs.push((12, 0x8001));
+    let input = Temp::new(&bytes_with(
+        &spec,
+        Role::Main,
+        &[],
+        &Extras {
+            code: vec![0xc3, 0xc3],
+            ..Default::default()
+        },
+    ));
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--main-init".as_ref(),
+        "loader".as_ref(),
+        "--budget".as_ref(),
+        "3".as_ref(),
+        input.0.as_os_str(),
+    ]);
+    for field in [
+        r#""class":"budget-exhausted""#,
+        r#""first_instruction_retired":true"#,
+        r#""initialization_complete":true,"entry_started":false"#,
+        r#""initializer_calls_planned":1,"initializer_calls_completed":1"#,
+        r#""stop_call_steps":0,"stop_call_budget_used":0"#,
+    ] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+}
+
+#[test]
+fn the_internal_worker_refuses_to_run_without_the_bounded_job() {
+    let absent = Temp::path("absent-worker-input");
+    let output = Command::new(env!("CARGO_BIN_EXE_neonwake"))
+        .args(["__startup-run-worker", "entry", "delegate", "5"])
+        .arg(&absent.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
