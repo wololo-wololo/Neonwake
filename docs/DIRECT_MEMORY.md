@@ -60,15 +60,18 @@ memory service stops the session with `UnsupportedProfile`.
   (below). Any other failed edit, or a failed restore, ends the session:
   `edit_service` treats a callback error as terminal and shuts canonical
   memory down, so no partial topology is ever used. After the audit, a guest
-  call can meet `Busy` at the first step (a pinned table, or a lease on an
-  alias it removes) or after earlier steps (a lease, that does not conflict
-  with the CPU epoch, on a backing it maps); both are tested end to end.
+  call can meet `Busy` at the first step (a pinned table, or a lease on a
+  backing it unmaps or maps) or after earlier steps (a lease on a backing it
+  maps); both are tested end to end. Only leases that do not conflict with
+  the CPU epoch reach a guest call: a read lease on a backing whose aliases
+  are at most read-only, or any lease on a backing whose aliases are all
+  no-access. A conflicting lease keeps guest execution from resuming.
   A host failure at a later map step (a host view that cannot be made,
   exhausted mapping identities) stays terminal
   (docs/DIRECT_MEMORY_ACCEPTANCE.md).
 - **Memory another owner holds.** Canonical memory never waits for another
   owner. If a lease or a pending publication holds a backing the change would
-  unmap, or another owner pins a mapping table, `Vm::apply` changes nothing,
+  unmap or map, or another owner pins a mapping table, `Vm::apply` changes nothing,
   frees a backing made for the change and refuses with `Refusal::Busy`.
   Aliases it would remove are probed first, so usually not even a mapping
   handle changes. A `Busy` that arrives later is the same refusal once every
@@ -221,8 +224,8 @@ Authored tests, all on synthetic addresses:
   point refuses foreign, removed and re-protected aliases with no change;
   the native port; guest errors over several areas; double takes of
   released and reserved ranges; table pins, another owner's leases (one that
-  keeps the guest from running, one met at the first step and one met after
-  earlier steps, restored), a freed backing, every capacity cap and release
+  keeps the guest from running, a read lease and a no-access write lease met
+  at the first step, and one met after earlier steps, restored), a freed backing, every capacity cap and release
   of a backing another owner maps, each leaving canonical memory unchanged
   with no backing leaked.
 
@@ -231,10 +234,11 @@ Authored tests, all on synthetic addresses:
 - Any measurement on a console of the refused cases above.
 - Direct aliasing (two live mappings of the same physical pages) in a title
   process, and the aliasing-enable service.
-- A host failure at a later step of a service edit, or a failed restore, is
-  covered by the mechanism's rollback tests and the edit's terminal-error
-  test, not end to end: no deterministic test arranges one. The `Busy`
-  restore after earlier steps is covered end to end.
+- A host failure at a later step of a service edit, or a failed restore:
+  no test arranges either. The mechanism's rollback tests restore after
+  other failures, and the edit's terminal-error test covers the general rule
+  that a failed edit ends the session. The `Busy` restore after earlier
+  steps is covered end to end.
 - Whether these calls set the thread's errno variable.
 - Native (exact-address) sessions: topology edits are refused there. Making
   them possible needs a way to change host mappings under parked native

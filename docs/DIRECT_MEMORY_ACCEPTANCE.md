@@ -60,7 +60,7 @@ services of the family.
 | foreign: native port | map and flexible map refused | other entry points | allocate, size, reserve, query, reservation-only unmap and release work natively; every alias edit stops with no change and frees a flexible backing it made |
 | refusal before any change: guest errors over several areas | single-area errors | multi-area ranges | planning refusals, not rollbacks: typed protect across direct + flexible is `ENOTSUP` with the direct part unchanged and still writable; no-overwrite over a hole + mapping is `ENOMEM` with the hole still a hole |
 | rollback: `Busy` before any step | mechanism (#191); session test with a pinned table on a fresh map | edits that remove aliases | a protect that would split an alias, and a fixed map over an area, with a pinned table, stop with `Busy`, no change, handle and bytes kept, made backing freed |
-| rollback: another owner's lease | mechanism (#191) | is it reachable from a guest call? | **Result:** it depends on the lease. One that conflicts with the CPU epoch (a read lease on a read/write alias) keeps the coordinator from resuming guest execution, so no guest call meets it; once released, the same edit runs. One that does not conflict (a read lease on a read-only alias) is reachable: the guest's unmap of the alias stops with `Busy` at the probe, before any step, handle and state kept |
+| rollback: another owner's lease | mechanism (#191) | is it reachable from a guest call? | **Result:** it depends on the lease. One that conflicts with the CPU epoch (a read lease on a read/write alias) keeps the coordinator from resuming guest execution, so no guest call meets it; once released, the same edit runs. One that does not conflict is reachable: a read lease on a read-only alias the guest unmaps stops it with `Busy` at the probe, handle and state kept; a write lease through a no-access alias stops a map of that backing with `Busy` at its first step |
 | rollback: failure after earlier steps | mechanism (#191, `failed_apply_restores_every_alias_and_area`) | end to end | **Result:** reachable and tested. A fixed direct map over the second page of a flexible area, while another owner read-leases the direct backing through a read-only alias outside the arena, unmaps the area and maps its kept first page before the direct map meets `Busy`. `apply` restores the whole area (backing, offset, protection, bytes), the session stops with `Busy`, canonical memory stays open and nothing leaks. A second trigger (a backing another owner freed) is now refused before any step; see below |
 | rollback: capacity | mechanism caps | end to end | area cap (`Limit`), canonical-table cap (`Limit`, made flexible backing freed), flexible budget (`UnsupportedProfile`), held-backing cap (`Limit`) and `Memory` byte capacity for a flexible backing (`Memory(Capacity)`) each stop with no change |
 | refusal before any change: protection | single-area refusals | multi-area | a planning refusal: protect across direct + reservation stops (`UnsupportedProfile`) with the direct part unchanged |
@@ -86,15 +86,21 @@ the arena during the edit. `OutOfBounds` would be an engine defect. A table
 pin or busy backing that appears during the edit is a race with an owner
 outside the coordinator.
 
-**Result.** Three triggers for a failure after earlier steps were tried end
-to end:
+**Result.** Two triggers for a failure after earlier steps were tried end
+to end; a third kind (host failures) was examined but cannot be arranged by a
+test:
 
 - A `Busy` map of a backing another owner leases. Whether a guest call can
   meet it depends on the lease. `resume` refuses only leases that conflict
-  with the CPU epoch's own reservations (a read lease on a read/write alias,
-  any write lease): with one held, guest execution never resumes. A read
-  lease taken through a read-only alias does not conflict, so the guest runs
-  and meets it. When the leased backing is the one a fixed map over part of
+  with the CPU epoch's own reservations, which cover only backings with a
+  CPU-accessible alias: a write lease or pending publication on a backing
+  with a readable alias, and any lease on a backing with a read/write alias.
+  With one held, guest execution never resumes. A read lease on a backing
+  whose aliases are at most read-only, or any lease on a backing whose
+  aliases are all no-access (GPU-only), does not conflict, so the guest runs
+  and meets it. Tests cover a read lease met at the probe of an alias the
+  guest unmaps and a write lease through a no-access alias met at a map's
+  first step. When the leased backing is the one a fixed map over part of
   a flexible area maps, `apply` has already unmapped the area and mapped its
   kept piece. It undoes the piece and maps the whole area again; the edit
   becomes a `Busy` refusal, canonical memory stays open, and the test finds
@@ -152,7 +158,9 @@ limit (DIRECT_MEMORY.md).
 - Editing memory the GPU still owns (#142); the ignored test from #191 stays.
 - A host failure at a later step of an edit, or a failed restore, is
   terminal and shuts canonical memory down; no deterministic test arranges
-  one. The `Busy` restore after earlier steps is covered end to end.
+  one, and nothing makes a restore fail in any test. Only the general rule
+  that a failed edit is terminal is tested. The `Busy` restore after earlier
+  steps is covered end to end.
 - Release of an allocation whose backing another owner freed stops with
   `Memory(UnknownBacking)` and keeps the record; it is not refused as stale
   ownership first.
