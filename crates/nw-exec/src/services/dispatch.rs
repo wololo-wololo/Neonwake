@@ -11,7 +11,8 @@ use super::errno::{self, Bridge, Convention, Errno};
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
 use super::process_exit::ProcessExit;
-use super::reads::{ReadPath, Reads};
+use super::queued::Queued;
+use super::reads::{Owner, ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
 use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
@@ -122,6 +123,39 @@ pub enum Service {
     /// Kernel `lseek(int, off_t, int) -> off_t`: [`Self::FileSeek`], SCE
     /// status.
     KernelLseek,
+    /// Queued reads (`queued`), kernel side, POSIX convention:
+    /// `(prefix, paths, count, ids out, sizes out, word) -> int`, one read
+    /// id and file size per `prefix + path`. The last word is never touched.
+    QueuedResolve,
+    /// [`Self::QueuedResolve`] for an array of paths answered one by one.
+    QueuedResolveEach,
+    /// `(id, record) -> int`: always refused (EOPNOTSUPP or EBADF).
+    QueuedStat,
+    /// `(commands, priority) -> int`: runs a command buffer's records.
+    QueuedSubmit,
+    /// `(commands, priority, result out, submission out) -> int`.
+    QueuedSubmitResult,
+    /// `(submission) -> int`, blocking until that submission has run.
+    QueuedWait,
+    /// Queued reads, command library: `(commands) -> int`, a new command
+    /// buffer object. Its errors end the session (no status is known).
+    CommandsCreate,
+    /// `(commands) -> int`.
+    CommandsDestroy,
+    /// `(commands) -> int`: drops every record.
+    CommandsReset,
+    /// `(commands, base, size) -> int`: where records are written.
+    CommandsSetBuffer,
+    /// `(commands, label, value, flags) -> int`: a record that writes the
+    /// 32-bit `value` at `label` once every earlier record has run.
+    CommandsWriteLabel,
+    /// `(commands, word, word) -> int`: lets the buffer take read records.
+    ReadCommandsCreate,
+    /// `(commands, word, word) -> int`.
+    ReadCommandsDestroy,
+    /// `(commands, word, word, id, destination, len, offset) -> int`: a
+    /// record that reads `len` bytes of file `id` at `offset`.
+    ReadCommandsFile,
 }
 
 const I32: Arg = Arg::Int {
@@ -161,6 +195,11 @@ const ATTRS: Arg = Arg::In {
     len: Len::Fixed(ATTR_LEN),
     null: Null::Allowed,
 };
+/// A 32-bit result word.
+const WORD32_OUT: Arg = Arg::Out {
+    len: Len::Fixed(4),
+    null: Null::Rejected,
+};
 /// A join's value destination; null means the value is not wanted.
 const VALUE_OUT: Arg = Arg::Out {
     len: Len::Fixed(8),
@@ -186,7 +225,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 54] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -227,7 +266,42 @@ impl Service {
         Self::KernelRead,
         Self::KernelPread,
         Self::KernelLseek,
+        Self::QueuedResolve,
+        Self::QueuedResolveEach,
+        Self::QueuedStat,
+        Self::QueuedSubmit,
+        Self::QueuedSubmitResult,
+        Self::QueuedWait,
+        Self::CommandsCreate,
+        Self::CommandsDestroy,
+        Self::CommandsReset,
+        Self::CommandsSetBuffer,
+        Self::CommandsWriteLabel,
+        Self::ReadCommandsCreate,
+        Self::ReadCommandsDestroy,
+        Self::ReadCommandsFile,
     ];
+
+    /// Whether `queued` serves this service. O(1).
+    pub(crate) fn queued(self) -> bool {
+        matches!(
+            self,
+            Self::QueuedResolve
+                | Self::QueuedResolveEach
+                | Self::QueuedStat
+                | Self::QueuedSubmit
+                | Self::QueuedSubmitResult
+                | Self::QueuedWait
+                | Self::CommandsCreate
+                | Self::CommandsDestroy
+                | Self::CommandsReset
+                | Self::CommandsSetBuffer
+                | Self::CommandsWriteLabel
+                | Self::ReadCommandsCreate
+                | Self::ReadCommandsDestroy
+                | Self::ReadCommandsFile
+        )
+    }
 
     /// The authored file service a bridged file service runs, and how the
     /// bridge answers errors, or `None`. Both share one provider:
@@ -259,8 +333,11 @@ impl Service {
 
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
-    fn path_arg(self, i: usize) -> bool {
-        matches!(self, Self::FileOpen | Self::PathStat) && i == 0
+    pub(super) fn path_arg(self, i: usize) -> bool {
+        matches!(
+            self,
+            Self::FileOpen | Self::PathStat | Self::QueuedResolve | Self::QueuedResolveEach
+        ) && i == 0
     }
 
     /// The declared System V signature. O(1).
@@ -310,6 +387,24 @@ impl Service {
                 }],
                 WORD,
             ),
+            // Counted arrays are copied by `queued`; the last word is opaque.
+            Self::QueuedResolve | Self::QueuedResolveEach => {
+                signature(&[PATH, U64, U32, U64, U64, U64], STATUS)
+            }
+            Self::QueuedStat => signature(&[U32, U64], STATUS),
+            Self::QueuedSubmit => signature(&[U64, U32], STATUS),
+            Self::QueuedSubmitResult => signature(&[U64, U32, WORD32_OUT, WORD32_OUT], STATUS),
+            Self::QueuedWait => signature(&[U32], STATUS),
+            // A command buffer object is a key, never dereferenced.
+            Self::CommandsCreate | Self::CommandsDestroy | Self::CommandsReset => {
+                signature(&[U64], STATUS)
+            }
+            Self::CommandsSetBuffer => signature(&[U64, U64, U64], STATUS),
+            Self::CommandsWriteLabel => signature(&[U64, U64, U64, U32], STATUS),
+            Self::ReadCommandsCreate | Self::ReadCommandsDestroy => {
+                signature(&[U64, U64, U64], STATUS)
+            }
+            Self::ReadCommandsFile => signature(&[U64, U64, U64, U32, U64, U64, U64], STATUS),
         }
     }
     /// An implemented provider of this service under `key`.
@@ -374,6 +469,7 @@ pub struct Dispatcher {
     // Stop reader threads before dropping the handles their jobs use.
     reads: Reads,
     files: Files,
+    queued: Queued,
     sync: Objects,
     process_exit: Option<ProcessExit>,
 }
@@ -407,7 +503,7 @@ pub(super) fn catalog_handlers(
 }
 
 /// An unsigned or signed decoded integer as its 64-bit pattern.
-fn int(args: &Args, i: usize) -> Result<i64, Error> {
+pub(super) fn int(args: &Args, i: usize) -> Result<i64, Error> {
     match args.value(i) {
         Some(Value::Unsigned(v)) => Ok(v as i64),
         Some(Value::Signed(v)) => Ok(v),
@@ -479,6 +575,7 @@ impl Dispatcher {
             reads: Reads::new(reads.limits, &files, reads.notifier)
                 .map_err(|_| DispatchError::Thread)?,
             files: Files::new(files),
+            queued: Queued::default(),
             sync: Objects::new(clock, limits),
             process_exit,
         })
@@ -650,6 +747,11 @@ impl Dispatcher {
     pub(super) fn hold_reads(&mut self, held: bool) {
         self.reads.hooks.held = held;
     }
+    /// Calls blocked until a queued submission has run.
+    #[cfg(test)]
+    pub(super) fn queued_waits(&self) -> usize {
+        self.queued.waits()
+    }
     /// Seeks blocked behind a read at their descriptor offset.
     #[cfg(test)]
     pub(super) fn seeks_waiting(&self) -> usize {
@@ -696,7 +798,7 @@ impl Dispatcher {
     /// seals another epoch while this holds; otherwise it waits in
     /// `Coordinator::wait_for_request` (a landed slice notifies it).
     pub fn has_ready(&self) -> bool {
-        self.sync.waits.has_ready() || self.reads.has_ready()
+        self.sync.waits.has_ready() || self.reads.has_ready() || self.queued.has_ready()
     }
     /// Removes every blocked wait and read and returns their tokens. For
     /// after `Coordinator::cancel`, `close` or `abort` only (see
@@ -706,6 +808,7 @@ impl Dispatcher {
         self.sync.threads.pending.clear();
         let mut tokens = self.sync.waits.drain();
         tokens.extend(self.reads.drain(&mut self.files)?);
+        tokens.extend(self.queued.drain());
         Ok(tokens)
     }
 
@@ -863,6 +966,18 @@ impl Dispatcher {
         coordinator.check_service(sealed, &self.owner)?;
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
+        if service.queued() {
+            let errno = GuestVa(self.sync.threads.errno(participant)?);
+            let call = super::queued::Call {
+                participant,
+                service,
+                request: &request,
+                errno,
+            };
+            return self
+                .queued
+                .serve(&mut self.files, coordinator, sealed, call);
+        }
         // A bridged file service runs its authored provider and answers
         // errors in its own convention; a POSIX caller's errno word outlives
         // a blocked call.
@@ -932,7 +1047,8 @@ impl Dispatcher {
                     Plan::Answer(answer) => answer,
                     Plan::Later(call) => {
                         let token = coordinator.block(sealed, participant)?;
-                        return self.reads.start(&mut self.files, call, token, convention);
+                        let owner = Owner::Call { token, convention };
+                        return self.reads.start(&mut self.files, call, owner);
                     }
                     Plan::Now(_) => return Err(Error::Host),
                 }
@@ -1123,7 +1239,22 @@ impl Dispatcher {
             | Service::KernelClose
             | Service::KernelRead
             | Service::KernelPread
-            | Service::KernelLseek => Err(Error::Host),
+            | Service::KernelLseek
+            // `serve` hands these to `queued`.
+            | Service::QueuedResolve
+            | Service::QueuedResolveEach
+            | Service::QueuedStat
+            | Service::QueuedSubmit
+            | Service::QueuedSubmitResult
+            | Service::QueuedWait
+            | Service::CommandsCreate
+            | Service::CommandsDestroy
+            | Service::CommandsReset
+            | Service::CommandsSetBuffer
+            | Service::CommandsWriteLabel
+            | Service::ReadCommandsCreate
+            | Service::ReadCommandsDestroy
+            | Service::ReadCommandsFile => Err(Error::Host),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
         }
     }
@@ -1218,10 +1349,21 @@ impl Dispatcher {
                     .ok_or(Error::Host)?;
                 Ok(service.signature().ret.reply(rax))
             })?;
-        self.reads
+        let reads = self
+            .reads
             .pump(&mut self.files, coordinator, sealed)
             .map(|n| waits + n)
-            .map_err(|(n, error)| (waits + n, error))
+            .map_err(|(n, error)| (waits + n, error))?;
+        self.queued
+            .pump(
+                &mut self.files,
+                &mut self.reads,
+                coordinator,
+                sealed,
+                &self.owner,
+            )
+            .map(|n| reads + n)
+            .map_err(|(n, error)| (reads + n, error))
     }
 }
 

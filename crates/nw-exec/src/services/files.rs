@@ -314,15 +314,18 @@ impl Files {
         }
     }
 
-    /// Looks a normalized path up and returns the kernel handle and size,
-    /// or ENOENT. O(len log F) for F mounted files.
+    /// Normalizes a guest path and looks it up: the kernel handle and size,
+    /// or a guest error. O(len log F) for F mounted files.
     fn lookup(&self, path: &[u8]) -> Result<Result<(FileHandle, u64), Errno>, Error> {
-        let path = match normalize(path) {
-            Ok(path) => path,
-            Err(errno) => return Ok(Err(errno)),
-        };
+        match normalize(path) {
+            Ok(path) => self.lookup_normalized(&path),
+            Err(errno) => Ok(Err(errno)),
+        }
+    }
+    /// [`Self::lookup`] of a path [`normalize`] returned.
+    fn lookup_normalized(&self, path: &str) -> Result<Result<(FileHandle, u64), Errno>, Error> {
         let directory = path.ends_with('/');
-        let lookup = path.strip_suffix('/').unwrap_or(&path);
+        let lookup = path.strip_suffix('/').unwrap_or(path);
         let handle = match self.services.open_file(lookup) {
             Ok(handle) => handle,
             Err(KernelError::InvalidPath) => return Ok(Err(Errno::ENOENT)),
@@ -391,10 +394,16 @@ impl Files {
             self.services.close_file(handle).map_err(host)?;
             return Ok(Err(errno));
         }
-        let (fd, file) = (self.next_fd, self.next_file);
+        let fd = self.next_fd;
         self.next_fd += 1;
-        self.next_file += 1;
+        let file = self.insert(handle, size);
         self.fds.insert(fd, file);
+        Ok(Ok(fd as u64))
+    }
+    /// Records an open kernel file under a new file key. O(log D).
+    fn insert(&mut self, handle: FileHandle, size: u64) -> u64 {
+        let file = self.next_file;
+        self.next_file += 1;
         self.files.insert(
             file,
             OpenFile {
@@ -407,7 +416,17 @@ impl Files {
                 waiting: VecDeque::new(),
             },
         );
-        Ok(Ok(fd as u64))
+        file
+    }
+
+    /// Opens a normalized path for the rest of the session with no
+    /// descriptor (queued reads name it by their own id) and returns its
+    /// file key and size. It is never reaped: only session end closes its
+    /// kernel handle. O(len log F + log D).
+    pub(super) fn pin(&mut self, path: &str) -> Result<Result<(u64, u64), Errno>, Error> {
+        Ok(self
+            .lookup_normalized(path)?
+            .map(|(handle, size)| (self.insert(handle, size), size)))
     }
 
     /// The file a descriptor names; EBADF if it is negative, unknown or

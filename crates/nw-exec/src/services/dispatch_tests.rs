@@ -46,8 +46,9 @@ const SLICED: ReadLimits = ReadLimits {
 };
 const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
-/// The services this catalog covers: files, sync, then the POSIX and kernel files.
-const SERVICES: [Service; 26] = [
+/// The services this catalog covers: files, sync, the POSIX and kernel
+/// files, then queued reads.
+const SERVICES: [Service; 40] = [
     Service::FileOpen,
     Service::FileClose,
     Service::FileRead,
@@ -74,6 +75,20 @@ const SERVICES: [Service; 26] = [
     Service::KernelRead,
     Service::KernelPread,
     Service::KernelLseek,
+    Service::QueuedResolve,
+    Service::QueuedResolveEach,
+    Service::QueuedStat,
+    Service::QueuedSubmit,
+    Service::QueuedSubmitResult,
+    Service::QueuedWait,
+    Service::CommandsCreate,
+    Service::CommandsDestroy,
+    Service::CommandsReset,
+    Service::CommandsSetBuffer,
+    Service::CommandsWriteLabel,
+    Service::ReadCommandsCreate,
+    Service::ReadCommandsDestroy,
+    Service::ReadCommandsFile,
 ];
 const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-fopen--",
@@ -102,6 +117,20 @@ const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-kread--",
     b"nid-kpread-",
     b"nid-klseek-",
+    b"nid-qresol-",
+    b"nid-qeach--",
+    b"nid-qstat--",
+    b"nid-qsubmt-",
+    b"nid-qresul-",
+    b"nid-qwait--",
+    b"nid-cnew---",
+    b"nid-cdel---",
+    b"nid-creset-",
+    b"nid-cbuf---",
+    b"nid-clabel-",
+    b"nid-rnew---",
+    b"nid-rdel---",
+    b"nid-rfile--",
 ];
 const TRAP: &[u8] = b"nid-trap---";
 /// The import id of the weak trap binding (after one per service).
@@ -2436,3 +2465,6 @@ fn a_blocked_kernel_read_reports_a_fault_as_a_status_at_completion() {
     assert_eq!(d.end(), 0);
     assert_big(&d.memory, end - 4096, 4096);
 }
+
+#[path = "queued_tests.rs"]
+mod queued;

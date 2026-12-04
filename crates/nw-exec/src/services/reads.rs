@@ -9,7 +9,9 @@
 //! `files::copy_prefix`), queues the next slice, and completes the read
 //! with [`Coordinator::complete`] once it is whole, at the end of the file,
 //! or at the first unwritable byte. Seeks that wait behind a read at the
-//! descriptor offset are answered here too.
+//! descriptor offset are answered here too. A read can instead belong to a
+//! queued submission (`queued`), whose caller is not blocked: when it is
+//! whole, the submission is handed back to run its next record.
 use super::errno::{self, Convention, Errno};
 use super::files::{Files, ReadCall, copy_prefix, fill};
 use super::{Ret, Width};
@@ -212,10 +214,21 @@ fn work(shared: &Shared, services: &Services) {
     }
 }
 
+/// Who a read answers when it ends.
+pub(super) enum Owner {
+    /// A blocked call, answered with its error convention (with its errno
+    /// word under POSIX).
+    Call {
+        token: WaitToken,
+        convention: Convention,
+    },
+    /// A queued submission, by id. Its reads were checked when submitted,
+    /// so one that ends short ends the session (no answer is known).
+    Submission(u32),
+}
+
 struct Read {
-    token: WaitToken,
-    /// The caller's error convention, with its errno word under POSIX.
-    convention: Convention,
+    owner: Owner,
     call: ReadCall,
     /// Start offset, once known (a descriptor-offset read may wait).
     start: u64,
@@ -272,6 +285,8 @@ pub(super) struct Reads {
     /// Blocked seeks waiting behind a read, by id, with the caller's error
     /// convention.
     seeks: BTreeMap<u64, (WaitToken, Convention)>,
+    /// Submissions whose read became whole in this epoch, for `queued`.
+    finished: Vec<u32>,
     /// Seeks that ran, awaiting their answer in a sealed epoch.
     seeks_ready: VecDeque<(u64, Result<u64, Errno>)>,
     #[cfg(test)]
@@ -325,6 +340,7 @@ impl Reads {
             allocated: 0,
             seeks: BTreeMap::new(),
             seeks_ready: VecDeque::new(),
+            finished: Vec::new(),
             #[cfg(test)]
             slices: 0,
             #[cfg(test)]
@@ -383,13 +399,12 @@ impl Reads {
         Some(buffer.is_none() || *offset == read.start + read.done)
     }
 
-    /// Starts a read whose caller is blocked with `token`. O(log R + log D).
+    /// Starts a read for `owner`. O(log R + log D).
     pub(super) fn start(
         &mut self,
         files: &mut Files,
         call: ReadCall,
-        token: WaitToken,
-        convention: Convention,
+        owner: Owner,
     ) -> Result<(), Error> {
         let id = self.next;
         self.next += 1;
@@ -397,8 +412,7 @@ impl Reads {
         self.reads.insert(
             id,
             Read {
-                token,
-                convention,
+                owner,
                 call,
                 start: 0,
                 total: 0,
@@ -563,7 +577,9 @@ impl Reads {
                 }
                 Some(true) => {}
             }
-            if fresh & 1 << self.reads[&id].token.participant().index() != 0 {
+            if let Owner::Call { token, .. } = &self.reads[&id].owner
+                && fresh & 1 << token.participant().index() != 0
+            {
                 index += 1;
                 continue;
             }
@@ -634,7 +650,13 @@ impl Reads {
         result: Result<(), Error>,
     ) -> Result<(usize, bool), Error> {
         let read = self.reads.get(&id).ok_or(Error::Host)?;
-        coordinator.check_completion(sealed, &read.token)?;
+        match &read.owner {
+            Owner::Call { token, .. } => coordinator.check_completion(sealed, token)?,
+            // No caller to revalidate: the session itself must be live.
+            Owner::Submission(_) => {
+                coordinator.check_service(sealed, &self.pool.shared.notifier)?
+            }
+        }
         let (address, done) = (read.call.address, read.done);
         let copied = match (&buffer, result) {
             (_, Err(error)) => Err(error),
@@ -672,11 +694,24 @@ impl Reads {
         if let Some((next, start)) = next {
             self.begin(files, next, start)?;
         }
-        let answer = errno::answer(coordinator, sealed, read.convention, result)?;
-        coordinator
-            .complete(sealed, read.token, SIZE.reply(answer))
-            .map_err(|(_, error)| error)?;
+        match read.owner {
+            Owner::Call { token, convention } => {
+                let answer = errno::answer(coordinator, sealed, convention, result)?;
+                coordinator
+                    .complete(sealed, token, SIZE.reply(answer))
+                    .map_err(|(_, error)| error)?;
+            }
+            Owner::Submission(submission) => {
+                result.map_err(|_| Error::UnsupportedProfile)?;
+                self.finished.push(submission);
+            }
+        }
         Ok((copied, true))
+    }
+
+    /// The submissions whose read became whole since the last call.
+    pub(super) fn take_finished(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.finished)
     }
 
     pub(super) fn stop(&mut self) -> Result<(), Error> {
@@ -696,9 +731,13 @@ impl Reads {
             }
         }
         files.abandon_reads()?;
+        self.finished.clear();
         let mut tokens: Vec<_> = std::mem::take(&mut self.reads)
             .into_values()
-            .map(|read| read.token)
+            .filter_map(|read| match read.owner {
+                Owner::Call { token, .. } => Some(token),
+                Owner::Submission(_) => None,
+            })
             .collect();
         tokens.extend(
             std::mem::take(&mut self.seeks)

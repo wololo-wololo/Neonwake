@@ -509,4 +509,22 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
         assert_eq!(members.len(), 5);
         assert!(build(&members, false).is_ok(), "{bridge:?} alone");
     }
+    // Queued reads are two families, the kernel calls and the command
+    // library, each complete in its own library.
+    let queued = |leader| {
+        Service::ALL
+            .into_iter()
+            .filter(move |s| s.queued() && family(*s) == leader)
+            .collect::<Vec<_>>()
+    };
+    let (kernel, library) = (
+        queued(Service::QueuedResolve),
+        queued(Service::CommandsCreate),
+    );
+    assert_eq!((kernel.len(), library.len()), (6, 8));
+    let all = Service::ALL.into_iter().filter(|s| s.queued()).count();
+    assert_eq!(kernel.len() + library.len(), all);
+    for members in [kernel, library] {
+        assert!(build(&members, false).is_ok(), "{members:?} alone");
+    }
 }

@@ -11,6 +11,7 @@ mod keys;
 mod marshal;
 mod preflight;
 mod process_exit;
+mod queued;
 mod reads;
 mod session;
 mod signature;

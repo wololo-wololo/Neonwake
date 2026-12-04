@@ -649,6 +649,116 @@ The five form one catalog family, apart from the POSIX one. As with the POSIX
 services, binding an import to them is the private requirement matrix's
 decision.
 
+#### Queued reads (#132)
+
+A second read path names files by a read id and reads them through command
+buffers: the caller encodes read and label records into a guest buffer, submits
+it, and either polls a label in guest memory or waits for the submission.
+`services::queued` serves both halves, and both are host imports, so the record
+encoding is ours. It reuses the authored file services: lookups go through
+`Files` (normalization, the read-only manifest, capability refusals) and every
+read runs on the existing read pool (`Reads`, owned by a submission instead of
+a blocked call), so slicing, per-epoch copy caps and cancellation are shared.
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `QueuedResolve`, `QueuedResolveEach` | prefix (`Str`), path pointer array, count (u32), ids out (u32 each), sizes out (u64 each), an opaque word | 0 |
+| `QueuedStat` | id (u32), record | always `-1` |
+| `QueuedSubmit` | command buffer object, priority (u32) | 0 |
+| `QueuedSubmitResult` | object, priority, result (`Out`, 4 bytes), submission id (`Out`, 4 bytes) | 0 |
+| `QueuedWait` | submission id (u32) | 0, once it ran |
+| `CommandsCreate`, `CommandsDestroy`, `CommandsReset` | object | 0 |
+| `CommandsSetBuffer` | object, base, size | 0 |
+| `CommandsWriteLabel` | object, label address, value, flags | 0 |
+| `ReadCommandsCreate`, `ReadCommandsDestroy` | object, two opaque words | 0 |
+| `ReadCommandsFile` | object, two opaque words, id, destination, length, offset (stack) | 0 |
+
+A record is 32 bytes: a kind (u32, 1 read, 2 label), then for a read its id
+(u32), destination, length and file offset (u64 each), and for a label its
+value (u32), address (u64) and two zero words. A submission reads the records
+back from the guest buffer, checks all of them, then runs them in order. A read
+runs to its end on the read pool. A label is written in a sealed epoch once
+every earlier record has run, so its bytes are in guest memory first. Read ids
+start at 1, one per normalized path for the session. The file stays pinned in
+`Files` with no descriptor and closes at session end. Submission ids start at
+1, are shared by both submit forms and are never reused.
+
+- Decision: the kernel half answers `-1` with the code in the caller's errno
+  word, not an SCE status, because private call-site evidence shows the
+  caller's own wrapper turns `-1` and errno into a status (enforced by
+  `queued_resolve_names_each_path_once_and_answers_posix_errors`).
+- Decision: fixed 32-byte records written into the guest's buffer and read
+  back at submit, because encoder and consumer are both ours and a read with
+  its label (64 bytes) fits well inside the smallest buffer the private
+  evidence shows; the guest may rewrite its buffer, so submit checks every
+  record (enforced by
+  `records_fit_the_guest_buffer_and_are_this_module_s_own_encoding` and
+  `submitted_records_are_checked_before_any_of_them_runs`).
+- Decision: a command buffer object is a key for host state, never
+  dereferenced, because its guest layout is not ours to define (enforced by
+  the unit tests, whose object address is unmapped).
+- Decision: a submit with a bad record runs none of them: an unknown id is
+  EBADF, an unwritable destination or label EFAULT, an unknown kind or a
+  nonzero reserved word EINVAL, as the authored services use those codes
+  (enforced by `submitted_records_are_checked_before_any_of_them_runs`).
+- Decision: a label is written only after the reads before it are whole,
+  driven by read completion and never by a timer (enforced by
+  `a_queued_read_writes_its_label_only_after_every_byte_landed`, which holds
+  the reads across epochs and a long clock advance, and by
+  `queued_reads_from_guest_code_land_before_their_labels_on_both_backends`).
+- Decision: a label is a 32-bit write and a value above 32 bits or nonzero
+  flags is refused, because the proven caller clears the label before it
+  submits and compares it with a small value, which a 32-bit write satisfies
+  for either compare width without touching bytes it may not own (enforced by
+  `queued_calls_without_a_proven_answer_end_the_session`).
+- Decision: `QueuedWait` blocks on the coordinator until its submission has
+  run, answers 0 at once for one that already ran, and refuses an id never
+  issued with EINVAL; a failed submit issues no id. A wait blocked in the
+  epoch its submission ends completes in the next one (enforced by
+  `queued_submissions_have_unique_ids_and_a_wait_blocks_until_its_submission_ran`
+  and `a_wait_blocked_in_the_epoch_its_submission_ends_completes_in_the_next`).
+- Decision: the result word is 0 when the submission is accepted, because a
+  submission either runs whole or ends the session, so no other result is
+  observable (enforced by the same test).
+- Decision: priority is accepted and ignored. Each submission runs its records
+  in order, and no order between submissions is promised (enforced by the same
+  test, which submits with two priorities).
+- Decision: stat is refused with EOPNOTSUPP for a known id (EBADF for an
+  unknown one) and writes nothing, because the record layout is not proven
+  and the manifest keeps no modification time, so even the one field the
+  evidence shows would be an invented value. The private evidence shows the
+  caller tolerates a failed stat (enforced by
+  `queued_resolve_names_each_path_once_and_answers_posix_errors`).
+- Decision: the opaque last resolve word is never written. A failed one-path
+  resolve is its guest error, with nothing written. Any failure of a
+  many-path or per-path resolve ends the session, since that word may carry
+  meaning in such an answer (enforced by both resolve tests).
+- Decision: a resolve joins prefix and path only when the readings with and
+  without a separator name the same path; otherwise the session ends, because
+  which reading is meant is not proven. A count of 0 ends it too; more than
+  `MAX_RESOLVE` is `Limit` (enforced by
+  `queued_calls_without_a_proven_answer_end_the_session`).
+- Decision: a read past the end of its file ends the session at submit,
+  because neither a short read nor an error is proven (same test).
+- Decision: every command library refusal ends the session (unknown, null or
+  doubly created object, a record before its buffer or read object, a full or
+  unwritable buffer), because no status of that library is known (same test).
+- Decision: cancellation drops queued submissions and returns the blocked
+  waits' tokens; nothing is written after it (enforced by
+  `a_cancelled_session_drops_its_queued_waits_and_writes_no_label`).
+- Decision: the counter-write and counter-wait records, the buffer base and
+  offset getters, and the library's memory-mapping half stay unbound
+  first-stop refusals. No sequence proven so far needs them; the
+  memory-mapping half is next.
+
+Costs: a resolve is O(count (L + log F)) for paths of L bytes over F files; a
+submit is O(R + log S) for R records and S submissions, plus one range check
+per record; running a submission is O(1) per record plus its reads. Caps:
+`MAX_RESOLVE` paths per call, `MAX_COMMAND_BUFFERS` objects and
+`MAX_SUBMISSIONS` unrun submissions (`Limit` past each). The two halves are
+separate catalog families. Binding an import to them is still the private
+requirement matrix's decision.
+
 ### Contract
 
 - **Building.** `Dispatcher::new(registry, bindings, catalog, files, clock,

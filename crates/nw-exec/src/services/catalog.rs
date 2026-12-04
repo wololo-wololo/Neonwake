@@ -52,6 +52,12 @@ const fn family(service: Service) -> Service {
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         PosixOpen | PosixClose | PosixRead | PosixPread | PosixLseek => PosixOpen,
         KernelOpen | KernelClose | KernelRead | KernelPread | KernelLseek => KernelOpen,
+        QueuedResolve | QueuedResolveEach | QueuedStat | QueuedSubmit | QueuedSubmitResult
+        | QueuedWait => QueuedResolve,
+        CommandsCreate | CommandsDestroy | CommandsReset | CommandsSetBuffer
+        | CommandsWriteLabel | ReadCommandsCreate | ReadCommandsDestroy | ReadCommandsFile => {
+            CommandsCreate
+        }
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in
