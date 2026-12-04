@@ -46,8 +46,10 @@ fn access(tcb: TcbGuard, address: u64, len: usize, write: bool) -> Result<GuestV
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Registers {
     pub gpr: [u64; 16],
-    /// YMM0..15 as little-endian bytes. The admitted VEX.128 operations write
-    /// the low 16 bytes and zero the high 16; this does not admit VEX.256.
+    /// YMM0..15 as little-endian bytes. Admitted VEX.128 operations with a
+    /// vector destination write the low 16 bytes and zero the high 16; those
+    /// with an r64/m64 destination leave every vector unchanged. This does
+    /// not admit VEX.256.
     pub ymm: [[u8; 32]; 16],
     pub rip: u64,
     pub flags: u64,
