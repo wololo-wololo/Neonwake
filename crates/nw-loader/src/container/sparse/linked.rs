@@ -550,16 +550,31 @@ impl<'a> SparseProcessPlan<'a> {
                                     .object(index)
                                     .ok_or(Error::Services(services::Error::Identity))?;
                                 let at = GuestVa(region.range.start().0 + offset);
+                                // Re-check what layout validated, so a resolver
+                                // that answers differently now can neither
+                                // write past the region nor index out of range.
+                                let changed = Error::Services(services::Error::Layout);
                                 match decl.init {
-                                    services::ObjectInit::Bytes(bytes) => {
+                                    services::ObjectInit::Bytes(bytes)
+                                        if bytes.len() as u64 == decl.size
+                                            && offset
+                                                .checked_add(decl.size)
+                                                .is_some_and(|end| end <= region.range.len()) =>
+                                    {
                                         memory.write_exact(at, bytes)?
                                     }
-                                    services::ObjectInit::Pointer { target, offset } => {
-                                        let value = region.range.start().0
-                                            + region.offsets[target]
-                                            + offset;
+                                    services::ObjectInit::Pointer { target, offset }
+                                        if decl.size == 8 =>
+                                    {
+                                        let value = region
+                                            .offsets
+                                            .get(target)
+                                            .and_then(|t| region.range.start().0.checked_add(*t))
+                                            .and_then(|t| t.checked_add(offset))
+                                            .ok_or(changed)?;
                                         memory.write_exact(at, &value.to_le_bytes())?
                                     }
+                                    _ => return Err(changed),
                                 }
                             }
                             Some(ObjectStorage {

@@ -116,6 +116,13 @@ fn importer(kind: u8, relocs: Vec<(u32, u32)>) -> Spec {
     a
 }
 fn plan(inputs: &[Vec<u8>], backend: Backend) -> SparseProcessPlan<'_> {
+    plan_with(inputs, backend, Default::default())
+}
+fn plan_with(
+    inputs: &[Vec<u8>],
+    backend: Backend,
+    limits: crate::container::sparse::Limits,
+) -> SparseProcessPlan<'_> {
     let modules: Vec<_> = inputs
         .iter()
         .enumerate()
@@ -128,7 +135,7 @@ fn plan(inputs: &[Vec<u8>], backend: Backend) -> SparseProcessPlan<'_> {
             },
         })
         .collect();
-    SparseProcessPlan::new(&modules, backend, Default::default()).unwrap()
+    SparseProcessPlan::new(&modules, backend, limits).unwrap()
 }
 fn layout() -> Layout {
     Layout::new(GuestVa(16), &[])
@@ -308,6 +315,60 @@ fn object_storage_lives_exactly_as_long_as_the_image() {
 }
 
 #[test]
+fn object_region_is_charged_against_mapping_and_logical_limits() {
+    let inputs = vec![bytes(&importer(1, vec![(6, 1)]), Role::Main)];
+    let image = link(&inputs, Backend::Model, Objs::guard(), layout()).unwrap();
+    let usage = image.usage();
+    assert_eq!(usage.object_bytes, LAYOUT_PAGE as usize);
+    image.close().unwrap();
+    // The region's mapping is one more than the module pieces: an exact
+    // module-only mapping limit refuses before any storage exists.
+    let mapped = |mappings: usize| {
+        nw_host::fault_injection::with_fault("unused", 1, || {
+            plan(&inputs, Backend::Host)
+                .link_diagnostic_with_services(
+                    Limits {
+                        mappings,
+                        ..Limits::default()
+                    },
+                    tls::NoTls,
+                    Objs::guard(),
+                    layout(),
+                )
+                .map(Image::close)
+        })
+    };
+    let (result, counts) = mapped(usage.mappings - 1);
+    assert_eq!(result.map(|_| ()).unwrap_err().cause, Error::Limit);
+    assert_eq!((counts.live_backings, counts.live_views), (0, 0));
+    let (result, counts) = mapped(usage.mappings);
+    result.unwrap().unwrap();
+    assert_eq!((counts.live_backings, counts.live_views), (0, 0));
+    // The region's logical bytes must fit the plan's logical limit.
+    let loads = plan(&inputs, Backend::Model).cost().logical_bytes;
+    let logical = |logical: usize| {
+        nw_host::fault_injection::with_fault("unused", 1, || {
+            plan_with(
+                &inputs,
+                Backend::Host,
+                crate::container::sparse::Limits {
+                    logical,
+                    ..Default::default()
+                },
+            )
+            .link_diagnostic_with_services(Limits::default(), tls::NoTls, Objs::guard(), layout())
+            .map(Image::close)
+        })
+    };
+    let (result, counts) = logical(loads + LAYOUT_PAGE as usize - 1);
+    assert_eq!(result.map(|_| ()).unwrap_err().cause, Error::Limit);
+    assert_eq!((counts.live_backings, counts.live_views), (0, 0));
+    let (result, counts) = logical(loads + LAYOUT_PAGE as usize);
+    result.unwrap().unwrap();
+    assert_eq!((counts.live_backings, counts.live_views), (0, 0));
+}
+
+#[test]
 fn only_glob_dat_and_in_object_64_bit_addresses_are_admitted() {
     let ok = |addend: i64| {
         let input = vec![bytes_with_addends(
@@ -383,6 +444,15 @@ fn importer_size_must_be_zero_or_exact() {
         let mut spec = importer(1, vec![(6, 1)]);
         spec.symbols[0].size = size;
         let input = vec![bytes(&spec, Role::Main)];
+        // The summary counts exactly what the link binds.
+        let p = plan(&input, Backend::Model);
+        let report = LinkageReport::new(&p, Default::default()).unwrap();
+        let summary = summarize(&report, &Objs::guard(), &());
+        assert_eq!(
+            (summary.object_symbols, summary.unresolved_symbols),
+            if ok { (1, 0) } else { (0, 1) },
+            "size {size}"
+        );
         let result = link(&input, Backend::Model, Objs::guard(), layout());
         if ok {
             result.unwrap().close().unwrap();

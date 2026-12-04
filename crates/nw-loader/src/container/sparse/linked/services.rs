@@ -165,9 +165,22 @@ pub fn summarize<R: Resolver>(
             summary.absent_weak_symbols += 1;
             continue;
         }
-        // Mirrors BindingPlan::bind_objects: strong missing objects only.
-        if object_candidate(req).is_some_and(|i| matches!(resolver.find_object(i), Ok(Some(_)))) {
-            summary.object_symbols += 1;
+        // Mirrors BindingPlan::bind_objects: strong missing objects only, with
+        // a valid token and an importer size of 0 or exactly the declaration's.
+        // A claimed object that the link would refuse counts as unresolved.
+        if let Some(identity) = object_candidate(req)
+            && let Ok(Some(token)) = resolver.find_object(identity)
+        {
+            let fits = resolver
+                .object_index(token)
+                .ok()
+                .and_then(|slot| resolver.object(slot))
+                .is_some_and(|d| req.source.size == 0 || req.source.size == d.size);
+            if fits {
+                summary.object_symbols += 1;
+            } else {
+                summary.unresolved_symbols += 1;
+            }
             continue;
         }
         let bound = (req.outcome == Outcome::MissingProvider || weak)
