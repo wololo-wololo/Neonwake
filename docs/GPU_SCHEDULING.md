@@ -294,7 +294,7 @@ For each command, the executor:
 | `Release` with data | The batch is flushed and published, then `Write`: publication across backings is not atomic, so whoever sees the release value already sees every earlier output |
 | `Copy`, `Fill` | The existing `Copy` and `Fill` |
 | `Release` interrupt | Reported in `Report::interrupts` once its batch, and so all earlier work, has published |
-| `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order. So every command after an `Acquire` sees every write before it, which is one full memory barrier in command order: a superset of any range or cache action the packet names. Every access the executor runs is tracked (device-address and other untracked accesses are refused), so no write escapes that order. |
+| `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order. So every command after an `Acquire` sees every write before it, which is one full memory barrier in command order: a superset of any range or cache action the packet names. Every access the executor runs is tracked by canonical backing, aliases included (device-address and other untracked accesses are refused), so no write escapes that order. |
 | `Wait` | The batch is flushed and published, then the condition is checked on canonical memory. A false condition is `WaitUnsatisfied`: nothing on this queue can make it true. |
 | `Draw` | Refused (`Unsupported`). Graphics launches are a later slice. |
 | `Flip` | The batch is flushed and published, then the caller's display performs the flip (`execute_presenting`'s `present`) before any later command runs. Reported in `Report::flips`. A display refusal is `Error::Flip`; `execute` has no display and refuses every flip (`Unsupported`). |
@@ -302,7 +302,10 @@ For each command, the executor:
 Authority is per operation. Register state comes from the command's own
 position. Code and descriptor words are read only after every earlier
 command that writes them has published: the batch is flushed first when it
-writes the code range or any descriptor word the materializer read. Work the
+writes the code range or any descriptor word the materializer read. That
+check compares canonical backing bytes, which each binding records when it
+is bound, so a write through one alias flushes a read through another; it
+scans at most `MAX_BINDINGS` bindings. Work the
 scheduler still holds when `execute` starts (an earlier batch that timed
 out, or another caller's) is published first. When a command is refused, the
 batch before it is still published, as the command processor would have

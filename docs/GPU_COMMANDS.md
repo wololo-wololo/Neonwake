@@ -23,7 +23,7 @@ GPU-complete; those states belong to the [scheduler](GPU_SCHEDULING.md).
 | `RELEASE_MEM` bottom-of-pipe event, index 5, with no data, 32-bit or 64-bit data | `Release`: no interrupt, interrupt-only without data, or interrupt after write confirmation with data. Cache/DMA-wait/notification extensions are rejected. |
 | `EVENT_WRITE` addressless flush | CS partial flush (index 4) on either queue; VS/PS partial flush (index 4), and VGT flush and the color/depth metadata flush-and-invalidate events (`FLUSH_AND_INV_CB_META`, `FLUSH_AND_INV_DB_META`, index 0) on graphics. Sampling, timestamps, offload and other event types are rejected. |
 | `NOP` carrying the builder's flip | `Flip`, graphics queue only: the host-defined flip packet of `nw_gpu::builder` (signature `NWFL`, display, buffer index, mode, argument). A signed NOP of any other length is `Malformed`. A flip is not shader work. |
-| `ACQUIRE_MEM` (RDNA 7-dword form) with zero coherence control, a 16-bit poll interval, `GCR_CNTL` within `nw_gpu::builder::ACQUIRE_CACHE` (the GLM metadata, GLK scalar, GLV vector, GL1 and GL2 cache invalidations, the GL2 write-back, the GL1/GL2 range-only forms and the reverse order) and a coherence range that is all of memory (`WHOLE_MEMORY`) or lies inside the 48-bit address space | `Acquire`: one full memory barrier in command order, either queue. The range and cache actions are a subset of it, so they are not kept. Any other coherence control, cache bit (discards, unsequenced, forward order, physical addresses, instruction-cache invalidation, metadata and scalar write-backs, reserved bits) or poll-interval bit is `UnsupportedField`; a range past the address space is `AddressOverflow`. |
+| `ACQUIRE_MEM` (RDNA 7-dword form) with zero coherence control, a 16-bit poll interval, `GCR_CNTL` within `nw_gpu::builder::ACQUIRE_CACHE` (the GLM metadata, GLK scalar, GLV vector, GL1 and GL2 cache invalidations, the GL2 write-back, the GL1/GL2 range-only forms and the reverse order) and a coherence range that is all of memory (`WHOLE_MEMORY`) or lies inside the 48-bit address space | `Acquire`: one full memory barrier in command order, either queue. The range and cache actions are a subset of it, so they are not kept. Any other coherence control, cache bit (discards, unsequenced, forward order, physical addresses, instruction-cache invalidation, metadata and scalar write-backs, reserved bits) or poll-interval bit is `UnsupportedField`; a range past the address space is `AddressOverflow`. An empty range is accepted anywhere inside it, since the barrier is whole either way (the builder never writes one at a non-zero base). |
 | `NOP`, type-2 filler, `CONTEXT_CONTROL` with zero payload, `PFP_SYNC_ME` | No command. The last two are graphics queue only; context load/shadow changes are rejected. |
 
 `Op::accesses()` lists every fixed guest range a command reads or writes. A
@@ -55,7 +55,8 @@ except `NOP` must have its exact payload length. In particular:
 - **Unmodelled addressing/state:** indirect DMA source/destination offsets,
   nonzero indirect-draw register destinations, indirect-buffer VMID and other
   controls, context load/shadow masks, state push/pop and acquire coherence
-  controls and cache actions outside the modelled set are rejected. Accepted indirect draws use register locations zero.
+  controls and cache actions outside the modelled set are rejected.
+  Accepted indirect draws use register locations zero.
 - **Discarded controls:** header filter controls, extra index/draw modes,
   write-confirm/engine/cache controls and DMA synchronization modes are rejected.
   Waits use the plain memory-space form; their poll interval is a scheduling

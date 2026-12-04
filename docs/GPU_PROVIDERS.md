@@ -315,14 +315,14 @@ They write guest memory only, so they need no provider and run without the
   the guest's submission record, so a built buffer is submitted unchanged.
   `GpuSubmitCompute` does the same for a compute command buffer, on the
   provider's one queue in submission order.
-- Compute barrier: the guest calls the compute event, then the acquire, on
-  the same compute command buffer, whose object has the draw buffer's
-  layout. The acquire's cache actions are written unchanged as `GCR_CNTL`
+- Compute builders: the compute command buffer's object has the draw
+  buffer's layout. The acquire's cache actions are written unchanged as
+  `GCR_CNTL`
   (`nw_gpu::builder::acquire`): each accepted bit is a GFX10 `GCR_CNTL`
   field (Mesa's public `S_586_*`), and the range-only forms act on the
   call's range. Whole memory is Mesa's full coherence range
   (`WHOLE_MEMORY`); a range is widened to whole 256-byte units, the
-  packet's granularity. The poll interval must be 0x190 and is written
+  packet's granularity. The one poll interval accepted is 0x190, written
   unchanged.
 
 A builder answers an address or stops the session (`UnsupportedProfile`)
@@ -407,26 +407,38 @@ Not served, so a call is a first-stop refusal: the other library calls.
   actions as `GCR_CNTL` and its range, and the executor runs it as one full
   memory barrier in command order, because on the host that barrier is a
   superset of any range or cache-action subset (the host has no GPU caches
-  to flush, and every executed access is tracked and ordered), so honouring
-  it whole loses nothing. Writing the real fields keeps the packet
+  to flush, and every executed access is tracked and ordered by canonical
+  backing, aliases included), so honouring it whole loses nothing. Writing
+  the real fields keeps the packet
   meaningful to any reader. Only the actions in `ACQUIRE_CACHE` are taken:
   a discard, the unsequenced or forward order, physical addressing, the
   instruction-cache invalidation and the metadata and scalar write-backs
   would ask for something a barrier is not, or something not modelled, so
   they stop the session (enforced by
   `acquires_carry_their_cache_actions_and_range`,
-  `acquire_ranges_and_cache_actions_are_a_full_barrier_or_refused` and
-  `compute_builders_append_the_compute_barrier`).
+  `acquire_ranges_and_cache_actions_are_a_full_barrier_or_refused`,
+  `compute_builders_append_the_compute_barrier` and
+  `code_written_through_an_alias_runs_after_the_barrier`).
+- Decision: the executor checks code and descriptor reads against the
+  batch's unpublished writes by canonical backing and offset, not by guest
+  address, because a write through one alias must be seen by a read
+  through another after the barrier; each binding records its canonical
+  bytes when bound, and a check scans at most `MAX_BINDINGS` (64) of them
+  (enforced by `code_written_through_an_alias_runs_after_the_barrier`,
+  which failed with the guest-address check).
 - Decision: base = size = 0 means all of memory, written as Mesa's full
   coherence range, and any other range is widened outward to 256-byte
-  units and must end inside the 48-bit address space; an empty range at a
-  non-zero base is refused, because it names no memory and cannot be told
-  apart from a bad size (enforced by
-  `acquires_carry_their_cache_actions_and_range` and the refusal cases).
-- Decision: the poll interval must be 0x190 and is written unchanged,
-  because it only paces the command processor's polling and it is the only
-  value modelled; another value is unmodelled input and stops the session. The decoder takes any 16-bit poll interval, since none
-  changes what memory is touched (enforced by the refusal cases and
+  units and must end inside the 48-bit address space; the builder refuses
+  an empty range at a non-zero base, because it names no memory and cannot
+  be told apart from a bad size. The decoder accepts any empty range,
+  since the barrier is whole either way (enforced by
+  `acquires_carry_their_cache_actions_and_range`, the refusal cases and
+  `acquire_ranges_and_cache_actions_are_a_full_barrier_or_refused`).
+- Decision: the builder accepts one poll interval, 0x190, and writes it
+  unchanged, because the interval only paces the command processor's
+  polling; another value is unmodelled input and stops the session. The
+  decoder takes any 16-bit poll interval, since none changes what memory
+  is touched (enforced by the refusal cases and
   `acquire_ranges_and_cache_actions_are_a_full_barrier_or_refused`).
 - Decision: compute submissions need no new wiring: `GpuSubmitCompute`
   already decodes on the compute queue and runs on the provider's one
