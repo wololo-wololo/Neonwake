@@ -83,12 +83,10 @@ Selection tries the candidates in order and picks the first whose constraints al
   guest hardware stage: an NGG program that shades vertices is a geometry-stage program.
 - **Geometry (NGG), hull, domain.** Rejected by `select`. An NGG program lowered to a
   mesh shader (#88) is selected by `mesh::select_mesh`: `Native` with the guest's
-  size under the mesh stage's bits (`stages::MESH` in the subgroup and required-size
-  stages, size control, full subgroups, BASIC and BALLOT, maximal reconvergence).
-  `Paired` is not a candidate: the mesh emitter refuses it
-  (`module_cache::Error::MeshLowering`). A 32-lane-only device thus rejects wave64
-  NGG naming `SubgroupSize(64)`. See
-  [SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-slice-1-native).
+  size, then for wave64 `Paired`, under the mesh stage's bits (`stages::MESH` in the
+  subgroup and required-size stages, size control, full subgroups, BASIC and BALLOT,
+  maximal reconvergence). A 32-lane-only device thus runs wave64 NGG as `Paired`.
+  See [SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-native-and-paired).
   Passthrough NGG runs as a host vertex shader under `LaneWave` since WP4a;
   the caller chooses it from the guest registers (`TranslateOptions::ngg_passthrough`).
 
@@ -834,20 +832,14 @@ barrier and `v_mbcnt` belongs to the mesh lowering (WP5).
 ## Work package 5 (WP5): waves inside mesh shaders (not done here)
 
 WP5 lowers guest waves inside the mesh workgroups that #88 builds for non-passthrough
-NGG. The mesh emitter and its selection (`mesh::select_mesh`,
-`module_cache::check_mesh_lowering`) exist only in #88's open pull requests, which
-are not merged. There `Native` is the only candidate, and `Paired` is refused with
-`MeshLowering`. So a wave64 NGG program has no lowering on a 32-lane host.
-
-`Paired` inside a mesh workgroup reuses this branch's pieces: two host subgroups per
-guest wave, cross-half lane reads through workgroup memory, and a guest thread
-`W * wave + lane` whose slot is unchanged. It also changes #88's launch layout and
-allocation barriers. Our passthrough NGG launch values (WP4a) and #88's NGG launch
-contract describe the same registers in different types, so those have to be
-reconciled first. A trial merge shows the two designs overlap in 8 files. WP5 is
-therefore left for after #88 merges, together with its owner, rather than built here
-on unmerged branches. Until then, wave64 NGG programs other than passthrough are
-rejected on a 32-lane host. They are not run incorrectly.
+NGG. #88 lowers wave64 NGG as `Paired` with WP3's slot pairing: one 32-lane
+subgroup per guest wave, two guest lanes per invocation, so no lane read crosses a
+subgroup and #88's launch layout and barriers are unchanged (see
+[SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-native-and-paired)). An
+earlier plan here, two host subgroups per guest wave with cross-half lane reads
+through workgroup memory, is not needed. Reconciling the passthrough launch values
+(WP4a) with #88's NGG launch contract, which describe the same registers in
+different types, remains.
 
 ## Work package 6 (WP6): measured optimisations
 

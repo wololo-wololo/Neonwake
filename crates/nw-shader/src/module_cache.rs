@@ -143,7 +143,7 @@ pub enum Error {
     /// of [`TranslateOptions::ngg`]: user data at s8, s2/s3, v0..v8.
     NggLaunch,
     /// A wave lowering the mesh emitter does not implement: only `Native`
-    /// with the stage's wave size is; `Paired` is #8's WP3.
+    /// with the stage's wave size, and `Paired` for wave64 stages, are.
     MeshLowering(WaveLowering),
     /// A wave count per subgroup outside `1..=256 / W`.
     MeshWaves(u32),
@@ -845,13 +845,18 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
 /// Whether the mesh emitter implements `mesh` for `ngg`, which passed
 /// [`check_mesh`], and the shape it emits. O(1).
 ///
-/// Only `Native` with the stage's wave size is implemented; `Paired` (#8's
-/// WP3) and the graphics lowerings fail with [`Error::MeshLowering`]. The
-/// waves per subgroup must keep `T_max = waves * W` within 256 threads
-/// (contract §6).
+/// `Native` with the stage's wave size and, for wave64 stages, `Paired` are
+/// implemented ([`crate::mesh::select_mesh`]'s candidates); other lowerings
+/// fail with [`Error::MeshLowering`]. The waves per subgroup must keep
+/// `T_max = waves * W` within 256 threads (contract §6).
 pub fn check_mesh_lowering(ngg: &NggModule, mesh: MeshLowering) -> Result<MeshShape, Error> {
     let lanes = ngg.wave.lanes();
-    if mesh.wave != (WaveLowering::Native { subgroup: lanes }) {
+    let implemented = match mesh.wave {
+        WaveLowering::Native { subgroup } => subgroup == lanes,
+        WaveLowering::Paired => lanes == 64,
+        WaveLowering::QuadWave | WaveLowering::LaneWave => false,
+    };
+    if !implemented {
         return Err(Error::MeshLowering(mesh.wave));
     }
     if mesh.local_size(lanes).is_none() {
