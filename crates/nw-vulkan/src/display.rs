@@ -16,9 +16,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use nw_memory::{BackingId, ByteRange, GuestVa, Mapping, Memory};
+use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, Memory};
 
-use crate::schedule::{self, Observer, Published, Status, Token};
+use crate::schedule::{self, CancellationObserver, Observer, Published, Status, Token};
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +35,9 @@ pub const MAX_EXTENT: u32 = 8192;
 pub const MAX_FRAME_BYTES: usize = 64 << 20;
 /// Completion events kept until taken; older ones are dropped and counted.
 pub const MAX_EVENTS: usize = 64;
+/// Mappings one capture reads a buffer through. A buffer whose bytes are
+/// reached through more is refused with [`Error::Capacity`].
+pub const MAX_PIECES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -59,17 +62,40 @@ pub enum Error {
     /// queued, or published while the display's observer was not installed,
     /// so the bytes it produced were not captured.
     MissedPublication,
-    /// The buffer's canonical version is older than the one its producer
-    /// published.
+    /// The buffer's address no longer names its registered canonical bytes,
+    /// or names bytes that are not one contiguous range of one backing, or
+    /// holds a version older than the one its producer published.
     Stale,
     Memory(nw_memory::Error),
+    /// The producer submission failed. Terminal.
     Producer(schedule::Error),
+    /// The producer submission's walk found no leaf
+    /// ([`schedule::Error::NoHit`]) or stopped at its step or stack cap
+    /// ([`schedule::Error::TraversalLimit`],
+    /// [`schedule::Error::TraversalDepth`]), so it was cancelled without
+    /// publishing. Only its flip is skipped. Every other producer failure,
+    /// including a guest status or group count the scheduler also cancels,
+    /// is [`Error::Producer`]: it stops the display for flips already
+    /// waiting on it, and refuses a flip queued afterwards.
+    ProducerCancelled(schedule::Error),
     Screen(crate::Error),
     /// The screen reported an unknown or out-of-order retirement.
     InvalidRetirement,
     /// Flips remain pending; call again after progress.
     Timeout,
     Shutdown,
+}
+
+/// Whether a producer failure skips only its flip. A walk's own result
+/// (no leaf, step or stack cap) is guest behaviour the frame can survive.
+/// A nonzero guest status or an oversized group count means the guest did
+/// not run as required, so it stops the display like any other failure,
+/// although the scheduler cancels those submissions in the same way.
+fn skips_flip(error: schedule::Error) -> bool {
+    matches!(
+        error,
+        schedule::Error::NoHit | schedule::Error::TraversalLimit | schedule::Error::TraversalDepth
+    )
 }
 
 impl From<nw_memory::Error> for Error {
@@ -244,10 +270,11 @@ struct Group {
     count: usize,
 }
 
-/// A buffer's guest range and its canonical bytes.
+/// A buffer's guest range and its canonical bytes. The mapping that holds the
+/// range is looked up at each capture: a topology edit of other pages of the
+/// same mapping replaces its handle but keeps these bytes (docs/DIRECT_MEMORY.md).
 #[derive(Clone, Copy)]
 struct Target {
-    mapping: Mapping,
     range: ByteRange,
     backing: BackingId,
     offset: usize,
@@ -295,6 +322,8 @@ struct Waiter {
 struct Inbox {
     waiting: Vec<Waiter>,
     captured: Vec<(FlipId, Result<Frame, Error>)>,
+    /// Waiting flips whose producer was cancelled without publishing.
+    cancelled: Vec<(FlipId, schedule::Error)>,
     /// Pixel vectors of shown frames, reused for later captures.
     spare: Vec<Vec<u8>>,
 }
@@ -312,25 +341,93 @@ fn blank() -> Frame {
     }
 }
 
-/// Reads the buffer's current canonical bytes under a read lease.
+/// A buffer's range leased for reading: one lease per mapping that holds a
+/// piece of it, in address order, all of one backing at contiguous offsets.
+struct Leased {
+    pieces: Vec<(CpuLease, ByteRange)>,
+    backing: BackingId,
+    version: u64,
+    /// Canonical offset of the range's first byte.
+    offset: usize,
+}
+
+/// Leases the live mappings that hold `range` for reading, without waiting.
+/// Each piece is the mapping that holds the next byte; every piece must name
+/// the first piece's backing at the offset that continues it, or the range is
+/// `Stale`. Read leases of one backing coexist and exclude writers, so every
+/// piece reads one version. A hole is `Memory(OutOfBounds)`, more than
+/// [`MAX_PIECES`] mappings is `Capacity`, and a publication or CPU writer that
+/// owns the backing is `Memory(Busy)`. O(k log M) for k pieces and M mappings.
+fn lease_range(memory: &Memory, range: ByteRange) -> Result<Leased, Error> {
+    let start = range.start().0;
+    // `ByteRange::new` refused a range whose end overflows.
+    let end = start + range.len();
+    let mut pieces: Vec<(CpuLease, ByteRange)> = Vec::new();
+    let mut first: Option<(BackingId, u64, usize)> = None;
+    let mut at = start;
+    while at < end {
+        if pieces.len() == MAX_PIECES {
+            return Err(Error::Capacity);
+        }
+        let mapping = memory.resolve(ByteRange::new(GuestVa(at), 1)?)?;
+        let held = mapping.range();
+        let piece_end = (held.start().0 + held.len()).min(end);
+        let lease = memory.try_lease_read(mapping)?;
+        let (backing, version) = lease.backing_version()?;
+        let offset = usize::try_from(at - held.start().0)
+            .ok()
+            .and_then(|r| lease.backing_offset().checked_add(r))
+            .ok_or(Error::Capacity)?;
+        match first {
+            None => first = Some((backing, version, offset)),
+            Some((expected, _, base)) => {
+                // `at - start` is below the range's length, which fits a
+                // buffer of at most `MAX_FRAME_BYTES`.
+                let continues = usize::try_from(at - start)
+                    .ok()
+                    .and_then(|r| base.checked_add(r));
+                if backing != expected || continues != Some(offset) {
+                    return Err(Error::Stale);
+                }
+            }
+        }
+        pieces.push((lease, ByteRange::new(GuestVa(at), piece_end - at)?));
+        at = piece_end;
+    }
+    let (backing, version, offset) = first.ok_or(Error::Memory(nw_memory::Error::EmptyRange))?;
+    Ok(Leased {
+        pieces,
+        backing,
+        version,
+        offset,
+    })
+}
+
+/// Reads the buffer's current canonical bytes under read leases, through
+/// whichever mappings hold its range now. Bytes of another backing or offset
+/// are `Stale`.
 fn read_current(
     memory: &Memory,
     spare: &mut Vec<Vec<u8>>,
     target: Target,
     attributes: Attributes,
 ) -> Result<Frame, Error> {
-    let lease = memory.try_lease_read(target.mapping)?;
-    let (backing, version) = lease.backing_version()?;
-    if backing != target.backing {
+    let leased = lease_range(memory, target.range)?;
+    if leased.backing != target.backing || leased.offset != target.offset {
         return Err(Error::Stale);
     }
     let mut pixels = spare.pop().unwrap_or_default();
     pixels.resize(target.range.len() as usize, 0);
-    lease.read(target.range.start(), &mut pixels)?;
+    let start = target.range.start().0;
+    for (lease, piece) in &leased.pieces {
+        // Pieces lie inside the target's range, in order.
+        let at = (piece.start().0 - start) as usize;
+        lease.read(piece.start(), &mut pixels[at..at + piece.len() as usize])?;
+    }
     Ok(Frame {
         attributes: Some(attributes),
         pixels,
-        version: Some((backing, version)),
+        version: Some((leased.backing, leased.version)),
     })
 }
 
@@ -433,6 +530,7 @@ impl<S: Screen> Display<S> {
                 waiting,
                 captured,
                 spare,
+                ..
             } = &mut *inbox;
             waiting.retain(|waiter| {
                 if waiter.token != published.token {
@@ -440,6 +538,28 @@ impl<S: Screen> Display<S> {
                 }
                 let frame = capture(&memory, spare, waiter.target, &published);
                 captured.push((waiter.id, frame));
+                false
+            });
+        })
+    }
+
+    /// The observer to install with `Scheduler::set_cancellation_observer`
+    /// next to [`Self::observer`]. It records each waiting flip whose producer
+    /// is cancelled without publishing, when the scheduler cancels it, so the
+    /// flip's outcome does not depend on how long the scheduler keeps it for
+    /// `status`. O(W) per cancellation for W waiting flips.
+    pub fn cancellation_observer(&self) -> CancellationObserver {
+        let inbox = self.inbox.clone();
+        Box::new(move |token: Token, error: schedule::Error| {
+            let mut inbox = lock(&inbox);
+            let Inbox {
+                waiting, cancelled, ..
+            } = &mut *inbox;
+            waiting.retain(|waiter| {
+                if waiter.token != token {
+                    return true;
+                }
+                cancelled.push((waiter.id, error));
                 false
             });
         })
@@ -459,24 +579,17 @@ impl<S: Screen> Display<S> {
         error
     }
 
-    /// Resolves a buffer of `bytes` at `address` to one live mapping and its
-    /// canonical bytes. Refused with `Memory(Busy)` while a publication or a
-    /// CPU writer owns the backing.
+    /// Resolves a buffer of `bytes` at `address` to its canonical bytes, held
+    /// by one or more live mappings of one backing at contiguous offsets.
+    /// Refused with `Memory(Busy)` while a publication or a CPU writer owns
+    /// the backing.
     fn resolve(&self, address: GuestVa, bytes: usize) -> Result<Target, Error> {
         let range = ByteRange::new(address, bytes as u64)?;
-        let mapping = self.memory.resolve(range)?;
-        let lease = self.memory.try_lease_read(mapping)?;
-        let (backing, _) = lease.backing_version()?;
-        let relative = address.0 - mapping.range().start().0;
-        let offset = usize::try_from(relative)
-            .ok()
-            .and_then(|r| lease.backing_offset().checked_add(r))
-            .ok_or(Error::Capacity)?;
+        let leased = lease_range(&self.memory, range)?;
         Ok(Target {
-            mapping,
             range,
-            backing,
-            offset,
+            backing: leased.backing,
+            offset: leased.offset,
         })
     }
 
@@ -625,6 +738,7 @@ impl<S: Screen> Display<S> {
                     State::Waiting(token)
                 }
                 Ok(Status::CpuVisible) => return Err(Error::MissedPublication),
+                Err(e) if skips_flip(e) => return Err(Error::ProducerCancelled(e)),
                 Err(e) => return Err(Error::Producer(e)),
             },
         };
@@ -671,10 +785,18 @@ impl<S: Screen> Display<S> {
         self.status.pending = self.entries.len();
     }
 
-    /// Takes the frames the observer captured, then checks that no waiting
-    /// flip's producer published unobserved.
+    /// Takes the frames the observer captured and the cancellations the
+    /// cancellation observer recorded, then checks that no waiting flip's
+    /// producer published unobserved. A flip whose producer's walk was
+    /// cancelled without publishing is skipped; other producer failures are
+    /// terminal. Without the cancellation observer, a cancellation is known
+    /// only while the scheduler keeps its outcome for `status`.
     fn collect(&mut self, producers: &impl Producers) -> Result<(), Error> {
-        let captured = std::mem::take(&mut lock(&self.inbox).captured);
+        let (captured, cancelled) = {
+            let mut inbox = lock(&self.inbox);
+            let captured = std::mem::take(&mut inbox.captured);
+            (captured, std::mem::take(&mut inbox.cancelled))
+        };
         for (id, frame) in captured {
             let entry = self.entries.iter_mut().find(|e| e.id == id);
             let Some(entry) = entry.filter(|e| matches!(e.state, State::Waiting(_))) else {
@@ -685,16 +807,50 @@ impl<S: Screen> Display<S> {
                 Err(e) => State::Done(Outcome::Skipped(e), None),
             };
         }
-        for entry in &self.entries {
+        let mut failure = None;
+        for (id, error) in cancelled {
+            let entry = self.entries.iter_mut().find(|e| e.id == id);
+            let Some(entry) = entry.filter(|e| matches!(e.state, State::Waiting(_))) else {
+                continue;
+            };
+            if skips_flip(error) {
+                // Nothing was published, so nothing was captured: the
+                // previous frame stays on screen.
+                let skipped = Outcome::Skipped(Error::ProducerCancelled(error));
+                entry.state = State::Done(skipped, None);
+            } else {
+                failure.get_or_insert(Error::Producer(error));
+            }
+        }
+        if let Some(error) = failure {
+            return Err(self.fail(error));
+        }
+        for entry in &mut self.entries {
             if let State::Waiting(token) = entry.state {
                 match producers.status(token) {
                     Ok(Status::Submitted | Status::GpuComplete) => {}
-                    Ok(Status::CpuVisible) => return Err(self.fail(Error::MissedPublication)),
-                    Err(e) => return Err(self.fail(Error::Producer(e))),
+                    Ok(Status::CpuVisible) => {
+                        failure = Some(Error::MissedPublication);
+                        break;
+                    }
+                    Err(e) if skips_flip(e) => {
+                        // Nothing was published, so the observer captured
+                        // nothing: the previous frame stays on screen.
+                        lock(&self.inbox).waiting.retain(|w| w.id != entry.id);
+                        let skipped = Outcome::Skipped(Error::ProducerCancelled(e));
+                        entry.state = State::Done(skipped, None);
+                    }
+                    Err(e) => {
+                        failure = Some(Error::Producer(e));
+                        break;
+                    }
                 }
             }
         }
-        Ok(())
+        match failure {
+            Some(error) => Err(self.fail(error)),
+            None => Ok(()),
+        }
     }
 
     /// Retires presented flips, completes them in order and shows captured

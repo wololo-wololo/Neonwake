@@ -403,6 +403,78 @@ fn walk_outcomes_are_bounded_and_evicted_tokens_are_stale() {
     c.finish().unwrap();
 }
 
+#[test]
+fn cancellations_are_reported_in_order_with_publications_and_never_expire() {
+    use std::sync::{Arc, Mutex};
+    let (m, binding, alias) = fixture(Backend::Model);
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    // Each retired token: `None` for a publication, the cancellation's error
+    // otherwise.
+    type Retired = Vec<(Token, Option<Error>)>;
+    let seen: Arc<Mutex<Retired>> = Arc::default();
+    let sink = seen.clone();
+    c.set_observer(Some(Box::new(move |p: Published<'_>| {
+        sink.lock().unwrap().push((p.token, None));
+    })));
+    let sink = seen.clone();
+    assert!(
+        c.set_cancellation_observer(Some(Box::new(move |token, error| {
+            sink.lock().unwrap().push((token, Some(error)));
+        })))
+        .is_none()
+    );
+    let op = [Operation::Transform { words: 0 }];
+    let mut expected = Vec::new();
+    // A publication, then more cancellations than `status` keeps, then
+    // another publication.
+    for (done, outcome) in std::iter::once(None)
+        .chain(std::iter::repeat_n(
+            Some(Error::NoHit),
+            super::MAX_WALK_OUTCOMES + 1,
+        ))
+        .chain([Some(Error::GuestStatus(2)), None])
+        .enumerate()
+    {
+        c.driver.read_error = outcome;
+        let token = c.submit(&[binding], &op).unwrap();
+        c.driver.done = done as u64 + 1;
+        c.poll().unwrap();
+        expected.push((token, outcome));
+    }
+    assert_eq!(*seen.lock().unwrap(), expected);
+    assert_eq!(c.status(expected[1].0), Err(Error::StaleToken));
+    assert_eq!(c.stats.published, 2);
+    // The publication observer alone is never told about cancellations.
+    assert!(c.set_cancellation_observer(None).is_some());
+    c.driver.read_error = Some(Error::NoHit);
+    let token = c.submit(&[binding], &op).unwrap();
+    c.driver.done += 1;
+    c.poll().unwrap();
+    assert_eq!(c.status(token), Err(Error::NoHit));
+    assert_eq!(seen.lock().unwrap().len(), expected.len());
+    m.unmap(alias).unwrap();
+    c.finish().unwrap();
+}
+
+#[test]
+fn a_cancellation_is_recorded_before_its_observer_runs() {
+    let (m, binding, alias) = fixture(Backend::Model);
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    c.set_cancellation_observer(Some(Box::new(|_, _| panic!("observer"))));
+    c.driver.read_error = Some(Error::NoHit);
+    let token = c
+        .submit(&[binding], &[Operation::Transform { words: 0 }])
+        .unwrap();
+    c.driver.done = 1;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.poll()));
+    assert!(unwound.is_err());
+    // The outcome survives the observer's unwind.
+    assert_eq!(c.status(token), Err(Error::NoHit));
+    c.set_cancellation_observer(None);
+    m.unmap(alias).unwrap();
+    c.finish().unwrap();
+}
+
 /// Model driver. Completion advances only when a test sets `done`.
 #[derive(Default)]
 pub(crate) struct Fake {
@@ -1349,4 +1421,49 @@ fn every_publication_path_reports_exact_versions_and_bytes() {
         );
     }
     assert_eq!(version(binding.mapping), (backing, base + 3));
+}
+
+#[test]
+fn published_writes_are_maximal_contiguous_runs() {
+    let memory = Memory::with_backend(256, Backend::Model);
+    let (a, b) = (memory.allocate(64).unwrap(), memory.allocate(64).unwrap());
+    let part = |group, offset, len, backing, at| Part {
+        group,
+        offset,
+        len,
+        backing,
+        at,
+    };
+    let bytes = vec![(0..64).collect::<Vec<u8>>(), (100..164).collect()];
+    let parts = vec![
+        vec![
+            // Two tails of overlapping bindings, then an adjacent binding.
+            part(0, 0, 8, a, 16),
+            part(0, 8, 8, a, 24),
+            part(0, 16, 4, a, 32),
+            // A gap, then another run.
+            part(0, 24, 4, a, 40),
+            // Adjacent in staging but not in the backing.
+            part(0, 28, 4, a, 48),
+            // Adjacent in the backing but not in staging.
+            part(0, 40, 4, a, 52),
+        ],
+        // Adjacent in both, but another group and backing.
+        vec![part(1, 44, 4, b, 56)],
+    ];
+    let runs: Vec<_> = written(&parts, &bytes)
+        .iter()
+        .map(|w| (w.backing, w.offset, w.bytes.to_vec()))
+        .collect();
+    assert_eq!(
+        runs,
+        vec![
+            (a, 16, (0..20).collect()),
+            (a, 40, (24..28).collect()),
+            (a, 48, (28..32).collect()),
+            (a, 52, (40..44).collect()),
+            (b, 56, (144..148).collect()),
+        ]
+    );
+    assert!(written(&[], &bytes).is_empty());
 }

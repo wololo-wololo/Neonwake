@@ -52,6 +52,22 @@ memory service stops the session with `UnsupportedProfile`.
   mapping generation), a backing created for the change is freed and the
   error is returned. A failed edit, or a failed restore, ends the session:
   `edit_service` treats a callback error as terminal.
+- **Memory another owner holds.** Canonical memory never waits for another
+  owner. If a lease or a pending publication holds a backing the change would
+  unmap, or another owner pins a mapping table, `Vm::apply` changes nothing,
+  frees a backing made for the change and refuses with `Refusal::Busy`.
+  Aliases it would remove are probed first, so usually not even a mapping
+  handle changes. A `Busy` that arrives later is the same refusal once every
+  touched alias is restored; the canonical bytes, backings and areas are
+  unchanged, but restored aliases carry new mapping handles. `edit_service`
+  then refreezes normally. The guest cannot be given an error the console
+  does not return, and no caller retries a call, so the session driver stops
+  and the coordinator ends failed with `Error::Busy`: a typed stop without
+  side effects, not continued play. The coordinator's own GPU work never
+  causes this, because a GPU phase publishes and drains before services run. Only an owner outside
+  that protocol can, such as a scheduler used without a GPU phase. Editing
+  while the GPU still owns the memory, as the console allows, is an open
+  limit (docs/AUDIT_175_FIXES.md).
 - **Check, then change, then write outputs.** Every guest-visible check runs
   before any change. An output pointer is checked writable before the change
   and written after it; a change whose altered range covers its own output
@@ -69,6 +85,7 @@ memory service stops the session with `UnsupportedProfile`.
 | Console error | corroborated rule | `0x80020000 + errno` as a signed 32-bit result |
 | `UnsupportedProfile` | behaviour outside the subset | session stops before any change |
 | `Limit` | a host cap below | session stops before any change |
+| `Busy` | another owner holds memory the change needs | session stops; no canonical change |
 
 Error codes follow the `0x80020000 + errno` pattern, corroborated by a
 published console report for EINVAL, EACCES, EAGAIN and ENOMEM. The provider
