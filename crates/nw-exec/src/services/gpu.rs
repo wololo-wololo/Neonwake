@@ -454,7 +454,8 @@ fn execution(error: Execution) -> Error {
         | Execution::Unsupported { .. }
         | Execution::WaitUnsatisfied { .. }
         | Execution::Schedule {
-            error: ScheduleError::GuestStatus(_) | ScheduleError::GuestGroups | ScheduleError::GuestColor,
+            error:
+                ScheduleError::GuestStatus(_) | ScheduleError::GuestGroups | ScheduleError::GuestColor,
             ..
         } => Error::UnsupportedProfile,
         Execution::Memory { error, .. } => Error::Memory(error),

@@ -871,8 +871,7 @@ impl Executor {
             // Stale pointer words can make materialization fail before it
             // reaches a descriptor. Retain that provisional result until
             // every successful read has been checked for an earlier writer.
-            let materialized =
-                nw_shader::memory::materialize_with(&lowered.plan, user_data, &read);
+            let materialized = nw_shader::memory::materialize_with(&lowered.plan, user_data, &read);
             // A poisoned list would hide which words were read, and so a
             // hazard: refuse rather than assume none.
             let reads = reads.into_inner().map_err(|_| Error::Resources {

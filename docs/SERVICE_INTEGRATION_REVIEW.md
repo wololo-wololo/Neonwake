@@ -63,6 +63,22 @@ and descriptor hazard queries cost O(log M + B), with B at most 64 batch
 bindings; a flush empties the batch so descriptor materialization retries at
 most once for the current command prefix.
 
+## Fixture admission and failure evidence
+
+Concurrent draw readers may legitimately make nonblocking admission return Busy.
+The regression now verifies unchanged scheduler counters and no pending canonical
+publication before one retry while the fixture reader is gated; ordinary attempts
+retain concurrent exact-frame checks. No runtime operation is retried.
+
+Native fixture setup selects another address only for a Windows pre-execution
+address conflict with retained matching diagnostics, no cleanup errors and proven
+retirement. It is bounded to eight attempts, rebuilds address-dependent code, and
+fails on every other error. Real occupied-address checks cover successful rollback,
+untouched foreign bytes, exhaustion, and failure before any guest executes. A
+duplicate earlier Windows CI run hit native admission error 487 while the PR run
+passed at the same head. The exact historical collision source remains unproven;
+the new setup behavior is tested with actual occupied addresses.
+
 ## Acceptance limits
 
 These are authored service and GPU tests. They do not establish target-title
