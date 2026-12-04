@@ -1,6 +1,8 @@
 //! Authored `startup-run` command checks (docs/BOUNDED_STARTUP.md). Every
 //! container is built by `test_fixtures`; no private input.
 #![cfg(all(windows, target_arch = "x86_64"))]
+#[path = "startup_run/runtime_objects.rs"]
+mod runtime_objects;
 use nw_loader::container::{
     sparse::{ModuleInput, ModulePlacement, Role, SparseProcessPlan},
     test_fixtures::{Extras, Spec, Sym, bytes_with},

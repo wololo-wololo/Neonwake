@@ -38,6 +38,9 @@ const MAX_DEFERRED_ENTRIES: u64 = nw_loader::container::binding::MAX_DEFERRED as
 /// Never-mapped deferred-stop region, inside the first 4 GiB slot that holds
 /// no module and above the service entries. An explicit diagnostic choice.
 const STOP_BASE: u64 = 0x2000_0000;
+/// Catalog data storage, above the entire 64 MiB deferred-stop range and
+/// below the thread pool. Kept separate from startup-check's object layout.
+const OBJECT_BASE: u64 = 0x3000_0000;
 /// The thread pool's link-time reservation, also in the first slot.
 const POOL_BASE: u64 = 0x4000_0000;
 const POOL_RESERVED: u64 = 256 << 20;
@@ -57,7 +60,7 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Job per-process committed-memory limit of the worker.
 const WORKER_MEMORY: usize = 4 << 30;
 /// Neutral argv[0]; the authentic program name is unproven.
-const PROGRAM: &[u8] = b"main";
+const PROGRAM: &str = "main";
 
 /// Parsed parent options. Flags precede inputs; `--deferred-stops` is
 /// required first, so the policy is always an explicit selection.

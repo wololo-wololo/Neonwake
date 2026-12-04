@@ -98,7 +98,9 @@ a console would stop:
 
 ## Run composition (CLI worker)
 
-1. Catalog from the manifest, or an empty catalog.
+1. Catalog from the manifest, or an empty catalog. Runtime data objects use
+   host-generated stack-guard entropy and the same neutral `argv[0] = "main"`
+   supplied to the guest entry for the process-name object.
 2. Inputs read with the existing bounds; diagnostic 4 GiB placements; 64 MiB
    explicit memory headroom for the pool.
 3. Dependency edges for the initializer graph: only `DT_NEEDED` and newer
@@ -106,7 +108,10 @@ a console would stop:
    than the declaring one. Deferred dependencies have no module and no edge.
 4. Link with the static TLS adapter (FreeBSD amd64 layout, common subset), the
    catalog and a layout with service base `0x1000_0000`, one 256 MiB pool
-   reservation at `0x4000_0000` and the stop base `0x2000_0000`.
+   reservation at `0x4000_0000`, the stop base `0x2000_0000` and catalog object
+   storage at `0x3000_0000`, outside the full 64 MiB deferred-stop range.
+   Object initialization, relocation, bounds and overlap checks use the existing
+   runtime-data loader; unknown objects remain deferred and unmapped.
 5. Admission through `StartupOwner` with 4 pool slots, 1 MiB stacks and one
    16 KiB guard each.
 6. Lifecycle from the retained plan. `--main-init` selects the main owner.
@@ -217,6 +222,13 @@ is not yet exercised on real input. With `--companion-preinit reject` the run
 refuses at the lifecycle gate. Repeated cold runs give the same stop. The
 stop's identity, its mapping to existing issues, the counts and the
 coordinates are private evidence.
+
+After the launcher connects catalog object storage, the private manifest can
+bind the existing C++ exit services and stack-guard object together. The target
+then passes the former stack-guard memory fault and stops at another deferred
+kernel import in the first initializer. No initializer completes and the main
+entry still does not start. Import identities and detailed progress remain in
+ignored evidence; this is a measured diagnostic step, not a target boot.
 
 ## Not claimed
 
