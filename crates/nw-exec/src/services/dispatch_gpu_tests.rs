@@ -1945,6 +1945,7 @@ fn a_flip_event_without_a_provider_stops_the_session() {
     }
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan device"]
 fn a_built_flip_the_display_refuses_stops_the_session_after_earlier_commands() {
