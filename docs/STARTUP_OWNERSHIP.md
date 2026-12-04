@@ -59,15 +59,18 @@ here. `Accounting` reports code ranges and bytes, stack bytes, TLS bytes,
 workspace bytes and the live remaining capacity separately. Bytes are logical
 canonical storage, not RSS or residency.
 
-`Layout`, `NoCode`, `Entry`, `Services`, `Accounting` and the parameter view's
-same-module check are defensive: planning and linking already guarantee them
-for every input that reaches admission, so authored fixtures cannot reach them.
+`Layout`, `NoCode`, `Entry`, `Services` and `Accounting` are defensive:
+planning and linking already guarantee them for every input that reaches
+admission, so authored fixtures cannot reach them. The parameter view's
+same-module check is reachable (a main process descriptor whose address lies
+in a companion's initialized view) and is covered by a regression test.
 
 A refused admission releases what it built in reverse order and closes the
 image. `AdmissionError` carries the primary `cause` and, separately, any
 `CleanupError` (pool and storage failures stay distinct). A pool built before a
 later refusal is closed like on `close`; a failed pool construction retries
-its own cleanup once and reports a remaining failure as the pool cleanup.
+its own cleanup at least once and reports a remaining failure as the pool
+cleanup.
 
 ## Typed parameter ranges
 
