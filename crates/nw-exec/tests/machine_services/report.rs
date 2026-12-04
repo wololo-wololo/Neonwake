@@ -15,7 +15,7 @@ use nw_loader::container::{
 #[test]
 fn reported_session_preserves_constructor_identity_and_completed_prefix() {
     for native in [false, true] {
-        for fail in [false, true] {
+        for fail in [0, 1, 2] {
             let s = Setup::new(native, 1, 0, &[0xa5; 16], |_, data, _| {
                 let mut asm = Code::default();
                 asm.begin();
@@ -26,8 +26,10 @@ fn reported_session_preserves_constructor_identity_and_completed_prefix() {
                 asm.begin();
                 asm.imm(0, 0x33);
                 asm.save_rax(data);
-                if fail {
+                if fail == 1 {
                     asm.emit(&[0x0f, 0x0b]);
+                } else if fail == 2 {
+                    asm.call(0);
                 }
                 asm.end();
                 asm
@@ -59,17 +61,29 @@ fn reported_session_preserves_constructor_identity_and_completed_prefix() {
                 ),
                 RUN,
             );
-            if fail {
+            let error = if fail == 2 {
+                Error::MissingImport
+            } else {
+                Error::UnsupportedInstruction
+            };
+            if fail != 0 {
                 let failure = actual.unwrap_err();
                 assert!(
                     matches!(failure.cause, StartupError::Initialization(init::Error::Failed(f))
                     if f.call.module == 0 && f.call.target == GuestVa(s.base + 64)
-                    && f.error == Error::UnsupportedInstruction)
+                    && f.error == error)
                 );
                 let execution = failure.execution.unwrap().failure;
-                assert_eq!(execution.phase, Phase::Decode);
-                assert_eq!(execution.pc, GuestVa(s.base + 91));
-                assert_eq!((execution.steps, execution.budget_used), (4, 5));
+                if fail == 1 {
+                    assert_eq!(execution.phase, Phase::Decode);
+                    assert_eq!(execution.pc, GuestVa(s.base + 91));
+                    assert_eq!((execution.steps, execution.budget_used), (4, 5));
+                } else {
+                    assert_eq!(execution.phase, Phase::Import);
+                    assert_eq!(execution.pc, GuestVa(u64::from(IMPORT)));
+                    assert_eq!((execution.steps, execution.budget_used), (6, 7));
+                }
+                assert_eq!(execution.error, error);
                 assert_eq!(s.word(8), u64::from_le_bytes([0xa5; 8]));
             } else {
                 let summary = actual.unwrap();
@@ -80,13 +94,13 @@ fn reported_session_preserves_constructor_identity_and_completed_prefix() {
                 assert_eq!(s.word(8), 0x44);
             }
             assert_eq!(s.word(0), 0x33);
-            s.done(fail.then_some(Error::UnsupportedInstruction));
+            s.done((fail != 0).then_some(error));
         }
     }
 }
 
 #[test]
-fn reported_session_keeps_host_service_failure_primary_without_fabricated_pc() {
+fn reported_session_preserves_failed_import_call_evidence() {
     for native in [false, true] {
         let s = Setup::new(native, 1, 0, &[], |_, _, _| {
             let mut asm = Code::default();
@@ -105,7 +119,12 @@ fn reported_session_keeps_host_service_failure_primary_without_fabricated_pc() {
         )
         .unwrap_err();
         assert_eq!(failure.cause, StartupError::Execution(Error::MissingImport));
-        assert_eq!(failure.execution, None);
+        let guest = failure.execution.unwrap();
+        assert_ne!(guest.thread, 0);
+        assert_eq!(guest.failure.error, Error::MissingImport);
+        assert_eq!(guest.failure.phase, Phase::Import);
+        assert_eq!(guest.failure.pc, GuestVa(u64::from(IMPORT)));
+        assert_eq!(guest.failure.steps, 3);
         s.done(Some(Error::MissingImport));
     }
 }
@@ -143,57 +162,73 @@ fn independent_report_keeps_child_identity_and_guest_failure_over_root_cancellat
         Service::EventWait,
         Service::EventSignal,
         Service::ThreadJoin,
+        Service::RandomBytes,
     ];
     for native in [false, true] {
-        let s = Setup::new(native, 2, services.len(), &[0; 24], |base, data, _| {
-            let mut a = Code::default();
-            a.begin();
-            a.imm(7, data + 16);
-            a.imm(6, 0);
-            a.imm(2, 0);
-            a.call(0);
-            a.load_rax(data + 16);
-            a.emit(&[0x48, 0x89, 0xc6]);
-            a.imm(7, base + 256);
-            a.imm(2, 0);
-            a.call(1);
-            a.save_rax(data + 8);
-            a.load_rax(data + 16);
-            a.emit(&[0x48, 0x89, 0xc7]);
-            a.call(3);
-            a.load_rax(data + 8);
-            a.emit(&[0x48, 0x89, 0xc7]);
-            a.imm(6, data);
-            a.call(4);
-            a.end();
-            a.at(256);
-            a.begin();
-            a.imm(6, u64::MAX);
-            a.call(2);
-            a.emit(&[0x0f, 0x0b]);
-            a
-        });
-        let failure = run_machine_session_reported(
-            &s.machine,
-            &s.coordinator,
-            s.dispatcher(&services, false),
-            &s.pool,
-            &s.entry(),
-            RUN,
-        )
-        .unwrap_err();
-        assert_eq!(
-            failure.cause,
-            StartupError::Execution(Error::UnsupportedInstruction)
-        );
-        let guest = failure.execution.unwrap();
-        assert_eq!(guest.thread, s.word(8));
-        assert_ne!(guest.thread, 0);
-        assert_eq!(guest.failure.pc, GuestVa(s.base + 279));
-        assert_eq!(guest.failure.phase, Phase::Decode);
-        assert_eq!((guest.failure.steps, guest.failure.budget_used), (4, 6));
-        assert_eq!(s.word(0), 0);
-        s.done(Some(Error::UnsupportedInstruction));
+        for import in [false, true] {
+            let s = Setup::new(native, 2, services.len(), &[0; 24], |base, data, _| {
+                let mut a = Code::default();
+                a.begin();
+                a.imm(7, data + 16);
+                a.imm(6, 0);
+                a.imm(2, 0);
+                a.call(0);
+                a.load_rax(data + 16);
+                a.emit(&[0x48, 0x89, 0xc6]);
+                a.imm(7, base + 256);
+                a.imm(2, 0);
+                a.call(1);
+                a.save_rax(data + 8);
+                a.load_rax(data + 16);
+                a.emit(&[0x48, 0x89, 0xc7]);
+                a.call(3);
+                a.load_rax(data + 8);
+                a.emit(&[0x48, 0x89, 0xc7]);
+                a.imm(6, data);
+                a.call(4);
+                a.end();
+                a.at(256);
+                a.begin();
+                a.imm(6, u64::MAX);
+                a.call(2);
+                if import {
+                    a.call(5);
+                } else {
+                    a.emit(&[0x0f, 0x0b]);
+                }
+                a
+            });
+            let failure = run_machine_session_reported(
+                &s.machine,
+                &s.coordinator,
+                s.dispatcher(&services, false),
+                &s.pool,
+                &s.entry(),
+                RUN,
+            )
+            .unwrap_err();
+            let error = if import {
+                Error::UnsupportedProfile
+            } else {
+                Error::UnsupportedInstruction
+            };
+            assert_eq!(failure.cause, StartupError::Execution(error));
+            let guest = failure.execution.unwrap();
+            assert_eq!(guest.thread, s.word(8));
+            assert_ne!(guest.thread, 0);
+            assert_eq!(guest.failure.error, error);
+            if import {
+                assert_eq!(guest.failure.pc, GuestVa(u64::from(IMPORT + 5 * 16)));
+                assert_eq!(guest.failure.phase, Phase::Import);
+                assert_eq!((guest.failure.steps, guest.failure.budget_used), (6, 8));
+            } else {
+                assert_eq!(guest.failure.pc, GuestVa(s.base + 279));
+                assert_eq!(guest.failure.phase, Phase::Decode);
+                assert_eq!((guest.failure.steps, guest.failure.budget_used), (4, 6));
+            }
+            assert_eq!(s.word(0), 0);
+            s.done(Some(error));
+        }
     }
 }
 

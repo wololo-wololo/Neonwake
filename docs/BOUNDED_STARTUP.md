@@ -181,8 +181,11 @@ when the stopping call retired a step or such a call returned. Completed
 initializer *calls* are counted, because a module without calls completes
 without running anything. `entry_started` needs completed initialization, an
 entry execution failure and guest evidence for it; a host failure after
-initialization carries none. A stop inside an initializer has
-`initialization_complete: false`.
+initialization carries none. A failed import keeps the exact calling worker's
+measured import-phase evidence and the original service error, including its
+initializer identity when applicable. Other workers' cancellation records do not
+supply that evidence. Admission and scheduling failures still carry no invented
+PC. A stop inside an initializer has `initialization_complete: false`.
 
 The public JSON prints the stage, class, code, phase, flags, options and these
 counts: modules, input bytes, deferred dependency records, deferred entries,
@@ -248,3 +251,19 @@ Windows-only; other hosts report `unsupported-host`. After a deferred-import
 stop the worker rebuilds the linkage report once, while the owner is still
 open, to name the stopping row privately; that peak stays under the Job limit
 for the measured input but is an extra O(report) cost.
+
+### Host services and failed-import evidence
+
+Authored CLI fixtures call `RandomBytes` and `PosixClockGettime` through actual
+import slots, check the exact output range and wall-time bounds, and require
+clean pool/storage teardown. A rejected oversized entropy request must preserve
+entry progress. Session fixtures exercise failed imports from the root, an
+initializer and a child while the root is waiting, on both memory backends;
+standalone host timeouts must still carry no cleanup PC. The wall-anchor unit
+fixture checks monotonic independence and unrepresentable timestamps.
+
+Clock setup and entropy requests are O(1) time and space under the existing
+64-byte cap. Failed-import attribution stores one bounded identity/error pair,
+checks each existing worker exit once during cleanup (at most
+`MAX_PARTICIPANTS`), and retains at most one fixed-size execution report. It adds
+O(1) work per import and per worker exit, with O(1) extra retained space.

@@ -1645,6 +1645,13 @@ impl Dispatcher {
         coordinator.check_driver_start(&self.owner)
     }
 
+    pub(super) fn thread_tag(&self, participant: ParticipantId) -> Result<u64, Error> {
+        self.sync
+            .threads
+            .caller(participant)
+            .map(|handle| handle.raw())
+    }
+
     pub(super) fn main_thread(&mut self, participant: ParticipantId) -> Result<bool, Error> {
         self.sync.threads.main(participant)
     }

@@ -148,9 +148,10 @@ pub struct GuestFailure {
 }
 
 /// The primary session failure and, when that cause is a guest execution
-/// failure, its bounded evidence. Host admission, scheduling and service
-/// failures do not invent a guest PC. Cleanup cancellation never replaces the
-/// primary cause with a later worker stop.
+/// failure, its bounded evidence. A failed import retains the calling worker
+/// report only when its identity, closed state and import phase match. Host admission
+/// and scheduling failures do not invent a guest PC. Cleanup cancellation never
+/// replaces the primary cause with a later worker stop.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StartupFailure {
     pub cause: StartupError,
@@ -306,6 +307,7 @@ fn run_session(
         pool,
         limits,
         deadline,
+        failed_import: None,
     };
     thread::scope(|scope| {
         let cancel = CancelWorkers(coordinator);
@@ -315,14 +317,23 @@ fn run_session(
             machine,
             limits.steps_per_thread,
         );
-        let outcome = session
+        let mut outcome = session
             .start(entry, &mut workers, initializers)
             .map_err(StartupFailure::from)
             .and_then(|root| session.drive(root, &mut workers));
         // Also wakes threads blocked in a wait, import or callback. Stop before
         // joining, including on an error during worker launch or normal return.
         drop(cancel);
-        let reaped = workers.finish(&mut session.dispatcher);
+        let (reaped, import_failure) =
+            workers.finish(&mut session.dispatcher, session.failed_import);
+        if let (Err(primary), Some(caller)) = (&mut outcome, import_failure)
+            && primary.execution.is_none()
+            && primary.execution_error() == caller.execution_error()
+        {
+            // This is the worker blocked on the failed import, not an arbitrary
+            // cancellation during cleanup. Keep its initializer context too.
+            *primary = caller;
+        }
         let result = outcome.and_then(|outcome| reaped.map(|()| outcome));
         let reason = result.as_ref().err().map(StartupFailure::execution_error);
         let stopped = session.stop(reason);
@@ -350,6 +361,7 @@ struct Session<'a> {
     pool: &'a Arc<Mutex<ThreadPool>>,
     limits: RunLimits,
     deadline: Instant,
+    failed_import: Option<(u64, Error)>,
 }
 
 impl Session<'_> {
@@ -450,19 +462,29 @@ impl Session<'_> {
         self.dispatcher.waits().expire(now);
         let calls: Vec<_> = sealed.calls().collect();
         for (id, call) in calls {
-            if let Call::Import(request) = call
+            let import_thread = if matches!(call, Call::Import(_)) {
+                Some(self.dispatcher.thread_tag(id)?)
+            } else {
+                None
+            };
+            let answer = if let Call::Import(request) = call
                 && self.dispatcher.service(request.import) == Some(Service::ThreadExit)
                 && self.dispatcher.main_thread(id)?
             {
-                return Err(Error::UnsupportedProfile);
+                Err(Error::UnsupportedProfile)
+            } else {
+                self.dispatcher.answer_in_session(
+                    self.coordinator,
+                    sealed,
+                    id,
+                    call,
+                    Some(self.machine),
+                )
+            };
+            if let Err(error) = answer {
+                self.failed_import = import_thread.map(|thread| (thread, error));
+                return Err(error);
             }
-            self.dispatcher.answer_in_session(
-                self.coordinator,
-                sealed,
-                id,
-                call,
-                Some(self.machine),
-            )?;
         }
 
         self.dispatcher
@@ -534,6 +556,32 @@ struct WorkerExit {
 }
 
 impl WorkerExit {
+    fn failed_import(&self, failed: Option<(u64, Error)>) -> Option<StartupFailure> {
+        let (thread, error) = failed?;
+        let mut report = self.result.as_ref().err()?.clone();
+        let guest = report.execution.as_mut()?;
+        if self.tag != thread
+            || guest.thread != thread
+            || guest.failure.phase != crate::machine::Phase::Import
+            || guest.failure.error != Error::Closed
+        {
+            return None;
+        }
+        // Coordinator abort wakes every participant with Closed. Only this
+        // exact caller was blocked on the import that caused the abort.
+        match &mut report.cause {
+            StartupError::Execution(cause) if *cause == Error::Closed => *cause = error,
+            StartupError::Initialization(init::Error::Failed(cause))
+                if cause.error == Error::Closed =>
+            {
+                cause.error = error
+            }
+            _ => return None,
+        }
+        guest.failure.error = error;
+        Some(report)
+    }
+
     fn report(&self, dispatcher: &mut Dispatcher) -> Result<usize, Error> {
         dispatcher.exited(
             self.tag,
@@ -647,19 +695,27 @@ impl<'scope, 'env> Workers<'scope, 'env> {
         Ok(root_value)
     }
 
-    fn finish(&mut self, dispatcher: &mut Dispatcher) -> Result<(), StartupFailure> {
+    fn finish(
+        &mut self,
+        dispatcher: &mut Dispatcher,
+        failed_import: Option<(u64, Error)>,
+    ) -> (Result<(), StartupFailure>, Option<StartupFailure>) {
         let mut failure = None;
+        let mut import_failure = None;
         for (_, join) in std::mem::take(&mut self.live) {
             if join.join().is_err() {
                 failure.get_or_insert(Error::Thread.into());
             }
         }
         while let Ok(exit) = self.exits.try_recv() {
+            if let Some(caller) = exit.failed_import(failed_import) {
+                import_failure = Some(caller);
+            }
             if let Err(error) = exit.report(dispatcher) {
                 failure.get_or_insert(exit.result.err().unwrap_or_else(|| error.into()));
             }
         }
-        failure.map_or(Ok(()), Err)
+        (failure.map_or(Ok(()), Err), import_failure)
     }
 }
 

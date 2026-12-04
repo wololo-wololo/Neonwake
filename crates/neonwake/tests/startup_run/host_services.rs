@@ -70,3 +70,28 @@ fn launcher_wall_clock_is_anchored_to_host_time() {
     run("PosixClockGettime", code);
 }
 
+#[test]
+fn launcher_failed_service_preserves_executed_entry_progress() {
+    // RandomBytes deliberately refuses requests above its 64-byte ABI cap.
+    let mut code = vec![0x48, 0x83, 0xec, 80, 0x48, 0x89, 0xe7, 0xbe, 65, 0, 0, 0];
+    code.extend(call(slot()));
+    let input = Temp::new(&build(code));
+    let manifest = Temp::new(b"service RandomBytes module 0x102 library 0x7 ABCDEFGHIJK\n");
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--providers".as_ref(),
+        manifest.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    for expected in [
+        r#""reason":"unsupported-profile""#,
+        r#""phase":"import""#,
+        r#""first_instruction_reached":true"#,
+        r#""first_instruction_retired":true"#,
+        r#""entry_started":true"#,
+        r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#,
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains(r#""stop_call_steps":0"#), "{text}");
+}

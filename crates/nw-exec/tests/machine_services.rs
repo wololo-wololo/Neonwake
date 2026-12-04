@@ -765,7 +765,11 @@ fn initialized_session_runs_constructor_services_and_propagates_a_failed_call() 
                     assert!(matches!(lifecycle.state(), State::InitFailed(_)));
                 }
                 Some(Error::MissingImport) => {
-                    assert_eq!(actual, Err(StartupError::Execution(Error::MissingImport)));
+                    assert!(matches!(actual,
+                        Err(StartupError::Initialization(init::Error::Failed(failure)))
+                            if failure.error == Error::MissingImport
+                                && failure.call.target == GuestVa(s.base + 128)
+                    ));
                     assert!(matches!(lifecycle.state(), State::InitFailed(_)));
                 }
                 other => panic!("unexpected case: {other:?}"),
