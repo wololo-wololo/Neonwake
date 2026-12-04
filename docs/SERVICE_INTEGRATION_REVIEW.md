@@ -8,7 +8,7 @@ in merge ancestry:
 | --- | --- |
 | Startup, teardown and kernel services | #169, #170, #171, #179, #185 |
 | User, controller and audio services | #173, #174, #177, #178, #180, #181, #184, #197 |
-| GPU, display and command builders | #176, #182, #183, #186, #198, #199, #200, #203 |
+| GPU, display and command builders | #176, #182, #183, #186, #198, #199, #200, #203, #205, #207, #209 |
 
 ## Review corrections
 
@@ -224,3 +224,132 @@ The subsequent documentation-only commit does not alter runtime/test source;
 its newly triggered CI is separate from the acceptance recorded here. Raw local
 logs, source/binary hashes, mutation results and independent review are retained
 under ignored `local/`. No title was launched or private input used.
+
+
+## PRs #205, #207 and #209: paired and full NGG mesh draws
+
+This follow-up preserves all three author heads through merge ancestry:
+
+| PR | Author head |
+| --- | --- |
+| #205 | `968762f6bd97f40fa7ae3c0e57024fbf28039116` |
+| #207 | `c8c4357934fdc4ef3c138c6878a72dd5d2213cd7` |
+| #209 | `9442737b7e119525c795f77a62ee5203b78f5501` |
+
+The earlier umbrella `e44c6fb23a5721d806da5bf9a3e68d1963efaaf5` is also
+preserved. #207 overlaps the already integrated #203; its feature-gated test,
+fixed push-constant array and corrected test name are included without losing
+the umbrella's transactional binding, validated extent or unsafe-boundary fixes.
+
+Reviewed implementation: `80f5f2725e4b43945a636fbc0cec438e545d7862`.
+Final validated source: `79abd35bdfbe5728ee2da21224284d928988a93f`, which only
+updates the public complexity comment relative to that implementation.
+
+Review corrections:
+
+- An export with constant operands and explicit all-lane EXEC was emitted only
+  for the lower slot of Paired lowering. The authored full-wave regression has
+  a passing Native control and reproduces missing positions 32 through 63 under
+  unfixed Paired lowering. Geometry exports now execute in both slots.
+- Mesh output storage undercharged the standalone CullPrimitiveEXT location.
+  The gate now charges 16 bytes per primitive for it. An emitted shader with
+  eleven vec4 parameters passes exactly 53,248 bytes and refuses one byte below
+  either output-memory limit. Sparse parameter locations use their span for a
+  conservative component bound, while byte storage counts only occupied outputs.
+  The basis is [Vulkan mesh output](https://docs.vulkan.org/spec/latest/chapters/VK_NV_mesh_shader/mesh.html#mesh-output),
+  [shader interfaces](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-iointerfaces-locations)
+  and [Khronos CTS](https://github.com/KhronosGroup/VK-GL-CTS/blob/main/external/vulkancts/modules/vulkan/mesh_shader/vktMeshShaderPropertyTestsEXT.cpp). CPU profile boundaries do not claim a matching
+  physical device was available.
+- One guest command could append more than 256 operations and discard an
+  accepted prefix when scheduler admission rejected the expanded batch. Run
+  257 is now refused during formation, and a valid expanded command splits a
+  prefix before exhausting operation slots. The 256-run boundary still works.
+- Individually bounded draws could retain excessive cumulative launch records
+  before the scheduler checked total work. Builder and scheduler now share the
+  checked work counters; 1, 4 and 5 authored commands verify the exact split.
+- Different wave-count variants of one draw could observe different shader
+  generations. A canonical read lease now spans all variant cache lookups after
+  earlier writers publish, and ends before binding/publication. A deterministic
+  alias writer is refused while the pin exists; after release it changes actual
+  code bytes and invalidates both cached variants.
+- Unused mesh side-table records could require an unrelated device feature.
+  Capability admission now scans only the bounded operation references, with
+  checked indices and no scan of unused records.
+- Launch-record byte costs could still exceed the scheduler budget after a valid
+  prefix was queued. The builder now shares checked auxiliary/scratch accounting
+  with the scheduler and estimates canonical windows before write intent commits.
+  An oversized command refuses after publishing its prefix; individually valid
+  commands split when necessary. A following transfer is covered too. The
+  predictor counts unique bindings, so 65 references reusing one binding remain
+  valid. Canonical gaps, aliases and provisional write promotion are tested.
+
+Costs and limits:
+
+- Existing limits remain 256 operations, 64 unique bindings, 2,097,152 padded
+  vertex items and 67,108,864 raster candidates per batch. Formation checks each
+  increment before appending records and caps the run count before lowering.
+  At most four wave-count variants compile for one code generation.
+- Initialized mesh record words occupy at most 75,890,688 bytes per admitted
+  builder batch, with at most one equally bounded command being formed alongside it.
+  Vec capacity, compiler storage and allocation padding are separate; this is
+  not a measured resident-memory limit or throughput claim.
+- Byte preflight uses O(B log B + O + R) time and O(B) temporary metadata per
+  attempt, at most two attempts, for B <= 64 canonical bindings, O <= 256 prior
+  operations and R stage references. Recomputing bounded prefix costs can total
+  O(O squared) within a batch. It avoids payload copies and extra publication
+  reservations. The 1/8/64-binding oracle checks full canonical windows and
+  arithmetic; repeated-reference and actual GPU split tests cover integration.
+- Mesh chunk count selection is constant-time and record upload is linear in
+  record words. Current work limits keep normal draws below the mandatory
+  dispatch limits; artificial chunk-limit probes are not evidence of ordinary
+  multi-chunk hardware execution.
+
+Independent cross-review covered the shader corrections, Vulkan ownership and
+barriers, canonical source pin, cost estimator and transactional admission.
+All eleven compiled behavioral mutants were caught and restored byte-for-byte.
+The initial 42-lane export fixture activated absent lanes and was replaced by
+the valid full-wave control. A mutation harness encoding compile failure is
+retained but excluded from behavioral-mutation results. All failed baseline
+regressions are retained separately from passing acceptance results.
+
+Native and Paired mesh fixtures pass interpreter/output and SPIR-V validation.
+All 13 embedded SPIR-V files also validate for Vulkan 1.3.
+Actual mesh rendering uses Paired on an RTX 5090, driver 617.42, with implicit
+layers disabled and Khronos core/synchronization validation retained. Native
+wave64 mesh execution and other GPU vendors remain unverified in this review.
+No title was launched and no private input was used.
+
+The first complete debug GPU run exited with native access violation 0xc0000005
+in the existing fused-multiply-add oracle, after its unit and draw executables
+passed. An isolated run passed 140,288 triples each for wave32 and wave64, and the
+complete debug/release hardware acceptance below was run afterward. Source review
+found no changed mesh, scheduler or budget path reachable from that compute test;
+the native failure's cause remains unproven. Its failed log is retained separately
+and is not counted as a passing suite. Rerun success is not a claim that the cause
+was diagnosed or fixed.
+
+The frozen source passed formatting, check/build, Clippy with and without the
+GPU feature, synthetic replay and CLI status. The pinned Rust version and build
+settings described above apply. Optional exclusions are not counted as passes.
+
+| Check | Passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| Mesh fixtures and SPIR-V, explicitly included | 11 | 0 | 0 |
+| Windows workspace debug | 1636 | 0 | 162 |
+| Windows workspace release | 1636 | 0 | 162 |
+| Host/memory fault injection | 110 | 0 | 4 |
+| GPU services debug, explicitly included | 31 | 0 | 0 |
+| GPU services release, explicitly included | 31 | 0 | 0 |
+| Vulkan/replay debug, explicitly included | 275 | 0 | 0 |
+| Vulkan/replay release, explicitly included | 275 | 0 | 0 |
+
+The fresh 100-repetition sweep passed 1,400 tests in 300 sequential
+processes, with zero failures and zero ignored. Each repetition runs concurrent
+draw publication, the mesh execution/admission cases and submission binding/pin
+regressions. Source revision and both executable hashes remained unchanged.
+This is correctness evidence, not a performance benchmark.
+
+Both exact-source Windows/Ubuntu runs passed: [pull_request CI](https://github.com/wololo-wololo/Neonwake/actions/runs/47376669225) and [push CI](https://github.com/wololo-wololo/Neonwake/actions/runs/47376661800).
+The subsequent evidence commit changes only documentation; its newly triggered
+CI is separate. Raw logs and independent review/mutation records remain in ignored
+`local/`. Prior acceptance above is historical and not substituted for this source.

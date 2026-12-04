@@ -658,6 +658,27 @@ the stage `GraphicsLaunch::ngg` decodes, runs as mesh draws:
 4. The stage's buffers use a `MESH_SHADER_EXT | FRAGMENT_SHADER` storage
    scope (`MeshReadWrite`).
 
+Before binding a command, the builder checks its expanded operation count,
+aggregate work and logical byte cost. Run 257 refuses before record construction.
+A valid command that exceeds the remaining batch allowance publishes the accepted
+prefix and starts a fresh batch. An intrinsically oversized command refuses after
+that prefix publishes. Shared byte accounting includes canonical window holes,
+provisional write intent, stage controls, launch records and combined scratch
+extent. Repeated stage references count as one exact binding. No payload copies
+or publication reservations are made by this estimate.
+
+Each mesh draw holds one canonical shader read lease across its wave-count cache
+variants, after prior writers publish and before new bindings commit. The lease
+also blocks alias writers, so every run uses one code generation and resource plan.
+
+The byte preflight costs O(B log B + O + R) time and O(B) metadata per attempt,
+at most two attempts; B <= 64 unique bindings and O <= 256 prior operations.
+Repeated prefix scans can total O(O squared) within a batch. Those enforced
+bounds avoid another mutable cost cache. Initialized launch records per builder
+batch are bounded by 75,890,688 bytes, with one equally bounded command being
+formed alongside it; capacity rounding and compiler allocations are separate.
+See SERVICE_INTEGRATION_REVIEW.md for the exact-source checks and limits.
+
 Decision: a draw splits into runs of consecutive subgroups with the same
 wave count, instance-major, because Vulkan orders a mesh draw's primitives
 by workgroup and then primitive index, and the draws of a batch in
