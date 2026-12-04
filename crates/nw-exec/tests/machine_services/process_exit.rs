@@ -385,7 +385,7 @@ fn process_exit_constructor_registration_waits_for_normal_entry_return() {
                 InitializedEntry {
                     entry: s.entry(),
                     lifecycle: &mut lifecycle,
-                    constructor_args: [0; 6]
+                    profiles: &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2]
                 },
                 RUN,
             ),

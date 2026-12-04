@@ -201,7 +201,7 @@ fn static_tls_constructor_and_entry_share_the_same_live_thread() {
                 InitializedEntry {
                     entry: s.entry(),
                     lifecycle: &mut lifecycle,
-                    constructor_args: [0; 6]
+                    profiles: &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2]
                 },
                 RUN
             ),

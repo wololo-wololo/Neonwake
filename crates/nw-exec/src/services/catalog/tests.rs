@@ -376,6 +376,43 @@ fn singleton_service_contract(service: Service) {
 }
 
 #[test]
+fn argument_getters_are_one_family_led_by_the_count_getter() {
+    assert_eq!(family(Service::ProcessArgv), Service::ProcessArgc);
+    let count = ProviderKey {
+        module: b"module",
+        library: b"library",
+        nid: b"argument001",
+        module_version: 0x102,
+        library_version: 7,
+    };
+    let vector = ProviderKey {
+        nid: b"argument002",
+        ..count
+    };
+    let build = |spec: &[(ProviderKey<'static>, Service)]| {
+        let providers: Vec<_> = spec.iter().map(|&(k, s)| s.provider(k)).collect();
+        Catalog::new(Registry::new(&providers).unwrap(), spec, &[], 1 << 20)
+    };
+    let pair = [
+        (count, Service::ProcessArgc),
+        (vector, Service::ProcessArgv),
+    ];
+    assert!(build(&pair).is_ok());
+    // Either getter alone, or the two in different scopes, would let the
+    // count and the vector come from different providers.
+    assert!(matches!(build(&pair[..1]), Err(Error::Ownership)));
+    assert!(matches!(build(&pair[1..]), Err(Error::Ownership)));
+    let split = ProviderKey {
+        library_version: 8,
+        ..vector
+    };
+    assert!(matches!(
+        build(&[pair[0], (split, Service::ProcessArgv)]),
+        Err(Error::Ownership)
+    ));
+}
+
+#[test]
 fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
     let register = ProviderKey {
         module: b"module",

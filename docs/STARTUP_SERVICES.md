@@ -1632,6 +1632,20 @@ and killed).
   that reads errno from a fixed TCB offset needs the matrix to bind
   `ErrnoLocation` instead.
 
+### Process argument getters (#140)
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `ProcessArgc` | none | the 32-bit count at the root entry block's argc word, read on each call |
+| `ProcessArgv` | none | the root entry block's inline argv vector (block + 8) |
+
+One family, led by `ProcessArgc`. The Machine session binds the root entry's
+block address once, from the prepared frame, before the root runs. The getters
+copy nothing, so they report exactly what the entry received and any guest
+store to it since. Without an entry block, a call stops the session with
+`UnsupportedProfile`. Each call is O(1). Rationale and tests are in
+[remaining startup evidence](STARTUP_TCB_ARGUMENT_EVIDENCE.md#caller-profiles-admitted-from-private-call-site-decoding).
+
 ## Registry and clock evidence
 
 All of the following were run on Windows: formatting check, all-target Clippy

@@ -11,7 +11,8 @@ the dispatcher, registry and linkage layers.
 
 `run_machine_session` starts the prepared entry directly.
 `run_initialized_machine_session` first runs an explicit `Lifecycle` on
-the same retained thread, with caller-supplied constructor arguments. An
+the same retained thread, with one caller-supplied `CallerProfile` per module
+(a module with a planned call and no profile refuses the start, #140). An
 initializer may use the same services as the entry. A failed initialization
 keeps its typed error and prevents root entry. A dispatcher failure keeps its
 original execution error even when it wakes the worker during a constructor.

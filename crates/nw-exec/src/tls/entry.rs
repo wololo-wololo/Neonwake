@@ -90,6 +90,50 @@ impl<'a> EntryRequest<'a> {
             block: Some(block),
         }
     }
+    /// The main-CRT process entry admitted for #140: a call entry with the
+    /// argument block's address in RDI and a callable `cleanup` in RSI, other
+    /// registers 0. The block holds argc (whose low 32 bits the CRT reads)
+    /// and the inline argv vector at +8, then an empty envp and auxv. The CRT
+    /// passes main a null envp, and main stores its own `argv[0]` even when
+    /// argc is 0: the block is on the writable stack. For argc 0 that store
+    /// overwrites argv's terminator, and the empty envp's terminator at +16
+    /// still ends the vector; for argc 1 or more the terminator is untouched.
+    /// The argument getter services answer from this same block. Only
+    /// `InitializedEntry::crt` builds it, after checking that `cleanup` is
+    /// callable and that the lifecycle leaves main's DT_INIT to the CRT.
+    pub(crate) fn crt_process(target: GuestVa, argv: &'a [&'a [u8]], cleanup: GuestVa) -> Self {
+        Self {
+            target,
+            kind: EntryKind::Call,
+            args: [
+                Arg::Block,
+                Arg::Value(cleanup.0),
+                Arg::Value(0),
+                Arg::Value(0),
+                Arg::Value(0),
+                Arg::Value(0),
+            ],
+            block: Some(ArgBlock {
+                argv,
+                envp: &[],
+                auxv: &[],
+            }),
+        }
+    }
+    /// The address of this request's argument block (its argc word) in the
+    /// frame `entry` was prepared from it, `None` without a block. O(1).
+    pub(crate) fn block_address(&self, entry: &Entry) -> Option<GuestVa> {
+        self.block.as_ref()?;
+        Some(GuestVa(entry.rsp.0 + head(self.kind)))
+    }
+}
+
+/// Bytes below the argument block: the return address of a call entry.
+fn head(kind: EntryKind) -> u64 {
+    match kind {
+        EntryKind::Call => WORD,
+        EntryKind::Process => 0,
+    }
 }
 
 /// The ABI-defined initial state of an outermost guest entry: PC, argument
@@ -366,11 +410,12 @@ impl ThreadPool {
         }
         let sizes = request.block.as_ref().map(sizes).transpose()?;
         let block_bytes = sizes.as_ref().map_or(0, |s| s.block);
-        let (return_to, head) = match request.kind {
-            EntryKind::Call => (Some(RETURN_SENTINEL), WORD),
-            EntryKind::Process if sizes.is_some() => (None, 0),
+        let return_to = match request.kind {
+            EntryKind::Call => Some(RETURN_SENTINEL),
+            EntryKind::Process if sizes.is_some() => None,
             EntryKind::Process => return Err(Error::Entry),
         };
+        let head = head(request.kind);
         let length = head + block_bytes;
         if length > MAX_ENTRY_FRAME_BYTES {
             return Err(Error::Limit);
