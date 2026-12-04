@@ -11,9 +11,9 @@ mod dispatch;
 mod equeue;
 mod errno;
 pub(crate) mod files;
-pub mod input;
 #[cfg(feature = "gpu")]
 mod gpu;
+pub mod input;
 mod keys;
 pub mod manifest;
 mod marshal;

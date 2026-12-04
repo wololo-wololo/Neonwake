@@ -679,11 +679,11 @@ fn initialized_session_runs_constructor_services_and_propagates_a_failed_call() 
                 &s.coordinator,
                 s.dispatcher(&services, false),
                 &s.pool,
-                InitializedEntry {
-                    entry: s.entry(),
-                    lifecycle: &mut lifecycle,
-                    profiles: &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2],
-                },
+                InitializedEntry::authored(
+                    s.entry(),
+                    &mut lifecycle,
+                    &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2],
+                ),
                 RUN,
             );
             match failure {
@@ -777,18 +777,18 @@ mod static_tls;
 #[path = "machine_services/process_exit.rs"]
 mod process_exit;
 
+#[path = "machine_services/crt_profile.rs"]
+mod crt_profile;
 #[path = "machine_services/memory.rs"]
 mod memory_services;
 #[path = "machine_services/module_lifecycle.rs"]
 mod module_lifecycle;
-#[path = "machine_services/thread_hook.rs"]
-mod thread_hook;
-#[path = "machine_services/crt_profile.rs"]
-mod crt_profile;
 #[path = "machine_services/queued_reads.rs"]
 mod queued_reads;
+#[path = "machine_services/thread_hook.rs"]
+mod thread_hook;
 
-#[path = "machine_services/sleep_equeue.rs"]
-mod sleep_equeue;
 #[path = "machine_services/first_launch.rs"]
 mod first_launch;
+#[path = "machine_services/sleep_equeue.rs"]
+mod sleep_equeue;

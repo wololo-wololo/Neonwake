@@ -106,6 +106,11 @@ pub trait MemoryPort: Send {
     /// any. It proves mapping, range and permission; contention (Busy) is
     /// only seen by the copy.
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
+    /// Compares canonical backing intervals in the current frozen address
+    /// space. Ports without translation identity refuse, never compare VAs.
+    fn ranges_overlap(&self, _epoch: u64, _a: ByteRange, _b: ByteRange) -> Result<bool, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// One indivisible scalar transaction. The coordinator holds its mutex for
     /// the complete operation; unsupported ports reject before touching bytes.
     fn atomic(
@@ -1401,6 +1406,24 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
         state.tcb.check(address, len as u64, write)?;
         state.port.check(self.epoch, address, len, write)
     }
+    /// Whether two readable ranges alias any canonical byte in this epoch.
+    pub fn ranges_overlap(&self, a: ByteRange, b: ByteRange) -> Result<bool, Error> {
+        self.check(
+            a.start(),
+            usize::try_from(a.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        self.check(
+            b.start(),
+            usize::try_from(b.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.ranges_overlap(self.epoch, a, b)
+    }
 }
 impl<P: MemoryPort> Drop for ServiceAccess<'_, P> {
     /// A service that unwinds leaves access lent: end the session.
@@ -1945,6 +1968,25 @@ impl MemoryPort for ModelPort {
     }
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
         self.resolve(epoch, address, len, write).map(|_| ())
+    }
+    fn ranges_overlap(&self, epoch: u64, a: ByteRange, b: ByteRange) -> Result<bool, Error> {
+        self.resolve(
+            epoch,
+            a.start(),
+            usize::try_from(a.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        self.resolve(
+            epoch,
+            b.start(),
+            usize::try_from(b.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        let space = match &self.state {
+            PortState::Active { space, .. } | PortState::Sealed { space, .. } => space,
+            _ => return Err(Error::OutOfOrder),
+        };
+        Ok(space.overlaps(a, b)?)
     }
     fn claim_stack_frame(&self, epoch: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
         self.resolve(epoch, address, 16, true)?;

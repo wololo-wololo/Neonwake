@@ -116,6 +116,60 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-67-",
     b"nid-svc-68-",
     b"nid-svc-69-",
+    b"nid-svc-70-",
+    b"nid-svc-71-",
+    b"nid-svc-72-",
+    b"nid-svc-73-",
+    b"nid-svc-74-",
+    b"nid-svc-75-",
+    b"nid-svc-76-",
+    b"nid-svc-77-",
+    b"nid-svc-78-",
+    b"nid-svc-79-",
+    b"nid-svc-80-",
+    b"nid-svc-81-",
+    b"nid-svc-82-",
+    b"nid-svc-83-",
+    b"nid-svc-84-",
+    b"nid-svc-85-",
+    b"nid-svc-86-",
+    b"nid-svc-87-",
+    b"nid-svc-88-",
+    b"nid-svc-89-",
+    b"nid-svc-90-",
+    b"nid-svc-91-",
+    b"nid-svc-92-",
+    b"nid-svc-93-",
+    b"nid-svc-94-",
+    b"nid-svc-95-",
+    b"nid-svc-96-",
+    b"nid-svc-97-",
+    b"nid-svc-98-",
+    b"nid-svc-99-",
+    b"nid-svc-100-",
+    b"nid-svc-101-",
+    b"nid-svc-102-",
+    b"nid-svc-103-",
+    b"nid-svc-104-",
+    b"nid-svc-105-",
+    b"nid-svc-106-",
+    b"nid-svc-107-",
+    b"nid-svc-108-",
+    b"nid-svc-109-",
+    b"nid-svc-110-",
+    b"nid-svc-111-",
+    b"nid-svc-112-",
+    b"nid-svc-113-",
+    b"nid-svc-114-",
+    b"nid-svc-115-",
+    b"nid-svc-116-",
+    b"nid-svc-117-",
+    b"nid-svc-118-",
+    b"nid-svc-119-",
+    b"nid-svc-120-",
+    b"nid-svc-121-",
+    b"nid-svc-122-",
+    b"nid-svc-123-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -1924,7 +1978,7 @@ fn a_module_cleanup_hook_arms_only_the_main_thread() {
 fn a_module_cleanup_hook_is_refused_when_the_main_thread_cannot_be_armed() {
     let mut waits: Waits<u32> = Waits::new(Limits::DEFAULT);
     let slot = |i| ParticipantId::for_test(i);
-    for case in 0..3 {
+    for case in 0..4 {
         for kind in [
             TeardownHook::Query,
             TeardownHook::Notice,
@@ -1934,12 +1988,15 @@ fn a_module_cleanup_hook_is_refused_when_the_main_thread_cannot_be_armed() {
             threads
                 .attach(&mut waits, slot(0), GuestVa(0x80), true, false)
                 .unwrap();
-            if case < 2 {
+            if case != 2 {
                 threads
                     .attach(&mut waits, slot(1), GuestVa(0x80), true, true)
                     .unwrap();
             }
-            if case == 1 {
+            if case == 3 {
+                threads.arm(TeardownHook::Query, |_| Ok(())).unwrap();
+            }
+            if case == 1 || case == 3 {
                 assert_eq!(threads.begin_exit(slot(1), 0), Ok(Reply::Exit { value: 0 }));
             }
             let posted = |p: ParticipantId| {

@@ -340,6 +340,7 @@ impl Provider {
             executor,
             displays,
             submitted,
+            ..
         } = self;
         let after = *submitted + 1;
         let report = executor

@@ -99,8 +99,9 @@ impl<'a> EntryRequest<'a> {
     /// overwrites argv's terminator, and the empty envp's terminator at +16
     /// still ends the vector; for argc 1 or more the terminator is untouched.
     /// The argument getter services answer from this same block. Only
-    /// `InitializedEntry::crt` builds it, after checking that `cleanup` is
-    /// callable and that the lifecycle leaves main's DT_INIT to the CRT.
+    /// the initialized session builds it, after checking that `cleanup` is
+    /// callable on its Machine and the lifecycle leaves main's DT_INIT to
+    /// the CRT.
     pub(crate) fn crt_process(target: GuestVa, argv: &'a [&'a [u8]], cleanup: GuestVa) -> Self {
         Self {
             target,

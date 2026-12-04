@@ -86,6 +86,9 @@ struct TestStream(Shared);
 impl Sink for TestSink {
     fn open(&mut self, format: Format, _: u32, wake: Wake) -> Result<Box<dyn Stream>, DeviceError> {
         let mut d = self.0.lock().unwrap();
+        if d.lost {
+            return Err(DeviceError::Lost);
+        }
         d.wake = Some(wake);
         d.format = Some(format);
         drop(d);
@@ -376,6 +379,7 @@ enum Bad {
     ParamFault,
     NullSizeOut,
     Size,
+    WorkMemory(u64),
     CreateTwice,
     AttrContext,
     AttrCount,
@@ -383,9 +387,11 @@ enum Bad {
     Attr(usize),
     /// A wrong value byte for the attribute record of this index.
     AttrValue(usize),
+    UserOut(u64),
     PortContext,
     /// Flips one byte of the port parameter record.
     Port(usize),
+    PortOut(u64),
     StatePort,
     AdvanceContext,
     PushContext,
@@ -441,7 +447,11 @@ fn sequence(g: &mut Guest, bad: Bad, ticks: usize) -> Result<Answers, Error> {
     };
     assert!(size > 0 && size <= 0x10_0000, "a size the guest can map");
     let size_arg = if bad == Bad::Size { size + 1 } else { size };
-    ok(g.raw(CREATE, &[PARAM, MEMORY, size_arg, CTX])?)?;
+    let memory = match bad {
+        Bad::WorkMemory(address) => address,
+        _ => MEMORY,
+    };
+    ok(g.raw(CREATE, &[PARAM, memory, size_arg, CTX])?)?;
     if bad == Bad::CreateTwice {
         g.raw(CREATE, &[PARAM, MEMORY, size, CTX])?;
     }
@@ -468,7 +478,11 @@ fn sequence(g: &mut Guest, bad: Bad, ticks: usize) -> Result<Answers, Error> {
     };
     let count = if bad == Bad::AttrCount { 1 } else { 2 };
     ok(g.raw(ATTRS, &[attr_ctx, ATTR_RECORDS, count])?)?;
-    ok(g.raw(USER_NEW, &[0xff, USR])?)?;
+    let user_out = match bad {
+        Bad::UserOut(address) => address,
+        _ => USR,
+    };
+    ok(g.raw(USER_NEW, &[0xff, user_out])?)?;
     let user = half(g, USR);
     let mut port_param = le(&[0, 0x800, 48_000, 2, user]);
     port_param.resize(0x40, 0);
@@ -481,7 +495,11 @@ fn sequence(g: &mut Guest, bad: Bad, ticks: usize) -> Result<Answers, Error> {
     } else {
         ctx
     };
-    ok(g.raw(PORT_NEW, &[port_ctx, PORT_PARAM, PRT])?)?;
+    let port_out = match bad {
+        Bad::PortOut(address) => address,
+        _ => PRT,
+    };
+    ok(g.raw(PORT_NEW, &[port_ctx, PORT_PARAM, port_out])?)?;
     let port = u64::from(half(g, PRT));
     let mut r = vec![size as i64, ctx as i64, i64::from(user), port as i64];
     for _ in 0..ticks {
@@ -569,12 +587,21 @@ fn any_other_value_or_order_stops_the_session() {
         Bad::ParamFault,
         Bad::NullSizeOut,
         Bad::Size,
+        Bad::WorkMemory(0),
+        Bad::WorkMemory(ROM),
+        Bad::WorkMemory(BUF + BUF_LEN as u64 - 0xfff),
         Bad::CreateTwice,
         Bad::AttrContext,
         Bad::AttrCount,
         Bad::AttrValue(0),
         Bad::AttrValue(1),
+        Bad::UserOut(0),
+        Bad::UserOut(HOLE),
+        Bad::UserOut(ROM),
         Bad::PortContext,
+        Bad::PortOut(0),
+        Bad::PortOut(HOLE),
+        Bad::PortOut(ROM),
         Bad::StatePort,
         Bad::AdvanceContext,
         Bad::PushContext,
@@ -605,6 +632,45 @@ fn any_other_value_or_order_stops_the_session() {
             );
             assert_eq!(opened, late, "{bad:?}");
         }
+    }
+}
+
+#[test]
+fn context_work_memory_has_a_fixed_marshalling_bound() {
+    // The marshaller runs before checking the size argument. Its admission
+    // cost must use this fixed bound rather than the guest-provided length.
+    assert!(matches!(
+        Service::AudioCtxCreate.signature().args[1],
+        Arg::Buffer {
+            len: Len::Fixed(0x1000),
+            null: Null::Rejected,
+            write: true,
+        }
+    ));
+}
+
+#[test]
+fn a_failed_context_port_open_leaves_the_handle_unwritten() {
+    let sentinel = [0xa5; 8];
+    for backend in BACKENDS {
+        let device = Shared::default();
+        device.lock().unwrap().lost = true;
+        let mut d = audio_driver(Some(&device), 1, backend);
+        let guest = d.guests(1).pop().unwrap();
+        let worker = d.spawn(guest, move |g| {
+            put(g, PRT, &sentinel);
+            sequence(g, Bad::None, 0)
+        });
+
+        assert_eq!(d.run(1), Err(Error::UnsupportedHost));
+        assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+
+        let mut output = [0; 8];
+        d.memory.read_exact(GuestVa(PRT), &mut output).unwrap();
+        assert_eq!(output, sentinel);
+        let audio = d.dispatcher.audio.as_mut().unwrap();
+        assert_eq!(audio.context.at(Stage::User), Ok(()));
+        assert_eq!(audio.ports().open_ports(), 0);
     }
 }
 
@@ -929,6 +995,9 @@ fn per_user_and_stray_handle_calls_are_declined_and_write_nothing() {
         let r = d.solo(|g| {
             put(g, USER_OUT, &UNSET);
             put(g, SLOT_OUT, &UNSET);
+            for output in [0, HOLE, ROM] {
+                assert_eq!(g.raw(USER_NEW, &[1, output])?, err(Errno::EOPNOTSUPP));
+            }
             let port = u64::from(PORT);
             let early = [
                 g.raw(PORT_DESTROY, &[FAILED[0]])?,
@@ -955,6 +1024,11 @@ fn per_user_and_stray_handle_calls_are_declined_and_write_nothing() {
                     declined.push(g.raw(PORT_NEW, &[ctx, SLOT_PARAM, SLOT_OUT])?);
                 }
             }
+            put(g, SLOT_PARAM, &port_record(SLOT_HEAD, user));
+            for output in [0, HOLE, ROM] {
+                declined.push(g.raw(USER_NEW, &[1, output])?);
+                declined.push(g.raw(PORT_NEW, &[ctx, SLOT_PARAM, output])?);
+            }
             let outputs = [g.read(USER_OUT, 4), g.read(SLOT_OUT, 4)];
             let push = g.raw(PUSH, &[ctx, 1])?;
             Ok::<_, Error>((early, late, declined, outputs, push))
@@ -963,7 +1037,7 @@ fn per_user_and_stray_handle_calls_are_declined_and_write_nothing() {
         let (ebadf, eopnotsupp) = (err(Errno::EBADF), err(Errno::EOPNOTSUPP));
         assert_eq!(early, [ebadf, eopnotsupp, ebadf, ebadf]);
         assert_eq!(late, [ebadf; 12]);
-        assert_eq!(declined, [eopnotsupp; 8]);
+        assert_eq!(declined, [eopnotsupp; 14]);
         assert_eq!(outputs, [UNSET; 2], "a declined create writes nothing");
         assert_eq!(push, 0);
         assert_eq!(device.lock().unwrap().granules, [vec![0; GRANULE]]);

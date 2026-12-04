@@ -95,7 +95,23 @@ const MODULE_BITS: usize = 64;
 /// The set of services one scope supplies: one bit per [`Service`]
 /// discriminant. Services past `Mask::BITS` do not build (see `fits`);
 /// widening this type is then the whole change.
-type Mask = u128;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Mask([u128; 2]);
+impl Mask {
+    const BITS: u32 = 256;
+    const EMPTY: Self = Self([0; 2]);
+    const fn union(self, other: Self) -> Self {
+        Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+    }
+    #[cfg(test)]
+    fn intersection(self, other: Self) -> Self {
+        Self([self.0[0] & other.0[0], self.0[1] & other.0[1]])
+    }
+    #[cfg(test)]
+    fn count_ones(self) -> u32 {
+        self.0[0].count_ones() + self.0[1].count_ones()
+    }
+}
 /// The abstract family of `service`, named by its leader: one of its own
 /// members, by convention the first declared. A new family is one new arm
 /// naming its own leader, so there is no family number to pick and two
@@ -216,8 +232,10 @@ const _: () = assert!(
 /// service's bit) and its family's index inside `COMPLETE` (no out-of-bounds
 /// panic in `complete`).
 const fn bit_at(index: usize) -> Option<Mask> {
-    if index < TOTAL_SERVICES {
-        Some(1 << index)
+    if index < TOTAL_SERVICES && index < Mask::BITS as usize {
+        let mut words = [0; 2];
+        words[index / 128] = 1 << (index % 128);
+        Some(Mask(words))
     } else {
         None
     }
@@ -228,17 +246,17 @@ const fn bit(service: Service) -> Option<Mask> {
 /// The exact service set of each family, indexed by its leader's
 /// discriminant (other entries stay empty), built once at compile time.
 const COMPLETE: [Mask; TOTAL_SERVICES] = {
-    let mut complete = [0; TOTAL_SERVICES];
+    let mut complete = [Mask::EMPTY; TOTAL_SERVICES];
     let mut i = 0;
     while i < Service::ALL.len() {
         let s = Service::ALL[i];
-        complete[family(s) as usize] |= bit(s).expect("fits");
+        complete[family(s) as usize] = complete[family(s) as usize].union(bit(s).expect("fits"));
         i += 1;
     }
     let mut j = 0;
     while j < Service::NETWORK.len() {
         let s = Service::NETWORK[j];
-        complete[family(s) as usize] |= bit(s).expect("fits");
+        complete[family(s) as usize] = complete[family(s) as usize].union(bit(s).expect("fits"));
         j += 1;
     }
     complete
@@ -338,9 +356,11 @@ impl Catalog {
         while start < order.len() {
             let g = group(order[start]);
             let mut end = start;
-            let mut bits: Mask = 0;
+            let mut bits = Mask::EMPTY;
             while end < order.len() && group(order[end]) == g {
-                bits |= bit(handlers[order[end]].expect("checked handler")).ok_or(Error::Limit)?;
+                bits = bits.union(
+                    bit(handlers[order[end]].expect("checked handler")).ok_or(Error::Limit)?,
+                );
                 end += 1;
             }
             if bits != complete(g.0) {

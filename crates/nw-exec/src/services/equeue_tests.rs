@@ -133,6 +133,35 @@ fn flips_trigger_only_the_queues_registered_for_their_display() {
 }
 
 #[test]
+fn batched_flips_wake_waiters_and_coalesce_without_looping_over_the_count() {
+    for waiter_count in [1u32, 4, 16] {
+        let mut w = table();
+        let q = w.queue().unwrap();
+        let mut flips = Flips::default();
+        assert!(flips.add(q, 1));
+        let threads: Vec<_> = (0..waiter_count).map(|_| w.thread().unwrap()).collect();
+        for (i, &t) in threads.iter().enumerate() {
+            assert_eq!(wait(&mut w, t, Wait::Event(q), i as u32), None);
+        }
+        flips.flipped_many(1, 0, &mut w).unwrap();
+        assert!(done(&mut w).is_empty());
+        // Only waiter_count + 1 signals are needed even for this count.
+        flips.flipped_many(1, u64::MAX, &mut w).unwrap();
+        assert_eq!(
+            done(&mut w),
+            (0..waiter_count)
+                .map(|i| (i, Outcome::Signaled))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            wait(&mut w, threads[0], Wait::Event(q), 100),
+            Some(Outcome::Signaled)
+        );
+        assert_eq!(wait(&mut w, threads[0], Wait::Event(q), 101), None);
+    }
+}
+
+#[test]
 fn queue_wait_cookies_carry_their_count_and_plain_cookies_are_unchanged() {
     // Every other wait's cookie is its service index, as before.
     for service in Service::ALL {

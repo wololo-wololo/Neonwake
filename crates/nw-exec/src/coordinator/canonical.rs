@@ -222,6 +222,15 @@ impl MemoryPort for CheckedCanonicalPort {
             None => Ok(self.snapshot()?.check_access(address, len, write)?),
         }
     }
+    fn ranges_overlap(
+        &self,
+        epoch: u64,
+        a: nw_memory::ByteRange,
+        b: nw_memory::ByteRange,
+    ) -> Result<bool, Error> {
+        self.access(epoch)?;
+        Ok(self.snapshot()?.overlaps(a, b)?)
+    }
 
     fn read(&mut self, epoch: u64, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         self.check(epoch, address, out.len(), false)?;

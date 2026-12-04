@@ -98,16 +98,21 @@ first-stop host failure, enforced by
 
 ## Costs
 
-For P <= 32 open ports and B <= 64 KiB granule bytes: `open`, `close`,
-`granule_bytes`, `is_open` and both level setters are O(log P); `output` is O(log P + B), and only a port's
-first block makes a fallible B-byte allocation (the port keeps that copy
-buffer for later blocks); `progress` and `drain` are O(P) and `has_pending`
-is O(1). Retained memory is at most one granule per port
-(2 MiB at the caps) plus what the device buffers (`depth` granules).
-Every context-library call is O(1) (fixed-size records and one sequence
-stage), except port create (`open`, O(log P)) and push (`output` of a
-static 1 KiB silent granule, O(log P + B): no fill, one 1 KiB copy per
-block, and only the port's first block allocates).
+With P <= 32 open ports and B <= 64 KiB granule bytes, port lookup,
+open and close are O(log P) in the table. Output takes O(log P + B).
+A port allocates its blocked granule buffer on its first block and
+reuses it. `progress` and `drain` are O(P), and `has_pending` is O(1).
+Retained memory includes the shared scratch granule, up to one blocked
+granule per port (2 MiB at the caps), and the device's `depth` granules
+per stream.
+
+Context record sizes are fixed or capped. The work-memory check covers
+exactly 4 KiB, and port attributes copy at most 72 record bytes before
+checking the referenced values and PCM range. A named push reads 1 KiB
+into the shared scratch buffer. A push before a buffer is named uses the
+static silence granule. Both use the same O(log P + B) submission path.
+These costs exclude guest range checks, which take O(log M + K) for M
+mappings and K intervals crossed per check on the canonical service path.
 
 ## Decisions
 
@@ -172,16 +177,10 @@ Costs: `open` allocates `depth` headers and `depth x granule` bytes once
 is O(1). The completion thread does O(k) work per event for k returned
 buffers.
 
-## Limits
+If a device stops returning buffers during playback, its caller stays
+blocked until session cancellation drains it. Device-removal detection
+would need a separate notification source.
 
-- A device removed during playback stops returning buffers. The blocked
-  caller then stays blocked, because no completion is invented. Session
-  cancellation drains it. Detecting removal needs a device-notification
-  source that the waveform API does not offer.
-- The guest return values, handle encoding and error codes of the console
-  imports, the channel order of 8-channel output and whether output is
-  reached before the first screen are not established. They need private
-  target evidence and stay open in #137.
 ## Qualification against the target
 
 The private requirement matrix lists two console audio output surfaces: a
@@ -282,13 +281,11 @@ The admitted lists are exactly:
 
 Anything else stops the session (`UnsupportedProfile`): another value,
 another order, a call repeated where the sequence admits it once, a
-handle of the wrong kind, a guest fault on any record or output, and a
-push while another caller's push is blocked. A host device that cannot
-open or keep the port stops it as `UnsupportedHost` (enforced by
-`a_push_on_a_failed_device_stops_the_session` and
-`a_lost_device_under_a_push_stops_the_session`; the second pusher by
-`a_second_pusher_while_one_is_blocked_stops_the_session`). So every guest-visible answer of the family is 0,
-except the port-state answer and the three declined calls below.
+handle of the wrong kind, a guest fault on a record or output the call
+uses, and a push while another caller's push is blocked. Context calls
+stop with `UnsupportedHost` when the sink fails to open a stream or the
+stream reports a device error. The authored device tests cover both
+cases, including failure while a push is blocked.
 
 - Decision: admit the sequence with exactly the recorded values and
   refuse every other one, because each recorded value is all the
@@ -313,12 +310,17 @@ except the port-state answer and the three declined calls below.
 - Decision: the query answers `MEMORY` (4 KiB) and create requires that
   size and a writable range of it, because the size is the host's
   choice: nothing is stored there, the host keeps the context's state.
+  The marshaller always checks a fixed extent, independent of the size
+  argument.
 - Decision: handles are opaque, non-zero and 32 bits in guest memory, a
   distinct constant per kind (context, user, port), and a handle argument
   is checked in its 32 bits. A 4-byte write cannot overwrite a neighbour
   the evidence does not show the guest giving us, and a handle of one
   kind passed as another stops the session (enforced by the `*Context`
   and `StatePort` cases of `any_other_value_or_order_stops_the_session`).
+- Main port creation checks the output address, opens the device, then
+  writes the handle. An open failure leaves the output untouched. A
+  write failure closes the newly opened stream.
 - Decision: the parameter words are pinned as rate 48 kHz (the port
   record's third word), 2 channels (its fourth) and a grain of 256
   frames (the context record's fifth word), inferred from the observed
@@ -360,11 +362,8 @@ except the port-state answer and the three declined calls below.
 - Decision: the buffer is checked readable for 1 KiB when it is named,
   because a bad address should stop the session at the call that names
   it (enforced by the `Buffer` cases of
-  `any_other_port_attribute_call_stops_the_session`). The push reads it
-  through the same checked read, so memory that stopped being readable
-  would stop the session at the push rather than be read; the model
-  coordinator keeps guest mappings fixed for a session, so no test
-  revokes one.
+  `any_other_port_attribute_call_stops_the_session`). Each push checks
+  readability against the current mapping before copying.
 - Decision: the words with ids 8 and 4 are stored as given (any value)
   and never interpreted, because their meaning is not decoded; a call
   with the buffer entry alone keeps the last words (enforced by
@@ -447,9 +446,9 @@ only for a port that is not -1. Each of these answers is tolerated.
   `per_user_and_stray_handle_calls_are_declined_and_write_nothing`,
   which also checks a later admitted sequence is unaffected).
 - Decision: EOPNOTSUPP for both creates, because it is this library's
-  one established non-zero answer (port state), meaning "the host does
-  not provide this", and the evidence shows the caller testing only for
-  non-zero; a new value would add a status no caller was seen to read.
+  existing provider answer for unsupported port state, and the evidence
+  shows the caller testing only for non-zero. These declines leave their
+  output pointers unused even if they are null, unmapped, or read-only.
 - Decision: port state, port attributes and port destroy on a handle
   never issued answer EBADF at any stage, before reading their other
   arguments, and store nothing, because the title passes the -1 it
@@ -508,8 +507,9 @@ refused until a call site places them before the first frame.
 
 ## Limits
 
-- No host device exists yet; tests use an authored manual device. A host
-  `Sink` needs its own dependency review (docs/DEPENDENCIES.md).
+- Context tests use an authored sink over the Model and Host guest memory
+  backends. They do not measure context playback on the Windows host
+  device or establish when the target first reaches audio output.
 - The library status values of the port-style calls, the channel order of
   8-channel output, the context port's sample encoding, and what the
   context library's per-slot and per-user ports would play (they are

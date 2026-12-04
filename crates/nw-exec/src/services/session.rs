@@ -30,13 +30,35 @@ pub struct RunLimits {
 
 /// Initializers and root entry of a prepared process.
 pub struct InitializedEntry<'a> {
-    pub entry: EntryRequest<'a>,
-    pub lifecycle: &'a mut init::Lifecycle,
-    /// Each module's caller profile, by module position; a module with a
-    /// planned call and no profile is refused before any call runs.
-    pub profiles: &'a [Option<init::CallerProfile>],
+    entry: InitializedRoot<'a>,
+    lifecycle: &'a mut init::Lifecycle,
+    profiles: &'a [Option<init::CallerProfile>],
 }
+
+enum InitializedRoot<'a> {
+    Authored(EntryRequest<'a>),
+    Crt {
+        target: GuestVa,
+        argv: &'a [&'a [u8]],
+        cleanup: GuestVa,
+    },
+}
+
 impl<'a> InitializedEntry<'a> {
+    /// An explicitly authored entry and its module caller profiles, in module
+    /// order. An initializer without a profile is refused before any call.
+    pub fn authored(
+        entry: EntryRequest<'a>,
+        lifecycle: &'a mut init::Lifecycle,
+        profiles: &'a [Option<init::CallerProfile>],
+    ) -> Self {
+        Self {
+            entry: InitializedRoot::Authored(entry),
+            lifecycle,
+            profiles,
+        }
+    }
+
     /// The main-CRT startup (#140), the only way to build its entry: the
     /// block and registers of `EntryRequest::crt_process`, run after the
     /// loader-owned initializers. `cleanup` must be callable on `machine`,
@@ -58,7 +80,11 @@ impl<'a> InitializedEntry<'a> {
             return Err(StartupError::Initialization(init::Error::MainOwnership));
         }
         Ok(Self {
-            entry: EntryRequest::crt_process(target, argv, cleanup),
+            entry: InitializedRoot::Crt {
+                target,
+                argv,
+                cleanup,
+            },
             lifecycle,
             profiles,
         })
@@ -209,12 +235,23 @@ pub fn run_initialized_machine_session_reported(
     startup: InitializedEntry<'_>,
     limits: RunLimits,
 ) -> Result<crate::machine::Summary, StartupFailure> {
+    let entry = match startup.entry {
+        InitializedRoot::Authored(entry) => entry,
+        InitializedRoot::Crt {
+            target,
+            argv,
+            cleanup,
+        } => {
+            machine.check_cleanup(cleanup)?;
+            EntryRequest::crt_process(target, argv, cleanup)
+        }
+    };
     run_session(
         machine,
         coordinator,
         dispatcher,
         pool,
-        &startup.entry,
+        &entry,
         limits,
         Some((startup.lifecycle, startup.profiles)),
     )

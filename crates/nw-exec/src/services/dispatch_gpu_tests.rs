@@ -1321,6 +1321,104 @@ fn builders_append_their_packets_and_advance_the_cursor() {
     );
 }
 
+#[test]
+fn builders_reject_canonical_object_aliases_but_allow_adjacent_bytes() {
+    const ALIAS: u64 = 0x40_0000_0000;
+    // Beginning, cursor, callback and reserved fields overlap. Exact
+    // adjacency on either side is safe even in the same backing.
+    for (delta, overlap) in [
+        (0i64, true),
+        (0x10, true),
+        (0x20, true),
+        (0x30, true),
+        (-8, false),
+        (0x38, false),
+    ] {
+        let m = memory();
+        let mapping = m
+            .resolve(ByteRange::new(GuestVa(DATA), 4096).unwrap())
+            .unwrap();
+        let lease = m.try_lease_read(mapping).unwrap();
+        let (backing, _) = lease.backing_version().unwrap();
+        drop(lease);
+        m.map(
+            ByteRange::new(GuestVa(ALIAS), 4096).unwrap(),
+            backing,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+        let cursor = (ALIAS + (CB - DATA)).checked_add_signed(delta).unwrap();
+        let before = object(COMMANDS, cursor, cursor + 0x100, 0);
+        m.write_exact(GuestVa(CB), &before).unwrap();
+        let mut s = Session::new(&m);
+        let worker = s.spawn(|g| g.call(Service::GpuCommandEvent, &[CB, 0x2e, 0]));
+        let run = s.run(|| worker.is_finished());
+        let answer = worker.join().unwrap();
+        let mut after = [0; COMMAND_BUFFER_LEN as usize];
+        m.read_exact(GuestVa(CB), &mut after).unwrap();
+        if overlap {
+            assert_eq!(run, Err(Error::UnsupportedProfile), "delta {delta}");
+            assert_eq!(answer, Err(Error::Closed));
+            assert_eq!(before, after, "refusal must not modify aliased object");
+        } else {
+            assert_eq!(run, Ok(()));
+            assert_eq!(answer, Ok(cursor as i64));
+            assert_eq!(after, object(COMMANDS, cursor + 8, cursor + 0x100, 0));
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn built_flips_notify_each_display_and_each_parked_waiter() {
+    const EVENT: (i64, u32, u32) = (0, 0, 1);
+    const TIMEOUT: (i64, u32, u32) = (-1, Errno::ETIMEDOUT.0 as u32, 0);
+    each_device(|m, provider| {
+        let mut s = Session::with(&m, provider);
+        let setup = s.spawn(|g| {
+            let a = g.open()?;
+            let b = g.open()?;
+            let qa = g.queue()?;
+            let qb = g.queue()?;
+            assert_eq!(g.flip_event(qa, a)?, 0);
+            assert_eq!(g.flip_event(qb, b)?, 0);
+            Ok::<_, Error>((a, b, qa, qb))
+        });
+        s.run(|| setup.is_finished()).unwrap();
+        let (a, b, qa, qb) = setup.join().unwrap().unwrap();
+        let first = s.spawn(move |g| g.queue_wait(qa, false));
+        s.serve_until(|d| d.waits().waiting() == 1).unwrap();
+        let second = s.spawn(move |g| g.queue_wait(qa, false));
+        s.serve_until(|d| d.waits().waiting() == 2).unwrap();
+        let flipper = s.spawn(move |g| {
+            g.begin(COMMANDS, COMMANDS + 4096);
+            g.set_flip(a, -1, 8, 1)?;
+            g.set_flip(b, -1, 8, 2)?;
+            g.set_flip(a, -1, 8, 3)?;
+            g.set_flip(b, -1, 8, 4)?;
+            g.submit_built()
+        });
+        s.run(|| flipper.is_finished()).unwrap();
+        assert_eq!(flipper.join().unwrap(), Ok(0));
+        assert_eq!(s.dispatcher.waits().waiting(), 0, "one wake per built flip");
+        assert_eq!(first.join().unwrap(), Ok(EVENT));
+        assert_eq!(second.join().unwrap(), Ok(EVENT));
+        let polls = s.spawn(move |g| {
+            // Both a-flips were consumed; b's two flips coalesced once.
+            Ok::<_, Error>([
+                g.queue_wait(qa, true)?,
+                g.queue_wait(qb, true)?,
+                g.queue_wait(qb, true)?,
+            ])
+        });
+        s.run(|| polls.is_finished()).unwrap();
+        assert_eq!(polls.join().unwrap().unwrap(), [TIMEOUT, EVENT, TIMEOUT]);
+        s.finish();
+    });
+}
+
 /// The bounds are inclusive and the guest's own: a packet may end exactly
 /// at the chunk end less the reserved dwords, just before its object or
 /// start just after it, and padding fills exactly what the guest counts.

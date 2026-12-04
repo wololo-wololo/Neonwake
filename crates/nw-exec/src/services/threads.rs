@@ -290,7 +290,7 @@ impl Threads {
                     Err(error) => return Err(error),
                 };
             }
-            main_armed |= record.main && record.armed;
+            main_armed |= record.main && record.armed && record.exit.is_none();
         }
         if workers || main_armed {
             Ok(())

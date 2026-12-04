@@ -36,7 +36,7 @@ use super::{Signature, decode};
 use crate::Error;
 use crate::coordinator::{MemoryPort, Request, ServiceAccess};
 use nw_gpu::builder::{EVENT_DWORDS, FLIP_DWORDS, Flip, NOP_FIRST, STALL, event, nops};
-use nw_memory::GuestVa;
+use nw_memory::{ByteRange, GuestVa};
 
 /// Byte offset of the cursor in the command-buffer object, the only field
 /// a builder writes.
@@ -184,13 +184,18 @@ fn append<P: MemoryPort>(
         .checked_add(packet.len())
         .filter(|&next| cursor.is_multiple_of(4) && limit.is_some_and(|limit| next <= limit))
         .ok_or(Error::UnsupportedProfile)?;
-    // The packet must not overwrite the object that names it. Marshalling
-    // checked the object, so its end does not wrap.
-    let object_end = object.0.saturating_add(u64::from(COMMAND_BUFFER_LEN));
-    if cursor < object_end && object.0 < next {
+    // Preflight the complete output before comparing canonical identities.
+    // A distant guest VA may alias the object's beginning, cursor or callback.
+    let len = usize::try_from(packet.len()).map_err(|_| Error::UnsupportedProfile)?;
+    if checked(access.check(GuestVa(cursor), len, true))?.is_err() {
         return Err(Error::UnsupportedProfile);
     }
-    place(access, cursor, packet)?;
+    let object_range = ByteRange::new(object, u64::from(COMMAND_BUFFER_LEN))?;
+    let packet_range = ByteRange::new(GuestVa(cursor), packet.len())?;
+    if access.ranges_overlap(object_range, packet_range)? {
+        return Err(Error::UnsupportedProfile);
+    }
+    packet.write(access, cursor)?;
     // Inside the object marshalling checked writable: no wrap.
     access.write(GuestVa(object.0 + CURSOR), &next.to_le_bytes())?;
     Ok(Ok(cursor))

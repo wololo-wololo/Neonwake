@@ -1,7 +1,7 @@
 //! Queued reads over the model-port harness of `dispatch_tests`: real
 //! participant threads, a real read pool and a generated read-only tree.
 use super::*;
-use crate::services::queued::{MAX_RESOLVE, RECORD};
+use crate::services::queued::{MAX_COMMAND_BYTES, MAX_QUEUED_RECORDS, MAX_RESOLVE, RECORD};
 
 /// The guest buffer records are encoded into, and its length.
 const CMD: u64 = BUF + (1 << 20) + 0x8000;
@@ -90,6 +90,101 @@ impl Guest {
 
 fn efault() -> (i64, u64) {
     (-1, errno_word(Errno::EFAULT))
+}
+
+const COMMAND_RECORDS: usize = (MAX_COMMAND_BYTES / RECORD) as usize;
+const RESULT: u64 = LABEL + 8;
+
+fn record_snapshot(g: &mut Guest, records: usize) {
+    let id = g.id(b"small.txt");
+    g.commands();
+    g.library(
+        Service::CommandsSetBuffer,
+        &[OBJECT, BUF, MAX_COMMAND_BYTES + RECORD],
+    );
+    assert_eq!(g.read_file(id, BUF + (1 << 19), 1, 0), Ok(0));
+    for _ in 1..records {
+        g.library(Service::CommandsWriteLabel, &[OBJECT, LABEL, 7, 0]);
+    }
+}
+
+#[test]
+fn queued_snapshot_limits_refuse_before_writing_result_or_id() {
+    // Either one oversized buffer or a legal buffer after the total budget
+    // has been charged. Hold the reads so earlier snapshots stay allocated.
+    for over_buffer in [true, false] {
+        let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+        d.dispatcher.hold_reads(true);
+        let guest = d.guests(1).pop().unwrap();
+        let worker = d.spawn(guest, move |g| {
+            record_snapshot(g, COMMAND_RECORDS + usize::from(over_buffer));
+            if !over_buffer {
+                for _ in 0..MAX_QUEUED_RECORDS / COMMAND_RECORDS {
+                    g.library(Service::QueuedSubmit, &[OBJECT, 0]);
+                }
+            }
+            g.put(RESULT, &[0xa5; 8]);
+            g.call(
+                Service::QueuedSubmitResult,
+                &[OBJECT, 0, RESULT, RESULT + 4],
+            )
+        });
+        assert_eq!(d.run(1), Err(Error::Limit));
+        assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+        let mut result = [0; 8];
+        d.memory.read_exact(GuestVa(RESULT), &mut result).unwrap();
+        assert_eq!(result, [0xa5; 8]);
+    }
+}
+
+#[test]
+fn queued_snapshot_budget_is_reusable_after_completion() {
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    d.dispatcher.hold_reads(true);
+    let guest = d.guests(1).pop().unwrap();
+    let worker = d.spawn(guest, |g| {
+        record_snapshot(g, COMMAND_RECORDS);
+        let count = (MAX_QUEUED_RECORDS / COMMAND_RECORDS) as u64;
+        for id in 1..=count {
+            assert_eq!(g.submit_result(0), (0, ERRNO_SENTINEL, 0, id as u32));
+        }
+        for id in 1..=count {
+            assert_eq!(g.call(Service::QueuedWait, &[id])?, 0);
+        }
+        assert_eq!(g.submit_result(0), (0, ERRNO_SENTINEL, 0, count as u32 + 1));
+        assert_eq!(g.call(Service::QueuedWait, &[count + 1])?, 0);
+        Ok::<_, Error>(g.word32(LABEL))
+    });
+    d.run_while(|d| d.dispatcher.queued_waits() == 0).unwrap();
+    assert_eq!(
+        d.dispatcher.reads_in_flight(),
+        MAX_QUEUED_RECORDS / COMMAND_RECORDS
+    );
+    d.dispatcher.hold_reads(false);
+    d.run(1).unwrap();
+    assert_eq!(worker.join().unwrap(), Ok(7));
+    assert_eq!(d.end(), 0);
+}
+
+#[test]
+fn queued_snapshot_retains_one_allocation_with_linear_record_charge() {
+    for records in [1, 32, COMMAND_RECORDS] {
+        let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+        d.dispatcher.hold_reads(true);
+        let guest = d.guests(1).pop().unwrap();
+        let worker = d.spawn(guest, move |g| {
+            record_snapshot(g, records);
+            assert_eq!(g.submit_result(0), (0, ERRNO_SENTINEL, 0, 1));
+            g.call(Service::QueuedWait, &[1])
+        });
+        d.run_while(|d| d.dispatcher.queued_waits() == 0).unwrap();
+        assert_eq!(d.dispatcher.queued.snapshot_storage(), (1, records));
+        d.dispatcher.hold_reads(false);
+        d.run(1).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(0));
+        assert_eq!(d.dispatcher.queued.snapshot_storage(), (0, 0));
+        assert_eq!(d.end(), 0);
+    }
 }
 
 #[test]

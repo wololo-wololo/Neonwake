@@ -38,13 +38,13 @@ fn refused(text: &'static [u8]) -> (usize, Refusal) {
 
 #[test]
 fn every_service_has_one_stable_round_trip_name() {
-    let mut names: Vec<_> = Service::ALL.iter().map(|s| s.name()).collect();
-    for s in Service::ALL {
+    let mut names: Vec<_> = Service::each().map(|s| s.name()).collect();
+    for s in Service::each() {
         assert_eq!(Service::from_name(s.name().as_bytes()), Some(s));
     }
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), Service::ALL.len());
+    assert_eq!(names.len(), Service::each().count());
     assert_eq!(Service::from_name(b"fileopen"), None);
     assert_eq!(Service::from_name(b"FileOpen "), None);
 }

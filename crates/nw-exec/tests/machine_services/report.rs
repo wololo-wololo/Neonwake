@@ -52,11 +52,11 @@ fn reported_session_preserves_constructor_identity_and_completed_prefix() {
                 &s.coordinator,
                 s.dispatcher(&[], false),
                 &s.pool,
-                InitializedEntry {
-                    entry: s.entry(),
-                    lifecycle: &mut life,
-                    profiles: &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2],
-                },
+                InitializedEntry::authored(
+                    s.entry(),
+                    &mut life,
+                    &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2],
+                ),
                 RUN,
             );
             if fail {

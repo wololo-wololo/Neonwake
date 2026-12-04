@@ -42,6 +42,7 @@ impl Scope {
 pub(super) struct ProcessExit {
     pub(super) main: Option<(ParticipantId, Handle)>,
     armed: bool,
+    main_return_started: bool,
     serial: u64,
     entries: BTreeMap<u64, Entry>,
     by_dso: BTreeMap<u64, BTreeSet<u64>>,
@@ -54,6 +55,7 @@ impl ProcessExit {
         Self {
             main: None,
             armed: false,
+            main_return_started: false,
             serial: 0,
             entries: BTreeMap::new(),
             by_dso: BTreeMap::new(),
@@ -64,6 +66,12 @@ impl ProcessExit {
 
     pub(super) fn owns(&self, handle: Handle) -> bool {
         self.owner == Some(handle)
+    }
+
+    /// Main has entered its terminal callback sequence. The flag persists
+    /// after the final answer while the worker is still retiring.
+    pub(super) fn main_return_started(&self) -> bool {
+        self.main_return_started
     }
 
     pub(super) fn register<P: MemoryPort>(
@@ -128,7 +136,7 @@ impl ProcessExit {
         handle: Handle,
         value: u64,
     ) -> Result<(), Error> {
-        if self.main != Some((participant, handle)) || !self.armed {
+        if self.main != Some((participant, handle)) || !self.armed || self.main_return_started {
             return Err(Error::OutOfOrder);
         }
         self.begin(
@@ -137,7 +145,9 @@ impl ProcessExit {
             participant,
             handle,
             Scope::MainReturn(value),
-        )
+        )?;
+        self.main_return_started = true;
+        Ok(())
     }
 
     fn begin<P: MemoryPort>(

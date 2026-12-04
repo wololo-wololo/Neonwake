@@ -23,7 +23,9 @@ use super::process_exit::ProcessExit;
 use super::queued::Queued;
 use super::reads::{Owner, ReadPath, Reads};
 use super::sync::{self, Objects, Step, finished};
-use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started, TeardownHook};
+use super::threads::{
+    ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started, TeardownHook,
+};
 use super::vm::Vm;
 use super::vm_calls;
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
@@ -191,47 +193,6 @@ pub enum Service {
     MemoryTypeProtect,
     /// `(address, flags, record out, record size) -> int` (#131).
     VirtualQuery,
-    // Offline network family (#138, `network.rs`): console result codes.
-    /// `(state out) -> 0`, writing the disconnected state.
-    NetStateGet,
-    /// `(code, info out) -> not connected`; writes nothing.
-    NetInfoGet,
-    /// `(function, argument, id out) -> 0`, a connection-state callback slot.
-    NetCallbackRegister,
-    /// `(id) -> 0`.
-    NetCallbackUnregister,
-    /// `() -> 0`; no state change is ever owed offline.
-    NetCallbackCheck,
-    /// `(user, state out) -> 0`, writing the signed-out state.
-    NpStateGet,
-    /// `(user, online id out) -> signed out`; writes nothing.
-    NpOnlineIdGet,
-    /// `(user, account id out) -> signed out`; writes nothing.
-    NpAccountIdGet,
-    /// `(parameter) -> request id`.
-    NpRequestCreate,
-    /// `(request) -> 0`.
-    NpRequestDelete,
-    /// `(request, result out) -> 0` (finished) after one use.
-    NpRequestPoll,
-    /// `(request) -> 0`.
-    NpRequestAbort,
-    /// `(request, user) -> 0`; the poll reports signed out.
-    NpReachabilityCheck,
-    /// `(request, user, age out) -> 0`; the poll reports signed out.
-    NpAccountAgeGet,
-    /// `(parameter) -> request id`.
-    NpAuthRequestCreate,
-    /// `(request, parameter, code out, issuer out) -> 0`; signed out.
-    NpAuthCodeGet,
-    /// `(request, parameter, token out) -> 0`; signed out.
-    NpAuthIdTokenGet,
-    /// `(request, result out) -> 0` (finished) after one use.
-    NpAuthRequestPoll,
-    /// `(request) -> 0`.
-    NpAuthRequestAbort,
-    /// `(request) -> 0`.
-    NpAuthRequestDelete,
     /// `(hook) -> 0`: a process-wide module cleanup query hook, which takes
     /// one 32-bit argument. One non-null registration only; the runtime
     /// path that would call it is refused. See `docs/THREAD_EXIT_HOOK.md`.
@@ -407,6 +368,47 @@ pub enum Service {
     /// `(address, dwords) -> address`: writes NOPs filling exactly `dwords`
     /// dwords at `address`, with no command buffer.
     GpuCommandSetNop,
+    // Offline network family (#138, `network.rs`): console result codes.
+    /// `(state out) -> 0`, writing the disconnected state.
+    NetStateGet,
+    /// `(code, info out) -> not connected`; writes nothing.
+    NetInfoGet,
+    /// `(function, argument, id out) -> 0`, a connection-state callback slot.
+    NetCallbackRegister,
+    /// `(id) -> 0`.
+    NetCallbackUnregister,
+    /// `() -> 0`; no state change is ever owed offline.
+    NetCallbackCheck,
+    /// `(user, state out) -> 0`, writing the signed-out state.
+    NpStateGet,
+    /// `(user, online id out) -> signed out`; writes nothing.
+    NpOnlineIdGet,
+    /// `(user, account id out) -> signed out`; writes nothing.
+    NpAccountIdGet,
+    /// `(parameter) -> request id`.
+    NpRequestCreate,
+    /// `(request) -> 0`.
+    NpRequestDelete,
+    /// `(request, result out) -> 0` (finished) after one use.
+    NpRequestPoll,
+    /// `(request) -> 0`.
+    NpRequestAbort,
+    /// `(request, user) -> 0`; the poll reports signed out.
+    NpReachabilityCheck,
+    /// `(request, user, age out) -> 0`; the poll reports signed out.
+    NpAccountAgeGet,
+    /// `(parameter) -> request id`.
+    NpAuthRequestCreate,
+    /// `(request, parameter, code out, issuer out) -> 0`; signed out.
+    NpAuthCodeGet,
+    /// `(request, parameter, token out) -> 0`; signed out.
+    NpAuthIdTokenGet,
+    /// `(request, result out) -> 0` (finished) after one use.
+    NpAuthRequestPoll,
+    /// `(request) -> 0`.
+    NpAuthRequestAbort,
+    /// `(request) -> 0`.
+    NpAuthRequestDelete,
 }
 
 /// Bytes of the display buffer attribute record.
@@ -524,7 +526,7 @@ const PORT_PARAM_IN: Arg = record_in(PORT_PARAM_LEN);
 /// A context-library handle is 32 bits in guest memory.
 const AUDIO_HANDLE_OUT: Arg = out(4);
 const MEMORY_ARG: Arg = Arg::Buffer {
-    len: Len::Arg(2),
+    len: Len::Fixed(MEMORY as u32),
     null: Null::Rejected,
     write: true,
 };
@@ -825,6 +827,67 @@ impl Service {
             Self::NpAuthRequestPoll => "NpAuthRequestPoll",
             Self::NpAuthRequestAbort => "NpAuthRequestAbort",
             Self::NpAuthRequestDelete => "NpAuthRequestDelete",
+            Self::ModuleCleanupQueryHookSet => "ModuleCleanupQueryHookSet",
+            Self::ModuleCleanupNoticeHookSet => "ModuleCleanupNoticeHookSet",
+            Self::ProcessArgc => "ProcessArgc",
+            Self::ProcessArgv => "ProcessArgv",
+            Self::KernelOpen => "KernelOpen",
+            Self::KernelClose => "KernelClose",
+            Self::KernelRead => "KernelRead",
+            Self::KernelPread => "KernelPread",
+            Self::KernelLseek => "KernelLseek",
+            Self::QueuedResolve => "QueuedResolve",
+            Self::QueuedResolveEach => "QueuedResolveEach",
+            Self::QueuedStat => "QueuedStat",
+            Self::QueuedSubmit => "QueuedSubmit",
+            Self::QueuedSubmitResult => "QueuedSubmitResult",
+            Self::QueuedWait => "QueuedWait",
+            Self::CommandsCreate => "CommandsCreate",
+            Self::CommandsDestroy => "CommandsDestroy",
+            Self::CommandsReset => "CommandsReset",
+            Self::CommandsSetBuffer => "CommandsSetBuffer",
+            Self::CommandsWriteLabel => "CommandsWriteLabel",
+            Self::ReadCommandsCreate => "ReadCommandsCreate",
+            Self::ReadCommandsDestroy => "ReadCommandsDestroy",
+            Self::ReadCommandsFile => "ReadCommandsFile",
+            Self::DisplayOpen => "DisplayOpen",
+            Self::DisplayClose => "DisplayClose",
+            Self::DisplayOutputStatus => "DisplayOutputStatus",
+            Self::DisplaySetBufferAttribute => "DisplaySetBufferAttribute",
+            Self::DisplayRegisterBuffers => "DisplayRegisterBuffers",
+            Self::DisplayUnregisterBuffers => "DisplayUnregisterBuffers",
+            Self::DisplaySubmitFlip => "DisplaySubmitFlip",
+            Self::DisplayFlipStatus => "DisplayFlipStatus",
+            Self::GpuSubmitDraw => "GpuSubmitDraw",
+            Self::GpuSubmitCompute => "GpuSubmitCompute",
+            Self::GpuDebugRegister => "GpuDebugRegister",
+            Self::SleepMicros => "SleepMicros",
+            Self::EventQueueCreate => "EventQueueCreate",
+            Self::EventQueueDelete => "EventQueueDelete",
+            Self::EventQueueWait => "EventQueueWait",
+            Self::DisplayAddFlipEvent => "DisplayAddFlipEvent",
+            Self::InputInformation => "InputInformation",
+            Self::SplashHide => "SplashHide",
+            Self::AudioOutSetVolume => "AudioOutSetVolume",
+            Self::AudioOutSetSpeakerMix => "AudioOutSetSpeakerMix",
+            Self::AudioCtxInitialize => "AudioCtxInitialize",
+            Self::AudioCtxResetParam => "AudioCtxResetParam",
+            Self::AudioCtxQueryMemory => "AudioCtxQueryMemory",
+            Self::AudioCtxCreate => "AudioCtxCreate",
+            Self::AudioCtxSetAttributes => "AudioCtxSetAttributes",
+            Self::AudioCtxUserCreate => "AudioCtxUserCreate",
+            Self::AudioCtxPortCreate => "AudioCtxPortCreate",
+            Self::AudioCtxPortGetState => "AudioCtxPortGetState",
+            Self::AudioCtxPortSetAttributes => "AudioCtxPortSetAttributes",
+            Self::AudioCtxAdvance => "AudioCtxAdvance",
+            Self::AudioCtxPush => "AudioCtxPush",
+            Self::AudioCtxPortDestroy => "AudioCtxPortDestroy",
+            Self::GpuCommandFlip => "GpuCommandFlip",
+            Self::GpuCommandWaitSafe => "GpuCommandWaitSafe",
+            Self::GpuCommandEvent => "GpuCommandEvent",
+            Self::GpuCommandNop => "GpuCommandNop",
+            Self::GpuCommandStall => "GpuCommandStall",
+            Self::GpuCommandSetNop => "GpuCommandSetNop",
         }
     }
     /// The service with exactly this stable name. O(|ALL| + |NETWORK|) bounded
@@ -991,13 +1054,14 @@ impl Service {
             Self::AudioCtxInitialize => signature(&[], STATUS),
             Self::AudioCtxResetParam => signature(&[PARAM_OUT], STATUS),
             Self::AudioCtxQueryMemory => signature(&[PARAM_IN, SIZE_OUT], STATUS),
-            // The memory is the size argument's bytes, checked writable.
+            // Validate only the fixed work area, even for an invalid size.
             Self::AudioCtxCreate => {
                 signature(&[PARAM_IN, MEMORY_ARG, U64, AUDIO_HANDLE_OUT], STATUS)
             }
             Self::AudioCtxSetAttributes => signature(&[U32, ATTRS_IN, U32], STATUS),
-            Self::AudioCtxUserCreate => signature(&[I32, AUDIO_HANDLE_OUT], STATUS),
-            Self::AudioCtxPortCreate => signature(&[U32, PORT_PARAM_IN, AUDIO_HANDLE_OUT], STATUS),
+            // Only a create that issues a handle uses its output pointer.
+            Self::AudioCtxUserCreate => signature(&[I32, U64], STATUS),
+            Self::AudioCtxPortCreate => signature(&[U32, PORT_PARAM_IN, U64], STATUS),
             // The state record is not decoded, so its address is not read.
             Self::AudioCtxPortGetState => signature(&[U32, U64], STATUS),
             // The entries' length follows from the count, so their address
@@ -1700,7 +1764,8 @@ impl Dispatcher {
     pub fn has_ready(&self) -> bool {
         self.sync.waits.has_ready()
             || self.reads.has_ready()
-            || self.audio.as_ref().is_some_and(Audio::has_ready) || self.queued.has_ready()
+            || self.audio.as_ref().is_some_and(Audio::has_ready)
+            || self.queued.has_ready()
     }
     /// Removes every blocked wait and read and returns their tokens. For
     /// after `Coordinator::cancel`, `close` or `abort` only (see
@@ -1867,6 +1932,14 @@ impl Dispatcher {
         kind: TeardownHook,
         hook: GuestVa,
     ) -> Result<(), Error> {
+        if !kind.arms_workers()
+            && self
+                .process_exit
+                .as_ref()
+                .is_some_and(ProcessExit::main_return_started)
+        {
+            return Err(Error::UnsupportedProfile);
+        }
         let threads = &mut self.sync.threads;
         threads.caller(participant)?;
         if hook.0 == 0 || threads.hooks[kind as usize].is_some() {
@@ -2281,7 +2354,33 @@ impl Dispatcher {
                 }
             }
             service if service.is_gpu() => {
-                let answer = self.gpu(coordinator, sealed, service, &request)?;
+                #[cfg(feature = "gpu")]
+                let before = if service == Service::GpuSubmitDraw {
+                    Some(
+                        self.gpu
+                            .as_deref_mut()
+                            .ok_or(Error::UnsupportedProfile)?
+                            .flip_counts()?,
+                    )
+                } else {
+                    None
+                };
+                let result = self.gpu(coordinator, sealed, service, &request);
+                // Built flips use the same event source as direct flips.
+                // No guest runs in this sealed epoch; signal once per flip
+                // so multiple queued waiters are woken, not just the first.
+                #[cfg(feature = "gpu")]
+                if let Some(before) = before {
+                    let after = self.gpu.as_deref_mut().ok_or(Error::Host)?.flip_counts()?;
+                    for (i, (before, after)) in before.into_iter().zip(after).enumerate() {
+                        let flips = after.checked_sub(before).ok_or(Error::Host)?;
+                        self.flips
+                            .flipped_many(i as u32 + 1, flips, &mut self.sync.waits)?;
+                    }
+                }
+                // Accepted prefix flips remain observable even if a later
+                // command refused; only then propagate the terminal error.
+                let answer = result?;
                 // The display handle, as the provider decoded it.
                 let display = request.args[0] as u32;
                 match service {
@@ -2302,7 +2401,9 @@ impl Dispatcher {
                 self.call(access, service, &signature, &request, participant)
             })?,
         };
-        if answer.is_err() && service.refuses_errors() { return Err(Error::UnsupportedProfile); }
+        if answer.is_err() && service.refuses_errors() {
+            return Err(Error::UnsupportedProfile);
+        }
         let rax = errno::answer(coordinator, sealed, convention, answer)?;
         coordinator.respond(sealed, participant, signature.ret.reply(rax))
     }
@@ -2704,7 +2805,7 @@ impl Dispatcher {
                 .complete(coordinator, sealed, |rax| {
                     Service::AudioOutOutput.signature().ret.reply(rax)
                 })
-                .map_err(|(n, error)| (done + n, error))?,
+                .map_err(|(n, error)| (waits + n, error))?,
             None => 0,
         };
         let done = waits + audio;
@@ -2746,12 +2847,12 @@ fn joined<P: MemoryPort>(
 
 /// One synchronous context-library call (every one but the push). Each is
 /// admitted only at its stage of the sequence and with exactly its
-/// recorded values (`audio_context`), or declined with a recorded error
+/// recorded values (`audio_context`), or declined with a guest error
 /// (a non-main port record or a non-system user: EOPNOTSUPP; a port call
 /// on a handle never issued: EBADF); anything else, a guest fault
 /// included, stops the session (`UnsupportedProfile`), and a device that
-/// cannot open the port stops it as `UnsupportedHost`. O(1): every record
-/// is a fixed size.
+/// cannot open the port stops it as `UnsupportedHost`. Record sizes are
+/// bounded, and opening a port adds O(log P) for P open ports.
 fn audio_context_call<P: MemoryPort>(
     audio: &mut Audio,
     access: &mut ServiceAccess<'_, P>,
@@ -2763,6 +2864,11 @@ fn audio_context_call<P: MemoryPort>(
     let write_out = |access: &mut ServiceAccess<'_, P>, bytes: &[u8]| {
         deliver(access, args, bytes)?.map_err(|_| Error::UnsupportedProfile)?;
         Ok::<Result<u64, Errno>, Error>(Ok(0))
+    };
+    let handle_out = |access: &ServiceAccess<'_, P>, i| {
+        let address = GuestVa(int(args, i)? as u64);
+        require(address.0 != 0 && checked(access.check(address, 4, true))?.is_ok())?;
+        Ok::<_, Error>(address)
     };
     let ctx = &mut audio.context;
     // The port calls answer EBADF, before reading anything, for a handle
@@ -2843,9 +2949,10 @@ fn audio_context_call<P: MemoryPort>(
         Service::AudioCtxUserCreate if int(args, 0)? != USER_KIND => Ok(Err(Errno::EOPNOTSUPP)),
         Service::AudioCtxUserCreate => {
             ctx.at(Stage::Attributed)?;
-            let answer = write_out(access, &USER.to_le_bytes())?;
+            let out = handle_out(access, 1)?;
+            access.write(out, &USER.to_le_bytes())?;
             ctx.step(Stage::Attributed, Stage::User)?;
-            Ok(answer)
+            Ok(Ok(0))
         }
         Service::AudioCtxPortCreate => {
             let shape = context::port_param(record(1)?);
@@ -2858,15 +2965,19 @@ fn audio_context_call<P: MemoryPort>(
             }
             ctx.at(Stage::User)?;
             require(int(args, 0)? == i64::from(CONTEXT) && shape == Some(PortShape::Main))?;
-            // The handle is written before the port opens, so a refused
-            // write leaves no stream behind.
-            let answer = write_out(access, &PORT.to_le_bytes())?;
+            let out = handle_out(access, 2)?;
             let port = audio
                 .ports()
                 .open(context::format()?)
                 .map_err(|_| Error::UnsupportedHost)?;
+            // A failed device open leaves the output untouched. A failed
+            // copy after opening drops the new stream before returning.
+            if let Err(error) = access.write(out, &PORT.to_le_bytes()) {
+                audio.close(port).map_err(|_| Error::Host)?;
+                return Err(error);
+            }
             audio.context.step(Stage::User, Stage::Port(port))?;
-            Ok(answer)
+            Ok(Ok(0))
         }
         // The handle was issued (checked above), so it is the port once
         // it is the port's handle.

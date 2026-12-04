@@ -67,8 +67,26 @@ impl Flips {
     /// Triggers every queue registered for `display` once, for one accepted
     /// flip. O(k (log Q + log N + log W)) for its k queues.
     pub(super) fn flipped<T>(&self, display: u32, waits: &mut Waits<T>) -> Result<(), Error> {
+        self.flipped_many(display, 1, waits)
+    }
+
+    /// Reconciles flips accepted while all guests were parked. Each waiting
+    /// thread consumes one signal; after the first signal with no waiter,
+    /// every remaining flip coalesces into that pending event. At most W+k
+    /// signal calls for W pending waiters across this display's k queues,
+    /// regardless of the flip count; no per-flip storage is allocated.
+    pub(super) fn flipped_many<T>(
+        &self,
+        display: u32,
+        count: u64,
+        waits: &mut Waits<T>,
+    ) -> Result<(), Error> {
         for &(_, queue) in self.by_display.range(of(display)) {
-            waits.signal(queue).map_err(|_| Error::Host)?;
+            for _ in 0..count {
+                if waits.signal(queue).map_err(|_| Error::Host)? == 0 {
+                    break;
+                }
+            }
         }
         Ok(())
     }

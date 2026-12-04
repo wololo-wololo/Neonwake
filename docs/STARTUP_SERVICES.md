@@ -794,8 +794,11 @@ start at 1, one per normalized path for the session. The file stays pinned in
 Costs: a resolve is O(count (L + log F)) for paths of L bytes over F files; a
 submit is O(R + log S) for R records and S submissions, plus one range check
 per record; running a submission is O(1) per record plus its reads. Caps:
-`MAX_RESOLVE` paths per call, `MAX_COMMAND_BUFFERS` objects and
-`MAX_SUBMISSIONS` unrun submissions (`Limit` past each). The two halves are
+`MAX_RESOLVE` paths per call, `MAX_COMMAND_BUFFERS` objects,
+`MAX_SUBMISSIONS` unrun submissions, 64 KiB of command bytes staged per
+submit, and 32,768 records charged across pending submissions. Each limit
+returns `Limit` when exceeded. The record charge is released when the
+submission finishes and drops its command storage. The two halves are
 separate catalog families. Binding an import to them is still the private
 requirement matrix's decision.
 

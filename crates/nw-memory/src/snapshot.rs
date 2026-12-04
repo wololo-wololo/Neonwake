@@ -71,6 +71,68 @@ impl MappingSnapshot {
         }
         Err(Error::OutOfBounds)
     }
+
+    /// Whether two readable guest ranges share any canonical backing byte.
+    /// Checks complete coverage first, including across adjacent mappings.
+    /// O(log M) time and no allocation for two single-mapping ranges; otherwise
+    /// O(log M + S log S) time and O(S) memory for S total mapping spans.
+    /// This grants no byte ownership; the snapshot pins translation only.
+    pub fn overlaps(&self, a: ByteRange, b: ByteRange) -> Result<bool, Error> {
+        for range in [a, b] {
+            self.check_access(
+                range.start(),
+                usize::try_from(range.len()).map_err(|_| Error::Overflow)?,
+                false,
+            )?;
+        }
+        let first = |range: ByteRange| -> Result<_, Error> {
+            let info = self.mapping_at(range.start())?;
+            let within = range.start.0 - info.mapping.range.start.0;
+            Ok((
+                info.backing,
+                info.offset as u64 + within,
+                range.len() <= info.mapping.range.len() - within,
+            ))
+        };
+        let (ab, ao, ac) = first(a)?;
+        let (bb, bo, bc) = first(b)?;
+        if ac && bc {
+            return Ok(ab == bb && ao < bo + b.len() && bo < ao + a.len());
+        }
+        let mut spans = Vec::new();
+        for (side, range) in [a, b].into_iter().enumerate() {
+            let index = self
+                .entries
+                .partition_point(|e| e.mapping.range.start <= range.start)
+                - 1; // Complete coverage was checked above.
+            let end = range.start.0 + range.len();
+            for info in &self.entries[index..] {
+                let mapping = info.mapping.range;
+                if mapping.start.0 >= end {
+                    break;
+                }
+                let start = range.start.0.max(mapping.start.0);
+                let stop = end.min(mapping.start.0 + mapping.len());
+                let offset = info.offset as u64 + (start - mapping.start.0);
+                spans.try_reserve(1).map_err(|_| Error::Capacity)?;
+                spans.push((info.backing, offset, offset + (stop - start), side));
+            }
+        }
+        spans.sort_unstable_by_key(|&(backing, start, _, side)| (backing, start, side));
+        let mut backing = None;
+        let mut ends = [0; 2];
+        for (id, start, end, side) in spans {
+            if backing != Some(id) {
+                backing = Some(id);
+                ends = [0; 2];
+            }
+            if start < ends[1 - side] {
+                return Ok(true);
+            }
+            ends[side] = ends[side].max(end);
+        }
+        Ok(false)
+    }
 }
 impl Drop for MappingSnapshot {
     fn drop(&mut self) {
@@ -125,6 +187,91 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canonical_overlap_checks_alias_offsets_and_fragmented_ranges() {
+        let m = Memory::new(1024);
+        let backing = m.allocate(128).unwrap();
+        let other = m.allocate(128).unwrap();
+        let range = |at, len| ByteRange::new(GuestVa(at), len).unwrap();
+        for (at, len, id, offset) in [
+            (0x1000, 32, backing, 0),
+            (0x1020, 32, backing, 64),
+            (0x2000, 64, backing, 16),
+            (0x3000, 32, other, 0),
+            (0x4000, 8, backing, 0),
+            (0x4008, 8, backing, 0),
+            (u64::MAX - 0xff, 32, backing, 0),
+        ] {
+            m.map(range(at, len), id, offset, Protection::ReadWrite)
+                .unwrap();
+        }
+        let s = m.snapshot_mappings(7).unwrap();
+        for (a, b, expected) in [
+            (range(0x1000, 32), range(0x2000, 1), true),
+            (range(0x1000, 16), range(0x2000, 16), false),
+            (range(0x1000, 32), range(0x3000, 32), false),
+            (range(0x1000, 64), range(0x2030, 1), true),
+            (range(0x101f, 2), range(0x2010, 32), false),
+            (range(0x101f, 2), range(0x202f, 2), true),
+            (range(0x4000, 16), range(0x2000, 1), false),
+            (range(0x4000, 16), range(0x1007, 1), true),
+            (range(u64::MAX - 0xff, 32), range(0x4000, 16), true),
+        ] {
+            assert_eq!(s.overlaps(a, b), Ok(expected), "{a:?}, {b:?}");
+            assert_eq!(s.overlaps(b, a), Ok(expected), "symmetric");
+        }
+        // Even an overlapping prefix cannot hide an unmapped suffix.
+        assert_eq!(
+            s.overlaps(range(0x1000, 65), range(0x1000, 1)),
+            Err(Error::OutOfBounds)
+        );
+    }
+
+    #[test]
+    fn fragmented_overlap_matches_a_byte_identity_oracle_at_increasing_sizes() {
+        for count in [8usize, 16, 32] {
+            let m = Memory::new(4096);
+            let b = m.allocate(1024).unwrap();
+            let range = |at, len| ByteRange::new(GuestVa(at), len).unwrap();
+            // Reverse canonical order on the second VA range. Each span
+            // has a gap in canonical offsets, although its VA is adjacent.
+            for i in 0..count {
+                m.map(
+                    range(0x1000 + i as u64 * 8, 8),
+                    b,
+                    i as u64 * 16,
+                    Protection::Read,
+                )
+                .unwrap();
+                m.map(
+                    range(0x2000 + i as u64 * 8, 8),
+                    b,
+                    (count - i - 1) as u64 * 16,
+                    Protection::Read,
+                )
+                .unwrap();
+            }
+            let s = m.snapshot_mappings(count * 2).unwrap();
+            for n in [1, count / 2, count] {
+                for k in [1, count / 2, count] {
+                    // Expand independently authored byte identities, without
+                    // consulting the translation metadata or overlap helper.
+                    let left: std::collections::BTreeSet<_> =
+                        (0..n).flat_map(|i| i * 16..i * 16 + 8).collect();
+                    let right: std::collections::BTreeSet<_> = (0..k)
+                        .flat_map(|i| (count - i - 1) * 16..(count - i - 1) * 16 + 8)
+                        .collect();
+                    let expected = left.intersection(&right).next().is_some();
+                    assert_eq!(expected, n + k > count);
+                    assert_eq!(
+                        s.overlaps(range(0x1000, n as u64 * 8), range(0x2000, k as u64 * 8)),
+                        Ok(expected)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn table_is_frozen_until_last_snapshot_but_bytes_use_separate_ownership() {
         for backend in [Backend::Model, Backend::Host] {

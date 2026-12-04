@@ -392,7 +392,14 @@ fn argument_getters_are_one_family_led_by_the_count_getter() {
     };
     let build = |spec: &[(ProviderKey<'static>, Service)]| {
         let providers: Vec<_> = spec.iter().map(|&(k, s)| s.provider(k)).collect();
-        Catalog::new(Registry::new(&providers).unwrap(), spec, &[], 1 << 20)
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            spec,
+            &[],
+            &[],
+            &[],
+            1 << 20,
+        )
     };
     let pair = [
         (count, Service::ProcessArgc),
@@ -494,7 +501,10 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
     // TOTAL_SERVICES, below the width or past it: it is refused, never wrapped
     // onto another service's bit nor used as an index past COMPLETE.
     let len = TOTAL_SERVICES;
-    assert_eq!(bit_at(len - 1), Some(1 << (len - 1)));
+    assert_eq!(bit_at(127), Some(Mask([1 << 127, 0])));
+    assert_eq!(bit_at(128), Some(Mask([0, 1])));
+    assert_ne!(bit_at(0), bit_at(128));
+    assert_eq!(bit_at(len - 1), Some(Mask([0, 1 << (len - 129)])));
     assert_eq!(bit_at(len), None);
     assert_eq!(bit_at(Mask::BITS as usize), None);
     assert_eq!(bit_at(usize::MAX), None);
@@ -562,27 +572,48 @@ fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
     // The pre-#132 runtime fold, in the mask's width, is the oracle of the
     // const table: each leader's entry is exactly its family, every other
     // entry is empty, and the families partition `Service::each()`.
-    let old = |f: Service| -> Mask {
-        Service::each()
-            .filter(|s| family(*s) == f)
-            .fold(0, |bits, s| bits | (1 << s as u32))
-    };
-    let mut union: Mask = 0;
-    for f in Service::each() {
-        assert_eq!(complete(f), old(f), "family {f:?}");
-        let leader = family(f) == f;
-        assert_eq!(complete(f) != 0, leader, "only {f:?}'s leader has a set");
-        if leader {
-            assert_ne!(complete(f) & bit(f).unwrap(), 0, "{f:?} leads itself");
+    let expected = |f: Service| -> Mask {
+        let mut words = [0u128; 2];
+        for (index, service) in Service::each().enumerate() {
+            if family(service) == f {
+                // Independent split, not the bit helper or its division.
+                if index < 128 {
+                    words[0] |= 1u128 << index;
+                } else {
+                    words[1] |= 1u128 << (index - 128);
+                }
+            }
         }
-        assert_eq!(union & complete(f), 0, "families are disjoint");
-        union |= complete(f);
+        Mask(words)
+    };
+    let mut union = Mask::EMPTY;
+    for f in Service::each() {
+        assert_eq!(complete(f), expected(f), "family {f:?}");
+        let leader = family(f) == f;
+        assert_eq!(
+            complete(f) != Mask::EMPTY,
+            leader,
+            "only {f:?}'s leader has a set"
+        );
+        if leader {
+            assert_ne!(
+                complete(f).intersection(bit(f).unwrap()),
+                Mask::EMPTY,
+                "{f:?} leads itself"
+            );
+        }
+        assert_eq!(
+            union.intersection(complete(f)),
+            Mask::EMPTY,
+            "families are disjoint"
+        );
+        union = union.union(complete(f));
     }
     assert_eq!(union.count_ones() as usize, TOTAL_SERVICES);
     for s in Service::each() {
         let bit = bit(s).unwrap();
         assert_eq!(bit.count_ones(), 1);
-        assert_ne!(complete(family(s)) & bit, 0);
+        assert_ne!(complete(family(s)).intersection(bit), Mask::EMPTY);
     }
 }
 
@@ -595,7 +626,9 @@ fn teardown_hooks_form_one_family() {
         Service::ModuleCleanupQueryHookSet,
         Service::ModuleCleanupNoticeHookSet,
     ];
-    let bits = hooks.iter().fold(0, |all, s| all | bit(*s).unwrap());
+    let bits = hooks
+        .iter()
+        .fold(Mask::EMPTY, |all, s| all.union(bit(*s).unwrap()));
     assert_eq!(complete(Service::ThreadExitHookSet), bits);
 }
 

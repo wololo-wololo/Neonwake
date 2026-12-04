@@ -40,6 +40,11 @@ pub const MAX_RESOLVE: u32 = 1 << 16;
 pub const MAX_COMMAND_BUFFERS: usize = 1024;
 /// Submissions not yet run; one more is `Limit`.
 pub const MAX_SUBMISSIONS: usize = 256;
+/// One submitted snapshot stages at most the ordinary service copy budget.
+pub(super) const MAX_COMMAND_BYTES: u64 = super::MAX_COPY as u64;
+/// Total records charged to live submissions, including their consumed records
+/// while the command deque still holds its allocation.
+pub(super) const MAX_QUEUED_RECORDS: usize = 32_768;
 /// Every case without a proven answer ends the session.
 const REFUSED: Error = Error::UnsupportedProfile;
 
@@ -64,6 +69,7 @@ enum Command {
 
 struct Submission {
     commands: VecDeque<Command>,
+    records: usize,
     /// A read of it is on the read path.
     reading: bool,
     /// Calls blocked until it has run.
@@ -92,6 +98,8 @@ pub(super) struct Queued {
     last: u32,
     /// Submissions that have not run to their end.
     submissions: BTreeMap<u32, Submission>,
+    /// Sum of the live submissions' charged records.
+    records: usize,
     /// Submissions with a record to run in this epoch.
     runnable: VecDeque<u32>,
     /// Waits whose submission has run, to complete.
@@ -109,6 +117,17 @@ impl Queued {
     #[cfg(test)]
     pub(super) fn waits(&self) -> usize {
         self.submissions.values().map(|s| s.waiters.len()).sum()
+    }
+
+    /// Retained command allocations and their logical record charge.
+    #[cfg(test)]
+    pub(super) fn snapshot_storage(&self) -> (usize, usize) {
+        let allocations = self
+            .submissions
+            .values()
+            .filter(|s| s.commands.capacity() > 0)
+            .count();
+        (allocations, self.records)
     }
 
     /// The (file key, size) of read id `id`. O(1).
@@ -349,11 +368,15 @@ impl Queued {
         let Some(&buffer) = self.buffers.get(&(int(args, 0)? as u64)) else {
             return Ok(Err(Errno::EINVAL));
         };
-        if self.submissions.len() >= MAX_SUBMISSIONS {
+        if self.submissions.len() >= MAX_SUBMISSIONS || buffer.used > MAX_COMMAND_BYTES {
             return Err(Error::Limit);
         }
         let id = self.last.checked_add(1).ok_or(Error::Limit)?;
         let used = usize::try_from(buffer.used).map_err(|_| Error::Host)?;
+        let records = used / RECORD as usize;
+        if self.records + records > MAX_QUEUED_RECORDS {
+            return Err(Error::Limit);
+        }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(used).map_err(|_| Error::Limit)?;
         bytes.resize(used, 0);
@@ -365,7 +388,7 @@ impl Queued {
         }
         let mut commands = VecDeque::new();
         commands
-            .try_reserve_exact(used / RECORD as usize)
+            .try_reserve_exact(records)
             .map_err(|_| Error::Limit)?;
         for record in bytes.as_chunks::<{ RECORD as usize }>().0 {
             match self.record(access, record)? {
@@ -380,10 +403,12 @@ impl Queued {
             }
         }
         self.last = id;
+        self.records += records;
         self.submissions.insert(
             id,
             Submission {
                 commands,
+                records,
                 reading: false,
                 waiters: Vec::new(),
             },
@@ -517,6 +542,7 @@ impl Queued {
         if !submission.reading
             && let Some(done) = self.submissions.remove(&id)
         {
+            self.records -= done.records;
             self.woken.extend(done.waiters);
         }
         Ok(())
@@ -527,6 +553,7 @@ impl Queued {
     /// and command buffers stay. O(S + W).
     pub(super) fn drain(&mut self) -> Vec<WaitToken> {
         self.runnable.clear();
+        self.records = 0;
         let mut tokens: Vec<_> = self.woken.drain(..).collect();
         for submission in std::mem::take(&mut self.submissions).into_values() {
             tokens.extend(submission.waiters);

@@ -60,6 +60,24 @@ impl Gpu {
             formats: Formats::new(formats)?,
         })
     }
+
+    /// Accepted flips per open display. Submissions cannot open or close
+    /// displays, so the difference around one submission counts its flips.
+    /// The fixed provider limit keeps this O(MAX_DISPLAYS), with no allocation.
+    pub(super) fn flip_counts(&mut self) -> Result<[u64; provider::MAX_DISPLAYS], Error> {
+        let mut counts = [0; provider::MAX_DISPLAYS];
+        for (i, count) in counts.iter_mut().enumerate() {
+            let display = i as u32 + 1;
+            if self.provider.is_open(display) {
+                *count = self
+                    .provider
+                    .flip_status(display)
+                    .map_err(|_| Error::Host)?
+                    .0;
+            }
+        }
+        Ok(counts)
+    }
 }
 
 /// At most [`MAX_FORMATS`] distinct non-zero guest pixel-format words, each

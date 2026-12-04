@@ -317,6 +317,42 @@ fn cleanup_is_callable_code_never_null_data_or_an_import_slot() {
 }
 
 #[test]
+fn crt_cleanup_must_be_callable_on_the_machine_running_the_session() {
+    for native in [false, true] {
+        let s = setup(native, Companion::CLibrary, false);
+        let mut life = lifecycle(&s, MainOwner::EntryOwnsInitFini);
+        let profiles = [None, Some(CallerProfile::C_LIBRARY)];
+        let startup = InitializedEntry::crt(
+            &s.machine,
+            GuestVa(s.base),
+            &[],
+            stub(&s),
+            &mut life,
+            &profiles,
+        )
+        .unwrap();
+        let imports = [0, 1].map(|id| (GuestVa(u64::from(IMPORT + id * 16)), ImportId(id)));
+        let machine =
+            Machine::from_ranges(&s.memory, &[range(s.base, STUB as u64)], &imports).unwrap();
+        assert_eq!(
+            run_initialized_machine_session(
+                &machine,
+                &s.coordinator,
+                s.dispatcher(&GETTERS, false),
+                &s.pool,
+                startup,
+                RUN,
+            ),
+            Err(StartupError::Execution(Error::MissingFunction))
+        );
+        assert_eq!(life.state(), State::Initializing);
+        assert_eq!(s.word(COMPANION_ARGS), u64::from_le_bytes([0xa5; 8]));
+        assert_eq!(s.word(MAIN_INITS), 0);
+        s.coordinator.cancel();
+    }
+}
+
+#[test]
 fn argument_getters_without_an_entry_block_stop_the_session() {
     for native in [false, true] {
         for import in [0, 1] {
