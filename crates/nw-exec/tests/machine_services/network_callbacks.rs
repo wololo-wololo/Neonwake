@@ -11,6 +11,7 @@ const NET_CB: usize = 0x800;
 const NP_CB: usize = 0x880;
 const NESTING_CB: usize = 0x900;
 const HANDLER: usize = 0xa00;
+const LATER_HANDLER: usize = 0xb00;
 const WORKER: usize = 0x400;
 const DTOR: usize = 0x600;
 const USER: u32 = 0x51;
@@ -106,6 +107,9 @@ fn network_checks_deliver_each_owed_state_once_through_the_machine() {
 
 /// A check inside a process-exit handler delivers its event, and the
 /// callback's return goes back to the check, then the handler continues.
+/// A second handler, registered first and so run after it, logs 0x44: if
+/// the callback's return were taken as a handler's return, that handler
+/// would start inside the callback and the order would differ.
 #[test]
 fn a_check_inside_a_process_exit_handler_returns_into_the_handler() {
     let services = [
@@ -119,10 +123,12 @@ fn a_check_inside_a_process_exit_handler_returns_into_the_handler() {
         let s = Setup::new(native, 1, services.len(), &[], |base, data, _| {
             let mut code = Code::default();
             code.begin();
-            code.imm(7, base + HANDLER as u64);
-            code.imm(6, 0x55);
-            code.imm(2, DSO);
-            code.call(0); // CxaExitRegister
+            for (handler, argument) in [(LATER_HANDLER, 0x44), (HANDLER, 0x55)] {
+                code.imm(7, base + handler as u64);
+                code.imm(6, argument);
+                code.imm(2, DSO);
+                code.call(0); // CxaExitRegister
+            }
             net_register(&mut code, 2, base + NET_CB as u64, 0x77, data + 0x800);
             code.imm(7, DSO);
             code.call(1); // CxaExitFinalize
@@ -136,10 +142,13 @@ fn a_check_inside_a_process_exit_handler_returns_into_the_handler() {
             code.call(4); // NetCallbackCheck
             mark(&mut code, data, 0x66);
             code.end();
+            code.at(LATER_HANDLER);
+            record(&mut code, data);
+            code.emit(&[0xc3]);
             code
         });
         assert_eq!(s.run(s.dispatcher(&services, false), RUN), Ok(MARK));
-        assert_log(&s, &[0x55, DISCONNECTED, 0x77, 0x66, 0x88]);
+        assert_log(&s, &[0x55, DISCONNECTED, 0x77, 0x66, 0x44, 0x88]);
         s.done(None);
     }
 }
