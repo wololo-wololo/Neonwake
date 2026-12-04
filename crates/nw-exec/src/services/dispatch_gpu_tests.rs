@@ -1222,7 +1222,12 @@ fn long_padding_is_maximal_nops_then_the_rest() {
         let set = g.call(Service::GpuCommandSetNop, &[PADDING, MAX + 5])?;
         g.write(CB, &object(second, second, PADDING + PADDING_BYTES, 0));
         let nop = g.call(Service::GpuCommandNop, &[CB, MAX + 1])?;
-        Ok((set, nop, g.cursor(), g.read(PADDING, PADDING_BYTES as usize)))
+        Ok((
+            set,
+            nop,
+            g.cursor(),
+            g.read(PADDING, PADDING_BYTES as usize),
+        ))
     });
     run.unwrap();
     let (set, nop, cursor, bytes) = result.unwrap();
