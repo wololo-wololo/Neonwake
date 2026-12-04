@@ -109,6 +109,8 @@ fn program(arena: u64, data: u64, setup: impl FnOnce(&mut Code), call: Case) -> 
     code
 }
 type Case = fn(u64, u64, &mut Code);
+/// Guest code that runs before the call under test.
+type Prelude = fn(u64, u64, &mut Code);
 
 /// Initial data: a mapping name at 0x300.
 fn named() -> Vec<u8> {
@@ -132,7 +134,7 @@ fn prepare(s: &Setup, pages: u64) -> (Vm, BackingId, Mapping) {
     let (at, change) = vm
         .plan_place(Some(s.arena()), area, VM_PAGE, false)
         .unwrap();
-    s.owner_edit(|memory| Ok(vm.apply(memory, change)?.unwrap()));
+    s.owner_edit(|memory| vm.apply(memory, change)?.map_err(|_| Error::Host));
     let backing = vm.allocations().next().unwrap().1.backing;
     (vm, backing, s.mapping_at(at))
 }
@@ -629,7 +631,7 @@ fn protect_across_a_reservation_stops_with_nothing_changed() {
 /// either call remains.
 #[test]
 fn released_and_reserved_ranges_cannot_be_taken_twice() {
-    let cases: [(&str, fn(u64, u64, &mut Code), Case); 2] = [
+    let cases: [(&str, Prelude, Case); 2] = [
         (
             "typed map of a released range",
             |_, data, code| {
@@ -953,20 +955,24 @@ fn capacity_refusals_stop_with_nothing_changed() {
     // pages free their backing only when none of it stays mapped.
     const BUDGET: u64 = 0x4_0000;
     assert_eq!(config(0).flexible_size, BUDGET);
-    let cases: [(&str, Error, u64, fn(u64, &mut Code)); 2] = [
-        ("BUDGET", Error::UnsupportedProfile, BUDGET, |data, code| {
-            code.service(
-                Service::FlexibleMap,
-                &[data + 8, BUDGET, 3, 0],
-                data + 0x110,
-            );
-        }),
+    let cases: [(&str, Error, u64, Prelude); 2] = [
+        (
+            "budget",
+            Error::UnsupportedProfile,
+            BUDGET,
+            |_, data, code| {
+                code.service(
+                    Service::FlexibleMap,
+                    &[data + 8, BUDGET, 3, 0],
+                    data + 0x110,
+                );
+            },
+        ),
         (
             "held backings",
             Error::Limit,
             BUDGET + BUDGET - VM_PAGE,
-            |data, code| {
-                let arena = code_arena(data);
+            |arena, data, code| {
                 code.service(
                     Service::FlexibleMap,
                     &[data + 8, BUDGET, 3, 0],
@@ -995,7 +1001,7 @@ fn capacity_refusals_stop_with_nothing_changed() {
             program(
                 base + ARENA_OFFSET,
                 data,
-                |code| setup(data, code),
+                |code| setup(base + ARENA_OFFSET, data, code),
                 |_, data, c| {
                     c.service(
                         Service::FlexibleMap,
@@ -1015,11 +1021,6 @@ fn capacity_refusals_stop_with_nothing_changed() {
         let after = s.state();
         s.stopped(result, error, &after);
     }
-}
-
-/// The arena of the setup whose data page is at `data`.
-fn code_arena(data: u64) -> u64 {
-    data - PAGE + ARENA_OFFSET
 }
 
 /// Releasing an allocation that another owner still maps outside the arena
