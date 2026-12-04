@@ -5,7 +5,7 @@
 use super::{MAX_MODULES, PROVIDERS, Reason, SERVICE_BASE, plan_inputs, providers, read_inputs};
 use nw_exec::{
     Error as ExecError,
-    init::{InitCaps, InitModule, MainOwner, Ownership, State},
+    init::{InitCaps, InitModule, MainOwner, Ownership, State, crt_owned_shared_preinit},
     linking::{StaticTls, TlsProfile},
     machine::Phase,
     services::{
@@ -19,7 +19,7 @@ use nw_host::worker::{ExitObservation, Limits, OutputState, Stop, run_worker_wit
 use nw_kernel::{GuestClock, Kernel};
 use nw_loader::container::{
     linkage::{DeclarationKind, LinkageReport, Outcome},
-    sparse::{LAYOUT_PAGE, Role, SparseProcessPlan, linked::services::Layout},
+    sparse::{LAYOUT_PAGE, SparseProcessPlan, linked::services::Layout},
 };
 use nw_memory::{ByteRange, GuestVa};
 use std::{
@@ -48,7 +48,6 @@ const BUDGET: &str = "--budget";
 const EVIDENCE: &str = "--evidence";
 const COMPANION_PREINIT: &str = "--companion-preinit";
 /// gABI `DT_PREINIT_ARRAY`.
-const PREINIT_TAG: u64 = 32;
 /// The loader's deferred-entry cap (`binding::MAX_DEFERRED`).
 const MAX_DEFERRED_ENTRIES: u64 = nw_loader::container::binding::MAX_DEFERRED as u64;
 /// Never-mapped deferred-stop region, inside the first 4 GiB slot that holds
@@ -162,7 +161,8 @@ const INITIALIZED: u8 = 1 << 4;
 const ENTRY_STARTED: u8 = 1 << 5;
 const POOL_CLEANUP: u8 = 1 << 6;
 const STORAGE_CLEANUP: u8 = 1 << 7;
-/// Option byte: shared preinit arrays delegated to their module's DT_INIT.
+/// Option byte: shared preinit arrays delegated to their module's DT_INIT,
+/// the researched default (docs/PREINIT_OWNERSHIP.md).
 const DELEGATE_PREINIT: u8 = 1;
 
 /// The worker's single stdout record. Codes are static ASCII labels. Counts:
@@ -373,7 +373,9 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
     let mut options = Options {
         manifest: None,
         main: MainOwner::EntryOwnsInitFini,
-        delegate: false,
+        // Shared preinit arrays belong to their module's DT_INIT by default
+        // (docs/PREINIT_OWNERSHIP.md); `reject` is the strict library policy.
+        delegate: true,
         budget: DEFAULT_BUDGET,
         evidence: None,
         inputs: &[],
@@ -898,50 +900,34 @@ fn run_owned(
     needed: &[Vec<usize>],
     record: &mut Record,
 ) -> Result<(), (Stage, String)> {
-    // With delegation selected, every shared module with a nonempty preinit
-    // array hands it to its own DT_INIT (docs/COMPANION_STARTUP.md); the
-    // lifecycle still refuses a missing DT_INIT. Otherwise such an array
-    // refuses, as by default.
-    let shared: Vec<usize> = if delegate {
-        owner
-            .image()
-            .plan()
-            .modules()
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| {
-                m.layout().placement().role == Role::Shared
-                    && m.metadata()
-                        .initialization()
-                        .iter()
-                        .any(|r| r.tag == PREINIT_TAG && !r.values.is_empty())
-            })
-            .map(|(i, _)| i)
-            .collect()
+    // By default every shared module with a nonempty preinit array hands it
+    // to its own DT_INIT (docs/PREINIT_OWNERSHIP.md). The lifecycle refuses a
+    // missing DT_INIT, and the run fails an owner that does not read every
+    // slot. `reject` keeps the strict refusal.
+    let plan = owner.image().plan();
+    let modules: Vec<_> = plan
+        .modules()
+        .iter()
+        .zip(needed)
+        .map(|(m, needed)| InitModule {
+            placement: m.layout().placement(),
+            needed,
+            records: m.metadata().initialization(),
+        })
+        .collect();
+    let shared = if delegate {
+        crt_owned_shared_preinit(&modules)
     } else {
         Vec::new()
     };
-    let lifecycle = {
-        let plan = owner.image().plan();
-        let modules: Vec<_> = plan
-            .modules()
-            .iter()
-            .zip(needed)
-            .map(|(m, needed)| InitModule {
-                placement: m.layout().placement(),
-                needed,
-                records: m.metadata().initialization(),
-            })
-            .collect();
-        owner.lifecycle(
-            &modules,
-            InitCaps::MAX,
-            Ownership {
-                main,
-                shared_preinit: &shared,
-            },
-        )
-    };
+    let lifecycle = owner.lifecycle(
+        &modules,
+        InitCaps::MAX,
+        Ownership {
+            main,
+            shared_preinit: &shared,
+        },
+    );
     let mut lifecycle = lifecycle.map_err(|e| {
         record.private[2] = init_module(&e).map_or(NONE, |m| m as u64);
         (Stage::Lifecycle, e.code().to_owned())
@@ -1277,6 +1263,10 @@ mod tests {
             args(&["--deferred-stops", "--budget", "5", "--budget", "6", "a"]),
             args(&["--deferred-stops", "--unknown", "v", "a"]),
             args(&["--deferred-stops", "--companion-preinit", "yes", "a"]),
+            // No loader-run or ignore policy exists for a shared array.
+            args(&["--deferred-stops", "--companion-preinit", "loader", "a"]),
+            args(&["--deferred-stops", "--companion-preinit", "ignore", "a"]),
+            args(&["--deferred-stops", "--companion-preinit", "", "a"]),
             args(&["--deferred-stops", "a", "--budget", "5"]),
             args(&["--deferred-stops", "--evidence"]),
         ] {
@@ -1304,7 +1294,9 @@ mod tests {
         let defaults = args(&["--deferred-stops", "main", "c1", "c2"]);
         let options = parse(&defaults).unwrap();
         assert_eq!(options.inputs.len(), 3);
-        assert!(!options.delegate);
+        assert!(options.delegate);
+        let strict = args(&["--deferred-stops", "--companion-preinit", "reject", "main"]);
+        assert!(!parse(&strict).unwrap().delegate);
         assert_eq!(options.main, MainOwner::EntryOwnsInitFini);
         assert_eq!(options.budget, DEFAULT_BUDGET);
         assert!(options.manifest.is_none() && options.evidence.is_none());
