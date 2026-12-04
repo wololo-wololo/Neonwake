@@ -831,3 +831,30 @@ fn invalid_declarations_refuse_before_storage() {
         Error::Services(SError::Limit)
     );
 }
+
+#[test]
+fn region_overlapping_the_deferred_stop_region_refuses() {
+    // A bound object (GLOB_DAT) and a missing function (JUMP_SLOT) that
+    // takes one never-mapped deferred entry.
+    let mut spec = importer(1, vec![(6, 1), (7, 2)]);
+    let mut function = Sym::import();
+    function.name = b"BCDEFGHIJKL#B#C".to_vec();
+    spec.symbols.push(function);
+    let input = vec![bytes(&spec, Role::Main)];
+    let stops = BASE + 4 * LAYOUT_PAGE;
+    for (objects, ok) in [(stops, false), (stops + LAYOUT_PAGE, true)] {
+        let layout = Layout::with_deferred_stops(GuestVa(16), &[], GuestVa(stops))
+            .unwrap()
+            .with_objects(GuestVa(objects))
+            .unwrap();
+        match link(&input, Backend::Model, Objs::guard(), layout) {
+            Ok(image) if ok => {
+                assert!(image.deferred_range().is_some());
+                assert!(image.object_storage().is_some());
+                image.close().unwrap();
+            }
+            Err(e) if !ok => assert_eq!(e.cause, Error::Services(SError::Layout)),
+            other => panic!("objects at {objects:#x}: {:?}", other.map(|_| ())),
+        }
+    }
+}
