@@ -21,6 +21,7 @@ pub mod modules;
 pub mod network;
 mod preflight;
 mod process_exit;
+mod pthread;
 mod queued;
 mod reads;
 pub mod save_data;

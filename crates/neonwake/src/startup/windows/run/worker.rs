@@ -5,7 +5,8 @@ use super::record::{
 };
 use super::{
     BUDGET_DEFAULT_MAX, GUARD_BYTES, HEADROOM, OBJECT_BASE, POOL_BASE, POOL_RESERVED, POOL_SLOTS,
-    PROGRAM, QUIESCENCE, RUN_TIMEOUT, STACK_BYTES, STOP_BASE, WORKER_MEMORY,
+    PROGRAM, QUIESCENCE, RUN_TIMEOUT, RUNTIME_BASE, STACK_BYTES, STOP_BASE, VM_BASE,
+    VM_DIRECT_BYTES, VM_FLEXIBLE_BYTES, VM_RESERVED, WORKER_MEMORY,
 };
 use crate::startup::windows::{
     MAX_MODULES, PROVIDERS, Reason, SERVICE_BASE, plan_inputs, providers, read_inputs,
@@ -16,8 +17,10 @@ use nw_exec::{
     linking::{StaticTls, TlsProfile},
     machine::Phase,
     services::{
-        InitializedEntry, ReadLimits, Registry, RunLimits, StartupError, StartupFailure,
-        catalog::Catalog, waits,
+        InitializedEntry, ReadLimits, Registry, RunLimits, Service, StartupError, StartupFailure,
+        catalog::Catalog,
+        vm::{Vm, VmConfig},
+        waits,
     },
     startup::{self, AdmissionError, CleanupError, Profile, SessionError, StartupOwner},
     tls::{ArgBlock, EntryRequest, PoolConfig, TlsCaps, TlsLayout},
@@ -250,9 +253,21 @@ fn execute(
     let layout = match ByteRange::new(GuestVa(POOL_BASE), POOL_RESERVED)
         .ok()
         .and_then(|pool| {
-            Layout::with_deferred_stops(GuestVa(SERVICE_BASE), &[pool], GuestVa(STOP_BASE))
-                .and_then(|layout| layout.with_objects(GuestVa(OBJECT_BASE)))
-                .ok()
+            Layout::with_deferred_stops(
+                GuestVa(SERVICE_BASE),
+                &[
+                    pool,
+                    ByteRange::new(GuestVa(VM_BASE), VM_RESERVED).ok()?,
+                    ByteRange::new(
+                        GuestVa(RUNTIME_BASE),
+                        nw_loader::container::sparse::LAYOUT_PAGE,
+                    )
+                    .ok()?,
+                ],
+                GuestVa(STOP_BASE),
+            )
+            .and_then(|layout| layout.with_objects(GuestVa(OBJECT_BASE)))
+            .ok()
         }) {
         Some(layout) => layout,
         None => return record.refuse(Stage::Link, "services-refused"),
@@ -359,6 +374,21 @@ fn run_owned(
     let (module, offset) = locate(owner.image().plan(), first);
     record.private[0] = module;
     record.private[1] = offset;
+    if owner.services().contains(&Service::HeapTraceInfo) {
+        owner
+            .prepare_heap_trace(GuestVa(RUNTIME_BASE))
+            .map_err(|e| (Stage::Dispatcher, e.code().to_owned()))?;
+    }
+    let vm = Vm::new(
+        owner.memory().clone(),
+        VmConfig {
+            direct_size: VM_DIRECT_BYTES,
+            flexible_size: VM_FLEXIBLE_BYTES,
+            arena: GuestVa(VM_BASE),
+            arena_len: VM_RESERVED,
+        },
+    )
+    .map_err(|error| (Stage::Dispatcher, ExecError::from(error).code().to_owned()))?;
     let kernel = Kernel::new(false);
     let dispatcher = owner
         .dispatcher(
@@ -383,7 +413,8 @@ fn run_owned(
                     SessionError::Dispatch(e) => e.code().to_owned(),
                 },
             )
-        })?;
+        })?
+        .with_memory(vm);
     let argv: [&[u8]; 1] = [PROGRAM.as_bytes()];
     let entry = EntryRequest::freebsd_amd64_process(
         owner.entry(),

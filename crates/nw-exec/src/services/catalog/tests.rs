@@ -753,3 +753,8 @@ fn each_module_lifecycle_service_is_a_family_of_its_own() {
         assert_eq!(complete(s), bit(s).unwrap(), "{s:?}");
     }
 }
+
+#[test]
+fn thread_identity_query_is_a_complete_explicit_family() {
+    singleton_service_contract(Service::ThreadSelf);
+}

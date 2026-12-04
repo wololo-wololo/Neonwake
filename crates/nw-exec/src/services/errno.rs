@@ -26,6 +26,8 @@ pub(crate) enum Bridge {
 /// it while it is blocked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Convention {
+    /// POSIX pthread calls return the error itself without writing errno.
+    Positive,
     /// The negated code ([`Errno::ret`]).
     Negated,
     /// `-1`, with the code written to this errno word ([`Bridge::Posix`]).
@@ -49,6 +51,7 @@ pub(super) fn answer<P: MemoryPort>(
         Err(errno) => errno,
     };
     match convention {
+        Convention::Positive => Ok(errno.0 as u64),
         Convention::Negated => Ok(errno.ret()),
         Convention::Posix(at) => coordinator.service(sealed, |access| posix(access, at, errno)),
         Convention::Status => errno.status().ok_or(Error::UnsupportedProfile),

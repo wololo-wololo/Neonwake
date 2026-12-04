@@ -1367,6 +1367,15 @@ pub struct ServiceAccess<'a, P: MemoryPort> {
 /// partial result, so it ends the session with [`Error::Host`] (the copy's
 /// own error is still returned to the service).
 impl<P: MemoryPort> ServiceAccess<'_, P> {
+    /// Validates canonical-storage identity while the service epoch is sealed.
+    pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.check_memory(memory)
+    }
+
     pub fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         let mut state = self.inner.lock();
         if state.phase != Phase::Service {

@@ -136,6 +136,14 @@ pub struct Completion {
     pub cookie: u64,
 }
 
+/// Lock behavior selected by the pthread adapter; authored mutexes stay error-checking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutexKind {
+    ErrorChecking,
+    Recursive,
+    Normal,
+}
+
 enum Object {
     Event {
         reset: Reset,
@@ -144,6 +152,8 @@ enum Object {
     Mutex {
         owner: Option<Handle>,
         abandoned: bool,
+        kind: MutexKind,
+        depth: u32,
     },
     Thread {
         exit: Option<u64>,
@@ -210,9 +220,14 @@ impl<T> Waits<T> {
         self.insert(Object::Event { reset, signaled })
     }
     pub fn mutex(&mut self) -> Result<Handle, WaitError> {
+        self.mutex_with_kind(MutexKind::ErrorChecking)
+    }
+    pub(crate) fn mutex_with_kind(&mut self, kind: MutexKind) -> Result<Handle, WaitError> {
         self.insert(Object::Mutex {
             owner: None,
             abandoned: false,
+            kind,
+            depth: 0,
         })
     }
     /// An event queue with no pending event. O(log N).
@@ -295,13 +310,20 @@ impl<T> Waits<T> {
         if *owner != Some(caller) {
             return Err(WaitError::NotOwner);
         }
+        if let Object::Mutex { depth, .. } = self.entry(mutex)?
+            && *depth > 1
+        {
+            *depth -= 1;
+            return Ok(false);
+        }
         self.owned.remove(&(caller, mutex));
         let next = self.first(mutex).map(|id| (id, self.waiters[&id].thread));
         if let Some((_, thread)) = next {
             self.owned.insert((thread, mutex));
         }
-        if let Object::Mutex { owner, .. } = &mut *self.entry(mutex)? {
+        if let Object::Mutex { owner, depth, .. } = &mut *self.entry(mutex)? {
             *owner = next.map(|(_, thread)| thread);
+            *depth = u32::from(next.is_some());
         }
         if let Some((id, _)) = next {
             self.wake(id, Outcome::Acquired);
@@ -327,9 +349,16 @@ impl<T> Waits<T> {
             .next()
         {
             self.owned.remove(&(thread, mutex));
-            if let Some(Object::Mutex { owner, abandoned }) = self.objects.get_mut(&mutex) {
+            if let Some(Object::Mutex {
+                owner,
+                abandoned,
+                depth,
+                ..
+            }) = self.objects.get_mut(&mutex)
+            {
                 *owner = None;
                 *abandoned = true;
+                *depth = 0;
             }
             woken += self.wake_all(mutex, Outcome::Abandoned);
         }
@@ -472,11 +501,27 @@ impl<T> Waits<T> {
                     abandoned: true, ..
                 },
             ) => Ok(Some(Outcome::Abandoned)),
-            (Wait::Lock(_), Object::Mutex { owner, .. }) => match *owner {
-                Some(owner) if owner == caller => Err(WaitError::Deadlock),
+            (
+                Wait::Lock(_),
+                Object::Mutex {
+                    owner, kind, depth, ..
+                },
+            ) => match *owner {
+                Some(owner) if owner == caller => match kind {
+                    MutexKind::Recursive => {
+                        if *depth == i32::MAX as u32 {
+                            return Err(WaitError::Limit);
+                        }
+                        *depth += 1;
+                        Ok(Some(Outcome::Acquired))
+                    }
+                    MutexKind::Normal => Ok(None),
+                    MutexKind::ErrorChecking => Err(WaitError::Deadlock),
+                },
                 Some(_) => Ok(None),
                 None => {
                     *owner = Some(caller);
+                    *depth = 1;
                     self.owned.insert((caller, target));
                     Ok(Some(Outcome::Acquired))
                 }

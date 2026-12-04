@@ -1342,3 +1342,46 @@ fn replacing_a_parameter_mapping_invalidates_its_envelope_in_both_epochs() {
     assert_eq!(during_result, Err(Error::StaleCapability));
     assert_eq!((before, during), (guard, guard));
 }
+
+#[test]
+fn heap_trace_preparation_requires_its_own_reservation_and_precedes_the_epoch() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let base = GuestVa(POOL + RESERVED);
+    let runtime = ByteRange::new(base, LAYOUT_PAGE).unwrap();
+    for (reserved, frozen) in [(false, false), (true, false), (true, true)] {
+        let mut regions = vec![reservation()];
+        if reserved {
+            regions.push(runtime);
+        }
+        let image = fixture.link(1 << 20, &regions);
+        let mut owner = StartupOwner::admit(image, Profile::new(pool(POOL))).unwrap();
+        let before = owner.accounting().headroom_bytes;
+        let allocated = owner.memory().allocated_bytes().unwrap();
+        let kernel = Kernel::new(false);
+        let driver = frozen.then(|| dispatcher(&mut owner, &kernel));
+        let result = owner.prepare_heap_trace(base);
+        if frozen {
+            assert_eq!(result, Err(Error::OutOfOrder));
+        } else if !reserved {
+            assert_eq!(result, Err(Error::Range));
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(owner.prepare_heap_trace(base), Err(Error::OutOfOrder));
+            assert_eq!(
+                owner.accounting().headroom_bytes,
+                before - LAYOUT_PAGE as usize
+            );
+            let mut state = [1; 520];
+            owner.read(base, &mut state).unwrap();
+            assert_eq!(state, [0; 520]);
+        }
+        let added = if reserved && !frozen {
+            LAYOUT_PAGE as usize
+        } else {
+            0
+        };
+        assert_eq!(owner.memory().allocated_bytes().unwrap(), allocated + added);
+        drop(driver);
+        owner.close().unwrap();
+    }
+}

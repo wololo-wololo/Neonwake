@@ -182,6 +182,7 @@ pub struct StartupOwner<'a> {
     /// Deferred-stop function entries admitted as trap imports after the
     /// services (docs/BOUNDED_STARTUP.md); 0 without that policy.
     deferred_imports: usize,
+    heap_trace: Option<nw_memory::Mapping>,
     parameters: Vec<ParameterRange>,
     entry: GuestVa,
     accounting: Accounting,
@@ -274,6 +275,7 @@ impl<'a> StartupOwner<'a> {
             pool,
             services,
             deferred_imports,
+            heap_trace: None,
             parameters,
             entry,
             accounting: Accounting {
@@ -367,6 +369,42 @@ impl<'a> StartupOwner<'a> {
     pub fn parameters(&self) -> &[ParameterRange] {
         &self.parameters
     }
+    /// Creates heap-trace state in one exact link-time page reservation before
+    /// starting a coordinator. The private image owns and closes this storage.
+    /// One zeroed mask and 64 state slots are shared by all callers. No guest
+    /// allocator or trace callback is replaced. O(M) mapping validation.
+    pub fn prepare_heap_trace(&mut self, base: GuestVa) -> Result<(), crate::Error> {
+        const PAGE: usize = nw_loader::container::sparse::LAYOUT_PAGE as usize;
+        if self.coordinator.is_some() || self.heap_trace.is_some() {
+            return Err(crate::Error::OutOfOrder);
+        }
+        let range = nw_memory::ByteRange::new(base, PAGE as u64)?;
+        if !base.0.is_multiple_of(PAGE as u64)
+            || !self
+                .image
+                .service_layout()
+                .reserved_regions()
+                .contains(&range)
+        {
+            return Err(crate::Error::Range);
+        }
+        if self.accounting.headroom_bytes < PAGE {
+            return Err(crate::Error::Limit);
+        }
+        let memory = self.memory();
+        let backing = memory.allocate(PAGE)?;
+        let mapping = match memory.map(range, backing, 0, nw_memory::Protection::ReadWrite) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                memory.free(backing)?;
+                return Err(error.into());
+            }
+        };
+        self.heap_trace = Some(mapping);
+        self.accounting.headroom_bytes -= PAGE;
+        Ok(())
+    }
+
     /// The main module's process envelope, if it declares one.
     pub fn process_parameters(&self) -> Option<&ParameterRange> {
         self.parameters.iter().find(|p| p.kind() == Kind::Process)
@@ -448,7 +486,7 @@ impl<'a> StartupOwner<'a> {
                 .map_err(SessionError::Coordinator)?,
             ),
         };
-        Dispatcher::linked(
+        let dispatcher = Dispatcher::linked(
             self.generation,
             &self.services,
             self.deferred_imports,
@@ -460,7 +498,10 @@ impl<'a> StartupOwner<'a> {
                 notifier: coordinator.notifier(),
             },
         )
-        .map_err(SessionError::Dispatch)
+        .map_err(SessionError::Dispatch)?;
+        Ok(dispatcher
+            .with_process_parameters(self.memory().clone(), self.process_parameters())
+            .with_heap_trace(self.memory().clone(), self.heap_trace))
     }
 
     fn begin(

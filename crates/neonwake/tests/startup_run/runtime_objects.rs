@@ -101,3 +101,171 @@ fn an_unbound_runtime_object_still_faults_instead_of_getting_placeholder_storage
     assert!(text.contains(r#""class":"guest-memory-fault""#), "{text}");
     assert!(text.contains(r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#));
 }
+
+#[test]
+fn process_parameter_getter_returns_the_admitted_envelope_and_refuses_absence() {
+    use nw_loader::container::test_fixtures::Envelope;
+    for present in [true, false] {
+        let mut spec = Spec::importer();
+        spec.attrs.clear();
+        let mut head = vec![0; 16];
+        head[8..].copy_from_slice(&0x1234u64.to_le_bytes());
+        let envelope = present.then_some(Envelope {
+            kind: 0x6100_0001,
+            head,
+            fields: 0,
+            extra: 0,
+            repeat: 0,
+        });
+        let mut extras = Extras {
+            envelope,
+            code: call(0),
+            ..Default::default()
+        };
+        let probe = bytes_with(&spec, Role::Main, &[], &extras);
+        let plan = SparseProcessPlan::new(
+            &[ModuleInput {
+                bytes: &probe,
+                placement: ModulePlacement {
+                    ordinal: 0,
+                    role: Role::Main,
+                    bias: BIAS,
+                },
+            }],
+            Backend::Model,
+            Default::default(),
+        )
+        .unwrap();
+        let slot = BIAS + plan.modules()[0].metadata().relocations()[0].target;
+        let mut code = call(slot);
+        code.pop(); // keep the call's result in RAX
+        code.extend_from_slice(&[
+            0x48, 0x81, 0x78, 16, 0x34, 0x12, 0, 0, 0x74, 2, 0x0f, 0x0b, 0x31, 0xc0, 0xc3,
+        ]);
+        extras.code = code;
+        let input = Temp::new(&bytes_with(&spec, Role::Main, &[], &extras));
+        let manifest =
+            Temp::new(b"service ProcessParameters module 0x102 library 0x7 ABCDEFGHIJK\n");
+        let text = report(&[
+            "--deferred-stops".as_ref(),
+            "--providers".as_ref(),
+            manifest.0.as_os_str(),
+            input.0.as_os_str(),
+        ]);
+        let expected = if present {
+            r#""class":"entry-returned""#
+        } else {
+            r#""reason":"unsupported-profile""#
+        };
+        assert!(text.contains(expected), "{text}");
+        assert!(
+            text.contains(r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn disabled_runtime_capabilities_return_zero() {
+    for service in [
+        "SanitizerNewReplacements",
+        "SanitizerMallocReplacements",
+        "HardwareEnhancedAvailable",
+    ] {
+        let mut spec = Spec::importer();
+        spec.attrs.clear();
+        let mut extras = Extras {
+            code: call(0),
+            ..Default::default()
+        };
+        let probe = bytes_with(&spec, Role::Main, &[], &extras);
+        let plan = SparseProcessPlan::new(
+            &[ModuleInput {
+                bytes: &probe,
+                placement: ModulePlacement {
+                    ordinal: 0,
+                    role: Role::Main,
+                    bias: BIAS,
+                },
+            }],
+            Backend::Model,
+            Default::default(),
+        )
+        .unwrap();
+        let slot = BIAS + plan.modules()[0].metadata().relocations()[0].target;
+        let mut code = call(slot);
+        code.pop();
+        code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x74, 2, 0x0f, 0x0b, 0xc3]);
+        extras.code = code;
+        let input = Temp::new(&bytes_with(&spec, Role::Main, &[], &extras));
+        let manifest = Temp::new(
+            format!("service {service} module 0x102 library 0x7 ABCDEFGHIJK\n").as_bytes(),
+        );
+        let text = report(&[
+            "--deferred-stops".as_ref(),
+            "--providers".as_ref(),
+            manifest.0.as_os_str(),
+            input.0.as_os_str(),
+        ]);
+        assert!(text.contains(r#""class":"entry-returned""#), "{text}");
+    }
+}
+
+#[test]
+fn heap_trace_state_is_persistent_writable_and_cleaned_up() {
+    let mut spec = Spec::importer();
+    spec.attrs.clear();
+    let mut extras = Extras {
+        code: call(0),
+        ..Default::default()
+    };
+    let probe = bytes_with(&spec, Role::Main, &[], &extras);
+    let plan = SparseProcessPlan::new(
+        &[ModuleInput {
+            bytes: &probe,
+            placement: ModulePlacement {
+                ordinal: 0,
+                role: Role::Main,
+                bias: BIAS,
+            },
+        }],
+        Backend::Model,
+        Default::default(),
+    )
+    .unwrap();
+    let slot = BIAS + plan.modules()[0].metadata().relocations()[0].target;
+    let mut code = vec![
+        0x48, 0x83, 0xec, 48, 0x48, 0x89, 0xe7, 0x48, 0xc7, 0x04, 0x24, 32, 0, 0, 0, 0x48, 0xc7,
+        0x44, 0x24, 8, 0x5a, 0, 0, 0,
+    ];
+    for value in [0u8, 0x55] {
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 12, 1, 0, 0, 0]);
+        let mut invoke = call(slot);
+        invoke.pop();
+        code.extend(invoke);
+        // The size/flag stay intact; getSegmentInfo is zero.
+        code.extend_from_slice(&[
+            0x48, 0x83, 0x3c, 0x24, 32, 0x74, 2, 0x0f, 0x0b, 0x48, 0x83, 0x7c, 0x24, 8, 0x5a, 0x74,
+            2, 0x0f, 0x0b, 0x48, 0x8b, 0x5c, 0x24, 16, // rbx=mask
+            0x48, 0x83, 0x3b, value, 0x74, 2, 0x0f, 0x0b, 0x48, 0xc7, 0x03, 0x55, 0, 0, 0, 0x48,
+            0x8b, 0x5c, 0x24, 24, // rbx=table
+            0x48, 0x83, 0xbb, 0xf8, 1, 0, 0, value, 0x74, 2, 0x0f, 0x0b, 0x48, 0xc7, 0x83, 0xf8, 1,
+            0, 0, 0x55, 0, 0, 0,
+        ]);
+    }
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 48, 0x31, 0xc0, 0xc3]);
+    extras.code = code;
+    let input = Temp::new(&bytes_with(&spec, Role::Main, &[], &extras));
+    let manifest = Temp::new(b"service HeapTraceInfo module 0x102 library 0x7 ABCDEFGHIJK\n");
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--providers".as_ref(),
+        manifest.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    assert!(text.contains(r#""class":"entry-returned""#), "{text}");
+    assert!(
+        text.contains(r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#),
+        "{text}"
+    );
+}
