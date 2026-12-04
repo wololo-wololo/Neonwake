@@ -110,7 +110,10 @@ a console would stop:
    resolver object region at `0x3000_0000`, so manifest `object` directives
    ([runtime data imports](RUNTIME_DATA_IMPORTS.md)) bind and are readable
    during the run. Object values are the same as `startup-check`'s: host
-   guard bytes and no program name.
+   guard bytes and no program name. A manifest that names a `ProcessName`
+   object is therefore refused at the providers stage (`catalog-refused`)
+   before any input is read; an object the manifest does not supply stays a
+   never-mapped deferred entry, so a guest load from it faults.
 5. Admission through `StartupOwner` with 4 pool slots, 1 MiB stacks and one
    16 KiB guard each.
 6. Lifecycle from the retained plan. `--main-init` selects the main owner.

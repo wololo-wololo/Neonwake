@@ -307,6 +307,14 @@ fn the_internal_worker_refuses_to_run_without_the_bounded_job() {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+/// The owner's pool and storage closed without error, on every outcome.
+fn assert_torn_down(text: &str) {
+    assert!(
+        text.contains(r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#),
+        "{text}"
+    );
+}
+
 /// `mov rcx,slot; mov rax,[rcx]; mov rax,[rax]; ret`: one load through the
 /// object's GLOB_DAT slot.
 fn load(slot: u64) -> Vec<u8> {
@@ -322,6 +330,7 @@ fn a_manifest_object_is_bound_and_readable_during_the_run() {
     // Unsupplied, the object is a never-mapped deferred entry: the load faults.
     let text = report(&["--deferred-stops".as_ref(), input.0.as_os_str()]);
     assert!(text.contains(r#""class":"guest-memory-fault""#), "{text}");
+    assert_torn_down(&text);
     // Supplied by the catalog, it lives in the object region and the entry returns.
     let manifest = Temp::new(b"object StackGuard module 0x102 library 0x7 BCDEFGHIJKL\n");
     let text = report(&[
@@ -334,4 +343,56 @@ fn a_manifest_object_is_bound_and_readable_during_the_run() {
         text.contains(r#""stage":"run","class":"entry-returned""#),
         "{text}"
     );
+    assert_torn_down(&text);
+}
+
+/// `mov rcx,slot; mov rax,[rcx]; mov rax,[rax]; test rax,rax; jnz ret; ud2;
+/// ret`: returns only when the object's first word is nonzero, as FreeBSD
+/// requires of an initialized stack guard.
+fn guard_check(slot: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0xb9];
+    c.extend_from_slice(&slot.to_le_bytes());
+    c.extend_from_slice(&[
+        0x48, 0x8b, 0x01, 0x48, 0x8b, 0x00, 0x48, 0x85, 0xc0, 0x75, 0x02, 0x0f, 0x0b, 0xc3,
+    ]);
+    c
+}
+
+#[test]
+fn the_bound_stack_guard_is_initialized_before_guest_code_reads_it() {
+    let input = Temp::new(&build(guard_check(relocation_target(load(0), 1))));
+    let manifest = Temp::new(b"object StackGuard module 0x102 library 0x7 BCDEFGHIJKL\n");
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--providers".as_ref(),
+        manifest.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    assert!(
+        text.contains(r#""stage":"run","class":"entry-returned""#),
+        "{text}"
+    );
+    assert_torn_down(&text);
+}
+
+#[test]
+fn a_process_name_object_without_a_program_name_is_refused_before_execution() {
+    // The run has no explicit program name, so the catalog refuses the
+    // object instead of binding an invented string; nothing is read or run.
+    let input = Temp::new(&build(load(relocation_target(load(0), 1))));
+    let manifest = Temp::new(b"object ProcessName module 0x102 library 0x7 BCDEFGHIJKL\n");
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--providers".as_ref(),
+        manifest.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    for field in [
+        r#""stage":"providers","class":"refused-before-execution","reason":"catalog-refused""#,
+        r#""execution":"not-attempted","first_instruction_reached":false"#,
+        r#""input_bytes":0,"deferred_dependency_records":0,"#,
+    ] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+    assert_torn_down(&text);
 }
