@@ -1956,9 +1956,10 @@ instead of answered. The open, read and information sites branch on any
 error (a negative open skips that user, a non-zero read skips the frame,
 a non-zero information answer keeps the title's defaults), and the
 shutdown close of a never-opened slot is part of every normal exit, so
-those four answer the negated codes below. `InputInformation` always
-answers EOPNOTSUPP, and an open of any other type, index or parameter
-record is refused. The private requirement
+those four answer negated codes. `InputInformation` answers EOPNOTSUPP
+for every handle, before or after initialization, with no `Local`
+operation; the others answer the `Local` codes below. An open of any
+other type, index or parameter record is refused. The private requirement
 matrix maps a console import to a service only with exact evidence; an
 unproven console record stays refused. No other UI or system-dialog
 operation is provided, so none can report success.
@@ -1972,7 +1973,6 @@ operation is provided, so none can report success.
 | `open(user)` | a device handle; ENXIO before `input_init`, EINVAL for a user outside the profile, EBUSY when that user's device is open, EAGAIN past `HANDLE_MAX` |
 | `close(handle)` | 0; EBADF if not open (-1, never opened or already closed) |
 | `read(handle)` | the 128-byte state record; EBADF if not open |
-| information | EOPNOTSUPP for every handle, before or after `input_init` |
 
 The state record is 128 zero bytes except byte `0x4c` (`CONNECTED_AT`),
 which is 1 (`CONNECTED`) while the source reports the device connected
@@ -2022,7 +2022,7 @@ sites prove.
   The handle is not checked, so the answer never depends on it**
   (enforced by `controller_information_answers_eopnotsupp_and_writes_nothing`,
   `device_calls_before_initialization_answer_errors` and
-  `controller_information_answers_an_error_and_the_session_goes_on_on_both_backends`).
+  `controller_information_answers_an_error_on_both_backends`).
 - **Decision: an open with a type, index or parameter record other than
   0, 0 and null is refused, because only that shape is proven** (enforced
   by `an_unproven_open_shape_is_refused`).
@@ -2040,7 +2040,7 @@ sites prove.
   it** (enforced by `closing_a_handle_that_is_not_open_answers_ebadf`,
   `device_calls_before_initialization_answer_errors`,
   `pad_calls_deliver_only_the_connected_byte_on_both_backends` and
-  `controller_information_answers_an_error_and_the_session_goes_on_on_both_backends`,
+  `controller_information_answers_an_error_on_both_backends`,
   whose guest code closes -1 with bits set above it).
 - **Decision: handles start at 1, are never reused, are one per profile
   user and never exceed `i32::MAX`, because a stale handle must not

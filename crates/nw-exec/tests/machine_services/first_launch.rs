@@ -235,7 +235,7 @@ mod pad {
     }
 
     #[test]
-    fn controller_information_answers_an_error_and_the_session_goes_on_on_both_backends() {
+    fn controller_information_answers_an_error_on_both_backends() {
         for native in [false, true] {
             let s = Setup::new(
                 native,
