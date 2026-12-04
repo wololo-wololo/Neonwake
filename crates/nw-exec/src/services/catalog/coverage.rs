@@ -819,7 +819,8 @@ fn catalog_binds_implemented_weak_references_and_never_proves_absence() {
         assert_eq!(summary.unresolved_symbols, usize::from(!bound));
         assert_eq!(summary.absent_weak_symbols, 0);
         let catalog = build(&[MODULE], &[], &[]).unwrap();
-        let target = plan.modules()[0].metadata().relocations()[0].target;
+        let main = &plan.modules()[0];
+        let target = main.layout().placement().bias + main.metadata().relocations()[0].target;
         let result = checked(&inputs).link_diagnostic_with_services(
             Default::default(),
             tls::NoTls,

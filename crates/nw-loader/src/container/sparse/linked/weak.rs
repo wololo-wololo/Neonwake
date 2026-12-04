@@ -397,6 +397,29 @@ fn absent_weak_use_check_matches_the_link_without_needing_other_rows_resolved() 
         link(&a, &[8, 0]),
         Err(Error::Patches(patches::Error::UnresolvedSymbol))
     );
+    // A companion's uses are found through its own symbol offset, after a main
+    // module whose symbol table is not empty and has no absent row.
+    let user = importer(2, 2, vec![(6, 1), (7, 1)]);
+    let mut main = scope_only();
+    let mut other = Sym::export();
+    other.name = b"XBCDEFGHIJK#B#C".to_vec();
+    main.symbols.push(other);
+    for (addends, expected) in [
+        (&[0i64, 0][..], Ok(2)),
+        (&[0, 8][..], Err(patches::Error::AbsentWeakUse)),
+    ] {
+        let buffers = vec![
+            bytes(&main, Role::Main),
+            bytes_with_addends(&user, Role::Shared, addends, 0),
+        ];
+        let plan = checked(&buffers);
+        assert!(plan.modules()[0].metadata().symbols().len() > 1);
+        let report = LinkageReport::new(&plan, Default::default()).unwrap();
+        let bindings = BindingPlan::strict_diagnostic(&report).unwrap();
+        let first = plan.modules()[0].metadata().symbols().len();
+        assert_eq!(bindings.resolutions()[first + 1], Resolution::AbsentWeak);
+        assert_eq!(patches::check_absent_weak_uses(&bindings), expected);
+    }
 }
 
 /// Links `a` (main) and `b` (companion) and returns the word written at the
