@@ -25,18 +25,20 @@ fn with_users(d: &mut Driver, users: &[(u32, u8)]) {
     d.dispatcher
         .set_local(Local::new(Profile::new(users).unwrap(), None));
 }
+/// The console values the sources give, literal on purpose so a changed
+/// constant fails here: connection event 1 is *disconnected*, account
+/// state 1 is *signed out*.
 fn disconnected(argument: u64) -> [u64; 6] {
-    [net::EVENT_DISCONNECTED, argument, 0, 0, 0, 0]
+    [1, argument, 0, 0, 0, 0]
 }
 fn signed_out(user: u32, argument: u64) -> [u64; 6] {
-    [
-        u64::from(user),
-        u64::from(np::STATE_SIGNED_OUT),
-        argument,
-        0,
-        0,
-        0,
-    ]
+    [u64::from(user), 1, argument, 0, 0, 0]
+}
+
+#[test]
+fn the_delivered_values_are_the_console_values() {
+    assert_eq!(net::EVENT_DISCONNECTED, 1);
+    assert_eq!(np::STATE_SIGNED_OUT, 1);
 }
 
 #[test]
@@ -416,4 +418,97 @@ fn cancelling_during_a_delivery_never_hangs_and_holds_no_tokens() {
     // F1 was consumed, F2 stays owed; the cancelled check is not finished.
     assert_eq!(d.dispatcher.network_callbacks(), (0, 1, 1));
     assert_eq!(d.dispatcher.network_live(), (2, 0, 0));
+}
+
+/// A user id with its top bit set is the same 32-bit id the user services
+/// report: the account callback delivers it and the country query knows it.
+#[test]
+fn a_high_bit_user_id_is_one_user_for_delivery_and_country() {
+    const HIGH: u32 = 0x8000_0001;
+    let mut d = Driver::new();
+    with_users(&mut d, &[(HIGH, 0)]);
+    let (results, delivered) = d.solo(|g| {
+        let r = vec![
+            g.call(Service::NpStateCallbackRegister, &[F1, 7]),
+            g.call(Service::NpCallbackCheck, &[]),
+            g.call(Service::NpAccountCountryGet, &[u64::from(HIGH), OUT]),
+            // The same id as a sign-extended 64-bit register.
+            g.call(
+                Service::NpAccountCountryGet,
+                &[i64::from(HIGH as i32) as u64, OUT],
+            ),
+        ];
+        (r, g.1.clone())
+    });
+    assert_eq!(
+        ok(results),
+        [1, 0, code(np::SIGNED_OUT), code(np::SIGNED_OUT)]
+    );
+    assert_eq!(delivered, [(F1, signed_out(HIGH, 7))]);
+}
+
+/// A registration made on another thread while a check is delivering waits
+/// for the next check: the running check delivers only what was owed when it
+/// began.
+#[test]
+fn a_registration_on_another_thread_during_a_check_waits_for_the_next() {
+    static INSIDE: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    // Guest code polls safepoints on its loops, so other threads' epochs
+    // still quiesce while this callback runs.
+    fn waits(g: &mut Guest, _: [u64; 6]) -> Result<u64, Error> {
+        INSIDE.store(true, Ordering::SeqCst);
+        let limit = Instant::now() + LONG;
+        while !RELEASE.load(Ordering::SeqCst) {
+            assert!(Instant::now() < limit);
+            g.0.safepoint()?;
+            std::thread::yield_now();
+        }
+        Ok(0)
+    }
+    let mut d = Driver::new();
+    let checker = d.guests(1).pop().unwrap();
+    let first = d.spawn(checker, |g| {
+        g.2.insert(F1, waits);
+        g.call(Service::NetCallbackRegister, &[F1, 1, OUT]).unwrap();
+        let r = g.call(Service::NetCallbackCheck, &[]);
+        (r, g.1.clone())
+    });
+    let limit = Instant::now() + LONG;
+    while !INSIDE.load(Ordering::SeqCst) {
+        assert!(Instant::now() < limit);
+        if let Ok(Wakeup::Request) = d.coordinator.wait_for_request(Duration::from_millis(2)) {
+            d.epoch().unwrap();
+        }
+    }
+    // The checker is inside its callback; another thread registers twice
+    // (slot 1 and 2) and its registrations owe their events. It is admitted
+    // now, so it never holds up an earlier epoch.
+    let other = d.guests(1).pop().unwrap();
+    let second = d.spawn(other, |g| {
+        (
+            g.call(Service::NetCallbackRegister, &[F2, 2, OUT + 8]),
+            g.call(Service::NetCallbackRegister, &[F3, 3, OUT + 16]),
+        )
+    });
+    while d.finished.load(Ordering::SeqCst) < 1 {
+        assert!(Instant::now() < limit);
+        if let Ok(Wakeup::Request) = d.coordinator.wait_for_request(Duration::from_millis(2)) {
+            d.epoch().unwrap();
+        }
+    }
+    assert_eq!(second.join().unwrap(), (Ok(0), Ok(0)));
+    assert_eq!(d.dispatcher.network_callbacks(), (0, 2, 1));
+    RELEASE.store(true, Ordering::SeqCst);
+    d.run(2).unwrap();
+    let (result, delivered) = first.join().unwrap();
+    assert_eq!(result, Ok(0));
+    assert_eq!(delivered, [(F1, disconnected(1))]);
+    // The next check delivers the other thread's registrations.
+    let later = d.solo(|g| {
+        assert_eq!(g.call(Service::NetCallbackCheck, &[]), Ok(0));
+        g.1.clone()
+    });
+    assert_eq!(later, [(F2, disconnected(2)), (F3, disconnected(3))]);
+    assert_eq!(d.dispatcher.network_callbacks(), (0, 0, 0));
 }

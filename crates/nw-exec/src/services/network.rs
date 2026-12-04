@@ -611,12 +611,13 @@ impl Network {
                 }
             }
             // A user of this console has no online account signed in; any
-            // other id names no user. The output is never written.
+            // other id names no user. The output is never written. The id is
+            // the 32-bit value the user services take (`as u32`, as there).
             NpAccountCountryGet => {
                 let (user, out) = (int(args, 0)?, address(args, 1)?);
                 if user == NO_USER || out == 0 {
                     np::INVALID_ARGUMENT
-                } else if u32::try_from(user).is_ok_and(|user| local.known_user(user)) {
+                } else if local.known_user(user as u32) {
                     np::SIGNED_OUT
                 } else {
                     np::USER_NOT_FOUND
