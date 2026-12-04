@@ -63,7 +63,12 @@ pub enum Error {
     /// published.
     Stale,
     Memory(nw_memory::Error),
+    /// The producer submission failed. Terminal.
     Producer(schedule::Error),
+    /// The producer submission ended with a walk outcome
+    /// ([`schedule::Error::is_walk_outcome`]), such as no hit, and was
+    /// cancelled without publishing. Only its flip is skipped.
+    ProducerCancelled(schedule::Error),
     Screen(crate::Error),
     /// The screen reported an unknown or out-of-order retirement.
     InvalidRetirement,
@@ -625,6 +630,7 @@ impl<S: Screen> Display<S> {
                     State::Waiting(token)
                 }
                 Ok(Status::CpuVisible) => return Err(Error::MissedPublication),
+                Err(e) if e.is_walk_outcome() => return Err(Error::ProducerCancelled(e)),
                 Err(e) => return Err(Error::Producer(e)),
             },
         };
@@ -672,7 +678,9 @@ impl<S: Screen> Display<S> {
     }
 
     /// Takes the frames the observer captured, then checks that no waiting
-    /// flip's producer published unobserved.
+    /// flip's producer published unobserved. A flip whose producer was
+    /// cancelled without publishing is skipped; other producer failures are
+    /// terminal.
     fn collect(&mut self, producers: &impl Producers) -> Result<(), Error> {
         let captured = std::mem::take(&mut lock(&self.inbox).captured);
         for (id, frame) in captured {
@@ -685,16 +693,33 @@ impl<S: Screen> Display<S> {
                 Err(e) => State::Done(Outcome::Skipped(e), None),
             };
         }
-        for entry in &self.entries {
+        let mut failure = None;
+        for entry in &mut self.entries {
             if let State::Waiting(token) = entry.state {
                 match producers.status(token) {
                     Ok(Status::Submitted | Status::GpuComplete) => {}
-                    Ok(Status::CpuVisible) => return Err(self.fail(Error::MissedPublication)),
-                    Err(e) => return Err(self.fail(Error::Producer(e))),
+                    Ok(Status::CpuVisible) => {
+                        failure = Some(Error::MissedPublication);
+                        break;
+                    }
+                    Err(e) if e.is_walk_outcome() => {
+                        // Nothing was published, so the observer captured
+                        // nothing: the previous frame stays on screen.
+                        lock(&self.inbox).waiting.retain(|w| w.id != entry.id);
+                        let skipped = Outcome::Skipped(Error::ProducerCancelled(e));
+                        entry.state = State::Done(skipped, None);
+                    }
+                    Err(e) => {
+                        failure = Some(Error::Producer(e));
+                        break;
+                    }
                 }
             }
         }
-        Ok(())
+        match failure {
+            Some(error) => Err(self.fail(error)),
+            None => Ok(()),
+        }
     }
 
     /// Retires presented flips, completes them in order and shows captured

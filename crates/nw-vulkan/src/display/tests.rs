@@ -562,6 +562,62 @@ fn partly_written_buffers_read_canonical_bytes_at_the_publication() {
 }
 
 #[test]
+fn a_producer_cancelled_without_publishing_skips_only_its_flip() {
+    let mut f = fixture(2);
+    let shown_first = f.fill(1, 0x1212_1212);
+    f.flip(Some(1), FlipSource::After(shown_first), 1);
+    f.complete();
+    // The next submission's walk finds no leaf: its batch is cancelled
+    // unpublished, and the scheduler stays usable.
+    let cancelled = f.fill(0, 0x3434_3434);
+    f.flip(Some(0), FlipSource::After(cancelled), 2);
+    f.core.driver_mut().read_error = Some(schedule::Error::NoHit);
+    f.complete();
+    assert_eq!(f.core.status(cancelled), Err(schedule::Error::NoHit));
+    f.pump();
+    let status = f.release(1);
+    assert_eq!((status.completed, status.skipped), (2, 1));
+    let events = f.display.take_events();
+    assert_eq!(events[0].outcome, Outcome::Presented);
+    assert_eq!(
+        events[1].outcome,
+        Outcome::Skipped(Error::ProducerCancelled(schedule::Error::NoHit))
+    );
+    assert_eq!(f.display.screen().shown.len(), 1);
+    // A flip queued after the outcome is refused without change, and the
+    // display keeps working.
+    assert_eq!(
+        f.display.submit_flip(
+            FlipRequest {
+                index: Some(0),
+                source: FlipSource::After(cancelled),
+                argument: 3,
+            },
+            &f.core,
+        ),
+        Err(Error::ProducerCancelled(schedule::Error::NoHit))
+    );
+    f.core.driver_mut().read_error = None;
+    let token = f.fill(0, 0x5656_5656);
+    f.flip(Some(0), FlipSource::After(token), 4);
+    f.complete();
+    f.pump();
+    f.release(1);
+    assert_eq!(f.display.screen().shown[1].2, pixels(0x5656_5656));
+    assert!(lock(&f.display.inbox).waiting.is_empty());
+    // Other producer failures stay terminal.
+    let token = f.fill(1, 1);
+    f.flip(Some(1), FlipSource::After(token), 5);
+    f.core.driver_mut().read_error = Some(schedule::Error::DeviceLost);
+    f.core.driver_mut().done = f.core.stats().submitted;
+    assert!(f.core.poll().is_err());
+    assert_eq!(
+        f.display.pump(&f.core),
+        Err(Error::Producer(schedule::Error::DeviceLost))
+    );
+}
+
+#[test]
 fn a_screen_that_is_not_ready_gets_the_same_frame_again() {
     let mut f = fixture(2);
     f.display.screen_mut().not_ready = 2;

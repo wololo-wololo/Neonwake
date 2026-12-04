@@ -163,6 +163,10 @@ refuse these.
   so this is never a data hazard.
 - Hidden flips complete at once, so a minimized window does not pace the guest.
 - A skipped flip shows nothing new; the guest still sees it complete.
+- A flip whose producer was cancelled without publishing, because its walk
+  found no leaf or stopped at a cap, is skipped with
+  `Error::ProducerCancelled`. Later flips continue. Every other producer
+  failure stops the display.
 
 ## Costs
 
