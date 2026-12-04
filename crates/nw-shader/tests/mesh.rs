@@ -414,7 +414,7 @@ fn paired_performs_uniform_exports_in_both_slots() {
             ProvokingVertex::First,
             Passthrough::NoMessage,
         ),
-        subgroup: ngg::list(42, 14, 3, true),
+        subgroup: ngg::list(64, 22, 3, true),
         knobs: ngg::Knobs::default(),
     };
     let mut code = vec![
@@ -442,7 +442,7 @@ fn paired_performs_uniform_exports_in_both_slots() {
     );
     let waves = fixture.subgroup.waves();
     let count = fixture.subgroup.threads();
-    assert_eq!((waves, count), (1, 42));
+    assert_eq!((waves, count), (1, 64));
     let expected = ngg::MeshOutput {
         count,
         positions: vec![Some([1f32.to_bits(); 4]); count as usize],
