@@ -102,8 +102,9 @@ third-party package.
 
 The `startup-check` command (#66) adds a workspace path dependency from the
 `neonwake` CLI to `nw-host`, only to run its contained worker
-(`nw_host::worker`, see `docs/WORKER_CONTAINMENT.md`). The CLI calls no OS binding
-directly and adds no third-party package.
+(`nw_host::worker`, see `docs/WORKER_CONTAINMENT.md`), and `startup-run` (#145)
+adds a workspace path dependency from `neonwake` to `nw-kernel`. The CLI calls no
+OS binding directly and adds no third-party package.
 
 NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
 `nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay

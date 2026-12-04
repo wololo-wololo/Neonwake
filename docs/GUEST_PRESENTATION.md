@@ -227,9 +227,9 @@ For a frame of B bytes, on P <= 4 pending flips and W <= 4 waiting flips:
   vectors of shown frames are reused, and at most 4 are kept.
 - **Cancellation observer.** O(W) per cancelled submission for W waiting
   flips, and nothing when it is not installed.
-- **Observer.** O(W + R) per publication for R written ranges, plus the
-  captures. The scheduler builds the written-range list only when an observer is
-  installed.
+- **Observer.** O(W * (O + R)) per publication (where W <= 4) for W waiting flips,
+  O output backings and R written ranges, plus one copy per captured frame. The
+  scheduler builds the written-range list only when an observer is installed.
 - **Queue work.** `submit_flip` takes O(1) plus the capture, and `pump` takes
   O(P) per retired, captured or shown flip.
 - **Registration.** O(S^2) overlap checks, where S <= 16 slots, and the read

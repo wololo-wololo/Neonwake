@@ -98,7 +98,9 @@ For D declarations, A attribute records, S symbols and W weak rows without a
 candidate: attribute classification is O(D log D + A log D) time and O(D + A)
 memory (A, D <= 16,384, charged to the link workspace before use); the scope
 index is O(D log D) inside the preflight budget plus O(log D) per weak row; weak
-binding and the weak summary are O(S). No pass is nested over another.
+binding, `patches::check_absent_weak_uses` (`O(R)` time for `R` relocation
+records and `O(1)` memory), and the weak summary are O(S) + O(R). No pass is
+nested over another.
 
 ## Validation
 

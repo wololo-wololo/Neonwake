@@ -161,7 +161,7 @@ Each slot is one Neonwake container file:
   zero fill up to the slot size; one guest write of 24 bytes. The data is
   moved within the file image's allocation; growing it to the slot size may
   reallocate once, so the transient peak is at most twice the slot size.
-- Get: O(r) for r bytes copied out; two small guest reads.
+- Get: O(r) for r bytes copied out; at most two small guest reads.
 - Set: O(m + r) for an m-byte slot and r copied bytes, plus one CRC pass and
   one sequential write of the m-byte image, one flush and one rename. Host
   memory is the live slot plus one image copy during a set: at most

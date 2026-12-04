@@ -419,12 +419,7 @@ impl<'a> SparseProcessPlan<'a> {
             0
         };
         let deferred_range = service_layout
-            .deferred_range(
-                rows,
-                &self,
-                service_range,
-                region.as_ref().map(|r| r.range),
-            )
+            .deferred_range(rows, &self, service_range, region.as_ref().map(|r| r.range))
             .map_err(Error::Services)?;
         charge(
             &mut usage.workspace_bound,
@@ -639,7 +634,8 @@ impl<'a> SparseProcessPlan<'a> {
                                 let changed = Error::Services(services::Error::Layout);
                                 match decl.init {
                                     services::ObjectInit::Bytes(bytes)
-                                        if bytes.len() as u64 == decl.size
+                                        if decl.size > 0
+                                            && bytes.len() as u64 == decl.size
                                             && offset
                                                 .checked_add(decl.size)
                                                 .is_some_and(|end| end <= region.range.len()) =>
@@ -654,6 +650,9 @@ impl<'a> SparseProcessPlan<'a> {
                                             .get(target)
                                             .and_then(|t| region.range.start().0.checked_add(*t))
                                             .and_then(|t| t.checked_add(offset))
+                                            .filter(|v| {
+                                                *v < region.range.start().0 + region.range.len()
+                                            })
                                             .ok_or(changed)?;
                                         memory.write_exact(at, &value.to_le_bytes())?
                                     }

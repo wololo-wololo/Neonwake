@@ -144,6 +144,7 @@ Per-call checks, in order:
 - signed-out outputs are left untouched rather than zeroed (neither choice
   fabricates data);
 - the callback slot count comes from one source;
+- `NpAuthCodeGet` does not null-check or write `issuer` (one source decides this);
 - **asynchronous deferral**: a data call on a request returns 0 and the poll
   reports `0x80550006`. One source derives this for reachability and the
   authorization calls; for the account-age query, two other sources answer

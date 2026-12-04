@@ -228,13 +228,9 @@ pub(super) fn admit_code(
     // Data rows stay unmapped addresses whose access faults.
     let deferred = match image.deferred_range() {
         None => Vec::new(),
-        Some(range) => callable_deferred_entries(
-            image,
-            range,
-            bound,
-            profile.workspace,
-            workspace,
-        )?,
+        Some(range) => {
+            callable_deferred_entries(image, range, bound, profile.workspace, workspace)?
+        }
     };
     charge(
         workspace,

@@ -34,20 +34,25 @@ fn absent_weak_use_admitted(kind: u32, addend: i64) -> bool {
 }
 /// Checks every relocation use of a proven-absent weak symbol against the rule
 /// `PatchPlan` applies, without building patches and whether or not other rows
-/// are still unresolved. Returns the number of absent-weak uses, or
-/// `AbsentWeakUse` for the first inadmissible one in module and record order.
+/// are still unresolved. Returns the number of absent-weak uses.
 /// Uses whose symbol index lies outside the module's table are not absent-weak
 /// uses here; the patch plan refuses them. O(R) time for R relocation records,
 /// no allocation and no source mutation.
+///
+/// # Errors
+///
+/// Returns [`Error::AbsentWeakUse`] for the first inadmissible absent-weak use
+/// in module and record order.
 pub fn check_absent_weak_uses(bindings: &BindingPlan<'_, '_>) -> Result<usize, Error> {
     let mut uses = 0;
     let mut first = 0;
     for module in bindings.report().plan().modules() {
+        let count = module.metadata().symbols().len();
+        let module_resolutions = &bindings.resolutions()[first..first + count];
         for record in module.metadata().relocations() {
             if record.symbol != 0
-                && bindings
-                    .resolutions()
-                    .get(first + record.symbol as usize)
+                && module_resolutions
+                    .get(record.symbol as usize)
                     .is_some_and(|r| *r == Resolution::AbsentWeak)
             {
                 if !absent_weak_use_admitted(record.kind, record.addend) {
@@ -56,7 +61,7 @@ pub fn check_absent_weak_uses(bindings: &BindingPlan<'_, '_>) -> Result<usize, E
                 uses += 1;
             }
         }
-        first += module.metadata().symbols().len();
+        first += count;
     }
     Ok(uses)
 }

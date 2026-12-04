@@ -422,14 +422,16 @@ fn absent_weak_use_check_matches_the_link_without_needing_other_rows_resolved() 
     }
 }
 
-/// Links `a` (main) and `b` (companion) and returns the word written at the
-/// first relocation target of `module`, which starts as a sentinel.
-fn written(a: &Spec, b: &Spec, module: usize) -> u64 {
+/// Links `a` (main) and `b` (companion) and returns `(written, provider_addr)`
+/// for the first relocation target of `module` (prefilled with a sentinel)
+/// against symbol `0` of `b` from the same plan.
+fn written(a: &Spec, b: &Spec, module: usize) -> (u64, u64) {
     let buffers = vec![
         bytes_with_addends(a, Role::Main, &[], SENTINEL),
         bytes_with_addends(b, Role::Shared, &[], SENTINEL),
     ];
     let plan = checked(&buffers);
+    let provider_addr = plan.modules()[1].layout().placement().bias + b.symbols[0].value;
     let m = &plan.modules()[module];
     let target = m.layout().placement().bias + m.metadata().relocations()[0].target;
     let image = plan.link_diagnostic(Limits::default()).unwrap();
@@ -439,30 +441,22 @@ fn written(a: &Spec, b: &Spec, module: usize) -> u64 {
         .read_exact(GuestVa(target), &mut word)
         .unwrap();
     image.close().unwrap();
-    u64::from_le_bytes(word)
+    (u64::from_le_bytes(word), provider_addr)
 }
 
 #[test]
 fn bound_weak_rows_write_their_definition_address() {
-    let provider_address = |b: &Spec| {
-        let buffers = pair(&importer(1, 2, vec![]), b);
-        let plan = checked(&buffers);
-        plan.modules()[1].layout().placement().bias + b.symbols[0].value
-    };
     // A strong or weak reference bound to a global or weak protected candidate
-    // writes the candidate's biased address through GLOB_DAT and JUMP_SLOT.
+    // writes the candidate's biased address through R_X86_64_64, GLOB_DAT and JUMP_SLOT.
     for reference in [1u8, 2] {
         for (binding, visibility) in [(1u8, 0u8), (2, 3)] {
-            for kind in [6u32, 7] {
+            for kind in [1u32, 6, 7] {
                 let a = importer(reference, 2, vec![(kind, 1)]);
                 let mut b = Spec::provider();
                 b.symbols[0].binding = binding;
                 b.symbols[0].visibility = visibility;
-                assert_eq!(
-                    written(&a, &b, 0),
-                    provider_address(&b),
-                    "{reference} {binding} {visibility} {kind}"
-                );
+                let (got, expected) = written(&a, &b, 0);
+                assert_eq!(got, expected, "{reference} {binding} {visibility} {kind}");
             }
         }
     }
@@ -472,5 +466,6 @@ fn bound_weak_rows_write_their_definition_address() {
     b.symbols[0].binding = 2;
     b.symbols[0].visibility = 3;
     b.relocs = vec![(1, 1)];
-    assert_eq!(written(&a, &b, 1), provider_address(&b));
+    let (got, expected) = written(&a, &b, 1);
+    assert_eq!(got, expected);
 }

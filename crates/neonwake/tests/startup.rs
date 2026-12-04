@@ -244,7 +244,7 @@ fn provider_manifest_covers_both_namespaces_and_binds_the_service() {
         "{text}"
     );
     assert!(
-        text.contains(r#""unresolved_weak_records":1,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_gate":"classified","weak_bound_records":1,"weak_absent_records":0,"weak_blocked_records":0,"#),
+        text.contains(r#""unresolved_weak_records":1,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"support_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_gate":"classified","weak_bound_records":1,"weak_absent_records":0,"weak_blocked_records":0,"#),
         "{text}"
     );
 }

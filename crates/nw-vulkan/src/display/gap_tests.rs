@@ -223,10 +223,43 @@ fn split_buffers_refuse_holes_other_bytes_and_too_many_pieces() {
                 .unwrap();
         }
         if pieces == MAX_PIECES as u64 {
+            let split_start = start + 0x10_000;
+            let split_backing = f.memory.allocate(bytes as usize).unwrap();
+            for i in 0..pieces {
+                f.memory
+                    .map(
+                        ByteRange::new(GuestVa(split_start + i * 4), 4).unwrap(),
+                        split_backing,
+                        i * 4,
+                        Protection::ReadWrite,
+                    )
+                    .unwrap();
+            }
+            let group = f
+                .display
+                .register_buffers(5, &[GuestVa(split_start)], a)
+                .unwrap();
+            assert_eq!(f.display.change_attributes(group, a), Ok(()));
             f.flip(Some(4), FlipSource::Current, 1);
             f.pump();
             assert_eq!(f.display.screen().shown[0].2, expected);
         } else {
+            let over_start = start + 0x20_000;
+            let over_backing = f.memory.allocate(bytes as usize).unwrap();
+            for i in 0..pieces {
+                f.memory
+                    .map(
+                        ByteRange::new(GuestVa(over_start + i * 4), 4).unwrap(),
+                        over_backing,
+                        i * 4,
+                        Protection::ReadWrite,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                f.display.register_buffers(5, &[GuestVa(over_start)], a),
+                Err(Error::Capacity)
+            );
             assert_eq!(
                 f.display.submit_flip(request(4), &f.core),
                 Err(Error::Capacity)

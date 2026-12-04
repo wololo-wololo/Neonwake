@@ -13,8 +13,8 @@ use nw_loader::container::{
     attributes::{self, AttributePlan},
     binding::{self, BindingPlan},
     linkage::{self, LinkageReport, Outcome},
-    patches,
     parameters::{MAX_PARAMETER_BYTES, PREFIX_BYTES},
+    patches,
     sparse::{
         self, ModuleInput, ModulePlacement, Role, SparseProcessPlan,
         linked::{
@@ -709,8 +709,10 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
 }
 
 pub(crate) fn worker(args: &[OsString]) -> ExitCode {
-    let Some((options, paths)) = split(args).filter(|(_, p)| (1..=MAX_MODULES).contains(&p.len()))
-    else {
+    let Some((options, paths)) = split(args).filter(|(o, p)| {
+        (1..=MAX_MODULES).contains(&p.len())
+            && o.program_name.is_none_or(|n| program_name(n).is_some())
+    }) else {
         return ExitCode::from(2);
     };
     let mut record = Record {
@@ -1113,7 +1115,9 @@ mod tests {
             attribute_gate: AttributeGate::Admitted,
             weak_gate: WeakGate::Classified,
             preview: PreviewCode::NotEvaluated,
-            counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0, 0, 0, 0, 0, 0, 0],
+            counts: [
+                3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
         };
         let over = Record {
             counts: [

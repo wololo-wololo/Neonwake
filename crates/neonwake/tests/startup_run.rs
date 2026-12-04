@@ -178,6 +178,28 @@ fn a_call_to_a_missing_function_is_a_recorded_deferred_import_stop() {
 }
 
 #[test]
+fn an_evidence_file_that_cannot_be_created_refuses_before_anything_runs() {
+    // The directory exists and the name does not, but Windows refuses to
+    // create a file whose name contains `*`. Creating the evidence file is
+    // part of the precheck, so the refusal is truthful: nothing executed.
+    let input = Temp::new(&build(call(slot())));
+    let evidence = Temp(std::env::temp_dir().join(format!(
+        "nw-private-run-sentinel-*-{}.json",
+        std::process::id()
+    )));
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--evidence".as_ref(),
+        evidence.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    assert!(
+        text.contains(r#""reason":"evidence-unavailable","execution":"not-attempted""#),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_step_budget_stops_the_run_before_the_import() {
     let input = Temp::new(&build(call(slot())));
     let text = report(&[
@@ -212,4 +234,23 @@ fn a_refused_link_never_executes() {
     );
     assert!(text.contains(r#""execution":"not-attempted","first_instruction_reached":false"#));
     assert!(text.contains(r#""stop_call_steps":0,"#));
+}
+
+#[test]
+fn companion_preinit_option_propagates_to_the_public_line() {
+    let input = Temp::new(&build(call(slot())));
+    for mode in ["reject", "delegate"] {
+        let text = report(&[
+            "--deferred-stops".as_ref(),
+            "--companion-preinit".as_ref(),
+            mode.as_ref(),
+            input.0.as_os_str(),
+        ]);
+        assert!(
+            text.contains(&format!(
+                r#""companion_preinit":"{mode}","delegated_preinit_modules":0,"#
+            )),
+            "{text}"
+        );
+    }
 }

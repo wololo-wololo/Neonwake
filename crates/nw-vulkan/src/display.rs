@@ -284,8 +284,8 @@ impl Target {
     fn overlaps(&self, other: &Self) -> bool {
         let (a, b) = (self.range.len() as usize, other.range.len() as usize);
         self.backing == other.backing
-            && self.offset < other.offset + b
-            && other.offset < self.offset + a
+            && self.offset < other.offset.saturating_add(b)
+            && other.offset < self.offset.saturating_add(a)
     }
 }
 
@@ -455,7 +455,10 @@ fn capture(
     let written = published.writes.iter().find(|w| {
         w.backing == target.backing
             && w.offset <= target.offset
-            && target.offset + len <= w.offset + w.bytes.len()
+            && target
+                .offset
+                .checked_add(len)
+                .is_some_and(|end| end <= w.offset.saturating_add(w.bytes.len()))
     });
     if let (Some(version), Some(written)) = (output, written) {
         let start = target.offset - written.offset;

@@ -806,8 +806,9 @@ fn dropping_after_finished_presentation(readback: bool) {
     }
     // SAFETY: the screen is not used during the wait.
     unsafe { device.device_wait_idle() }.unwrap();
-    assert!(screen.messages().is_empty(), "{:#?}", screen.messages());
+    let messages = screen.messages.clone();
     drop(screen);
+    assert!(messages.snapshot().is_empty(), "{:#?}", messages.snapshot());
     assert!(!LEAKED.get(), "finished work was quarantined");
 }
 

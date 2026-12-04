@@ -702,7 +702,13 @@ fn a_null_issuer_is_not_checked_but_a_null_code_is() {
     });
     assert_eq!(
         results.map(Result::unwrap),
-        [code(auth::INVALID_ARGUMENT), code(auth::INVALID_ID), 0, 0, 0]
+        [
+            code(auth::INVALID_ARGUMENT),
+            code(auth::INVALID_ID),
+            0,
+            0,
+            0
+        ]
     );
     assert_eq!(polled, (vec![FILL; 8], np::SIGNED_OUT));
     assert_eq!(d.dispatcher.network_live(), (0, 0, 2));

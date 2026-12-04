@@ -133,4 +133,4 @@ every other value.
 Cost: one branch per guest instruction load while no watch is armed, and an
 O(1) range test plus a bitmap update while one is. The bitmap holds at most
 `MAX_ARRAY_ENTRIES` bits per call, allocated only for a delegating `DT_INIT`.
-The selector is O(M) for M modules.
+The selector is O(M + R) for M modules and R dynamic initialization records.

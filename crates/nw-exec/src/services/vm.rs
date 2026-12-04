@@ -607,8 +607,9 @@ impl Vm {
     /// so the change never fails halfway over it. The backing, offset and
     /// size comparisons are internal consistency checks: they hold unless the
     /// `Vm` or its allocations are inconsistent. O(M(log N + log A) + N +
-    /// k(log A + log B)) for M mappings, N areas, A allocations, k inserted
-    /// areas and B backings.
+    /// k(log N + log A + log B)) when `change` is `Some`, or
+    /// O(M(log N + log A) + N) when `None`, for M mappings, N areas, A
+    /// allocations, k touched/inserted areas and B backings.
     pub fn audit(&self, change: Option<&Change>) -> Result<Refused<()>, nw_memory::Error> {
         let table = match self
             .memory

@@ -31,8 +31,11 @@ conflict between #190, #192 and #194.
 Every completed protocol exits 3 with one redacted JSON line whose
 `"startup"` is always `"untested"`, including an entry that returns. Exit 2 is
 a usage error on every host. The JSON never contains a path, name, symbol,
-address or byte. An existing evidence file (`evidence-exists`) or a missing
-evidence directory (`evidence-directory-unavailable`) refuses before any run.
+address or byte. An existing evidence file (`evidence-exists`), a missing evidence directory
+(`evidence-directory-unavailable`), or any other refusal of the path
+(`evidence-unavailable`) refuses with `"execution":"not-attempted"` before
+anything runs; the parent creates the file new before launching the worker and
+removes it again unless a record is written to it.
 
 ## Deferred-stop binding policy (loader)
 
@@ -132,7 +135,11 @@ A zero memory limit is an input error. The parent reports only a complete
 protocol: exit 0, closed pipes, nothing discarded, empty stderr and a record
 whose module count, provider flag, main owner, preinit option and budget match
 the request. Anything else is `worker-deadline`, `worker-exit-failed` or
-`worker-protocol-incomplete`, without forwarding worker output.
+`worker-protocol-incomplete`, without forwarding worker output. Those lines,
+and a failed evidence write (`evidence-write-failed`), say
+`"execution":"unreported"`: the worker launched and may have executed guest
+instructions, so neither execution nor its absence is claimed. Only a refusal
+before the worker launches says `"not-attempted"`.
 
 ## Record
 

@@ -31,10 +31,7 @@ use crate::{
     tls::{self, EntryRequest, PoolConfig, ThreadPool, TlsModuleId},
 };
 use nw_kernel::{GuestClock, Services};
-use nw_loader::container::{
-    parameters::Kind,
-    sparse::linked::DiagnosticLinkedImage,
-};
+use nw_loader::container::{parameters::Kind, sparse::linked::DiagnosticLinkedImage};
 use nw_memory::{CleanupFailure, GuestVa, Memory};
 use std::{
     fmt,
@@ -230,8 +227,12 @@ impl<'a> StartupOwner<'a> {
         let mut workspace = 0;
         let built = (|| {
             let code = admit::admit_code(&image, profile, &mut workspace)?;
-            let parameters =
-                parameters::admit_parameters(&image, generation, profile.workspace, &mut workspace)?;
+            let parameters = parameters::admit_parameters(
+                &image,
+                generation,
+                profile.workspace,
+                &mut workspace,
+            )?;
             Ok((code, parameters))
         })();
         let (

@@ -9,9 +9,11 @@ use windows_sys::Win32::Security::Cryptography::{
 /// Fill `out` from the system-preferred cryptographic generator. O(n).
 pub fn fill(out: &mut [u8]) -> io::Result<()> {
     for chunk in out.chunks_mut(u32::MAX as usize) {
-        // SAFETY: `chunk` is a live, writable, exclusively borrowed buffer of
-        // exactly `chunk.len()` bytes, which fits in u32 by the chunk size. A
-        // null algorithm handle is required with BCRYPT_USE_SYSTEM_PREFERRED_RNG.
+        // SAFETY: `chunks_mut(u32::MAX as usize)` yields non-empty slices, so
+        // `chunk.as_mut_ptr()` is non-null, writable, and valid for `chunk.len()`
+        // bytes (which fits in `u32`). `BCryptGenRandom` writes synchronously and
+        // does not retain the pointer. A null algorithm handle is required with
+        // `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
         let status = unsafe {
             BCryptGenRandom(
                 std::ptr::null_mut(),

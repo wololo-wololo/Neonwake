@@ -1249,7 +1249,11 @@ fn a_run_refused_by_request_bounds_or_entry_kind_consumes_nothing() {
     };
     let d2 = dispatcher(&mut owner, &kernel);
     assert_eq!(
-        execution(owner.run(d2, &entry(owner.entry()), zero_steps).unwrap_err()),
+        execution(
+            owner
+                .run(d2, &entry(owner.entry()), zero_steps)
+                .unwrap_err()
+        ),
         Error::Limit
     );
     // Neither preflight refusal consumed the owner's single run.

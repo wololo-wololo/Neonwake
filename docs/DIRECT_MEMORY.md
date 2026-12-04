@@ -181,7 +181,7 @@ mappings, B live backings.
 | `DirectSize` | O(1) |
 | `DirectAllocate`, `DirectAllocateMain` | O(log A + k) plus one backing creation |
 | `DirectRelease` | O(log A + N) |
-| `VirtualReserve` | O(log N + k) planning + O(M(log N + log A) + N) audit; no topology edit |
+| `VirtualReserve` | O(log N + k) planning + O(M(log N + log A) + N + k log N) audit; no topology edit |
 | `DirectMap`, `DirectMapTyped` | O(N) alias check + O(log N + k) planning + O(M(log N + log A) + N + k(log A + log B)) audit + O(k log M) transaction + O(M log M) refreeze |
 | `FlexibleMap(Named)`, `MemoryUnmap`, `MemoryProtect`, `MemoryTypeProtect` | as `DirectMap` without the alias check |
 | `VirtualQuery` | O(M(log N + log A) + N) audit + O(log N) |
