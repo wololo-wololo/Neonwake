@@ -147,8 +147,10 @@ Each slot is one Neonwake container file:
   replaced by the next commit and is never read.
 - **Integrity.** A wrong magic, version, flag, length or checksum, a short or
   long file, or a file above the size bound loads as damaged. The provider
-  never overwrites or deletes a damaged file; recovering it is the user's
-  decision.
+  refuses a damaged slot during setup; recovering it is the user's decision.
+  The low-level `SaveStore::commit` is a replacement primitive whose caller
+  must first accept the existing target through `load`. It does not repeat
+  that check on each write.
 - **Windows.** There is no portable directory flush. The data is flushed
   before the rename and NTFS journals the rename, but the rename itself may
   reach the disk after the call returns.

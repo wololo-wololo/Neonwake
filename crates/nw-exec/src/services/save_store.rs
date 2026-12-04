@@ -21,8 +21,9 @@
 //! directory, flushes it to stable storage, renames it over the old file and,
 //! on Unix, flushes the directory. A crash or host error at any step leaves
 //! the previous complete file or the new complete file, never a mixture. A
-//! file that fails any container check loads as [`Load::Broken`] and is never
-//! overwritten or deleted here.
+//! file that fails any container check loads as [`Load::Broken`]. Provider
+//! setup refuses such a slot. The low-level [`SaveStore::commit`] method is
+//! an explicit replacement primitive; its caller validates the prior slot.
 //!
 //! Windows has no portable directory flush: the data is flushed before the
 //! rename and NTFS journals the rename itself, but the rename may reach the
@@ -186,6 +187,8 @@ impl SaveStore {
 
     /// Commits `data` (1 to [`MAX_DATA`] bytes) and the optional parameter
     /// record for `user`'s `slot`, replacing the previous file atomically.
+    /// The caller exclusively owns the profile and has accepted the existing
+    /// target through [`Self::load`]; this method does not revalidate it.
     /// O(n): one CRC pass and one sequential write of the image. An error
     /// before the rename leaves the previous file as the committed state;
     /// after it (a failed directory flush), the new file is in place but may
