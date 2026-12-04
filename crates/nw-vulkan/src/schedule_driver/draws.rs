@@ -3,8 +3,10 @@
 //! Guest draws).
 
 use super::Vulkan;
-use crate::check::{Bound, record_dispatch, storage_set_ranges};
-use crate::draw::{DrawPipeline, Pass, Raster, draw_pipeline, record_pass};
+use crate::check::{Bound, storage_set_ranges};
+use crate::draw::{
+    DrawPipeline, MAX_RESOLVE, Pass, Raster, Resolved, Targets, draw_pipeline, record_pass, targets,
+};
 use crate::gpu::Buffer;
 use crate::schedule::{Error, GuestDraw, Plan};
 use ash::vk;
@@ -19,13 +21,6 @@ use vk::{
 
 /// A batch's draw pipelines by vertex module, pixel module and cull state.
 pub(super) type DrawPipelines = HashMap<(*const Lowered, *const Lowered, Raster), DrawPipeline>;
-
-/// A recorded draw's host-visible buffers: its stages' control buffers and
-/// its resolve status.
-pub(super) struct RecordedDraw {
-    pub(super) controls: Vec<Buffer>,
-    pub(super) status: Buffer,
-}
 
 impl Vulkan {
     /// The pipeline of draw `d`, made once per batch for each module pair
@@ -79,7 +74,10 @@ impl Vulkan {
         // only target 0 and reading only params the vertex one exports.
         // `graphics_support` found the device runs both with one target,
         // and the checks above that every feature they need is enabled here
-        // and that their bindings fit the descriptor limits.
+        // and that their bindings fit the storage descriptor limits.
+        // Validation caps each stage at 32 guest buffers. Those buffers,
+        // one control binding and the pixel attachment fit the mandatory
+        // per-stage resource limit of 128.
         let pipeline = unsafe {
             draw_pipeline(
                 &mut self.gpu,
@@ -92,29 +90,33 @@ impl Vulkan {
         modules.push(d.pixel.module.clone());
         Ok(pipeline)
     }
-    /// Records draw `d` with `pipeline` and its resolve into the target.
+    /// Records draw `d` with `pipeline` and its resolve into the target,
+    /// drawing into the batch's `targets` (made at its first draw). Returns
+    /// the stages' host-visible control buffers.
     ///
     /// # Safety
     ///
     /// The caller must ensure that `cmd` came from `self.gpu.begin()` and is
-    /// recording outside rendering, that `buffers` holds this plan's local
-    /// buffers, that `pipeline` came from [`Self::draw_pipeline`] for `d`,
-    /// and that earlier accesses to `d`'s bindings are synchronized with its
-    /// graphics storage, index and compute accesses.
+    /// recording outside rendering, that `d` is the draw selected by this
+    /// operation in `plan`, that `buffers` holds this plan's local buffers,
+    /// that `pipeline` came from [`Self::draw_pipeline`] for `d`,
+    /// that earlier accesses to `d`'s bindings are synchronized with its
+    /// graphics storage, index and compute accesses, and that `targets` is
+    /// `None` or was made by this function for `plan` in this batch, whose
+    /// earlier commands are submitted before `cmd` on this queue.
     pub(super) unsafe fn guest_draw(
         &mut self,
         plan: &Plan,
         buffers: &[Buffer],
         cmd: vk::CommandBuffer,
-        d: &GuestDraw,
-        pipeline: DrawPipeline,
-    ) -> Result<RecordedDraw, Error> {
+        (d, pipeline): (&GuestDraw, DrawPipeline),
+        targets: &mut Option<Targets>,
+    ) -> Result<Vec<Buffer>, Error> {
         let l = self.limits;
         let [x, y, width, height] = d.viewport;
         let [vx, vy] = l.viewport_bounds_range;
-        let fits = d.width <= l.max_image_dimension2_d.min(l.max_framebuffer_width)
-            && d.height <= l.max_image_dimension2_d.min(l.max_framebuffer_height)
-            && width <= l.max_viewport_dimensions[0] as f32
+        // The images' extent is checked when `draw_targets` makes them.
+        let fits = width <= l.max_viewport_dimensions[0] as f32
             && height.abs() <= l.max_viewport_dimensions[1] as f32
             && vx <= x
             && x + width <= vy
@@ -159,27 +161,7 @@ impl Vulkan {
             sets[k] = unsafe { storage_set_ranges(&mut self.gpu, pipeline.sets[k], &bound) }?;
             controls.push(control);
         }
-        let pixels = d.width as usize * d.height as usize;
-        // SAFETY: nonzero sizes (`validate_draw` checked a nonempty target);
-        // storage and transfer usages only.
-        let (colors, depth, status) = unsafe {
-            (
-                self.gpu.buffer(
-                    pixels * 16,
-                    Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
-                    Memory::DEVICE_LOCAL,
-                )?,
-                self.gpu.buffer(
-                    (pixels * 2).next_multiple_of(4),
-                    Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
-                    Memory::DEVICE_LOCAL,
-                )?,
-                self.gpu
-                    .buffer(4, Usage::STORAGE_BUFFER, Memory::HOST_VISIBLE)?,
-            )
-        };
-        // SAFETY: new unmapped host-visible buffer of four bytes.
-        unsafe { self.gpu.upload(status, &[0; 4]) }?;
+        let targets = self.draw_targets(plan, targets)?;
         let indices = d.indices.map(|(i, wide)| {
             let s = plan.slices()[i];
             let kind = if wide {
@@ -190,13 +172,29 @@ impl Vulkan {
             (buffers[s.group], s.offset as u64, kind)
         });
         let [sx, sy, sw, sh] = d.scissor;
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: sx as i32,
+                y: sy as i32,
+            },
+            extent: vk::Extent2D {
+                width: sw,
+                height: sh,
+            },
+        };
+        let area = if sw == 0 || sh == 0 {
+            vk::Rect2D::default().extent(vk::Extent2D {
+                width: 1,
+                height: 1,
+            })
+        } else {
+            scissor
+        };
         let pass = Pass {
             pipeline,
             sets,
-            extent: vk::Extent2D {
-                width: d.width,
-                height: d.height,
-            },
+            targets,
+            area,
             viewport: vk::Viewport {
                 x,
                 y,
@@ -205,37 +203,26 @@ impl Vulkan {
                 min_depth: 0.0,
                 max_depth: 0.0,
             },
-            scissor: vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: sx as i32,
-                    y: sy as i32,
-                },
-                extent: vk::Extent2D {
-                    width: sw,
-                    height: sh,
-                },
-            },
+            scissor,
             vertices: d.vertices,
             instances: d.instances,
             indices,
-            colors,
-            depth,
         };
         // SAFETY: the preconditions give `cmd` and the synchronization of
         // the bindings' earlier writes with the draw's storage and index
         // reads, and `pipeline` from `draw_pipeline`. The sets above match
         // its layouts, and the modules check every buffer index against
         // `OpArrayLength` and read control words below `control_words()`,
-        // which validation checked against the control lengths. The extent
-        // is nonzero (validation) and within the image and framebuffer
-        // limits, the scissor inside it (validation) and the viewport within
-        // the viewport limits (both checked above), with zero depths. The
-        // index binding holds exactly `vertices` indices (validation) at a
-        // 4-aligned slice offset (admission) of a local buffer with index
-        // usage. Pipeline selection checked the enabled full-index-range
-        // feature for a UINT32 binding. `colors` and `depth` are new storage
-        // and transfer buffers that hold the render extent's pixels, with
-        // the depth copy padded to whole words.
+        // which validation checked against the control lengths. The targets
+        // cover the plan's nonempty scissors, with at least 1x1 for an empty
+        // one's render area. The validated target geometry bounds the
+        // nonnegative scissor offsets and endpoints to i32. The viewport is
+        // within the device's limits (checked above), with zero depths. The
+        // earlier passes in this batch each made their attachment writes
+        // available for compute reads, and their resolves only read the
+        // images in that stage. The index slice holds exactly `vertices`
+        // indices at a 4-aligned offset with index usage (admission), and
+        // pipeline selection checked the full index range for UINT32.
         unsafe { record_pass(&mut self.gpu, cmd, &pass) }?;
         // The draw's storage writes, before the host reads the statuses and
         // before the resolve writes the target, which may share a local
@@ -255,39 +242,58 @@ impl Vulkan {
             )
         };
         let target = plan.slices()[d.target];
-        // SAFETY: `record_dispatch` needs `cmd` recording outside rendering
-        // (precondition); `self.resolve` with four bindings and 12 push
-        // bytes, matching four buffers and three words; storage buffers of
-        // at most 2^27 bytes. A target of at most 8 MiB has at most 2^21
-        // pixels, so `colors` holds at most 2^25 bytes and `depth` 2^22
-        // bytes. The local buffer is at most 8 MiB and `status` four
-        // bytes. The shader skips invocations from `pixels` on and reads
-        // one `uvec4` and half a depth word per pixel. `record_pass` copies
-        // the pixels, initializes any depth padding and makes both buffers
-        // visible to compute reads. The resolve writes word `first + i`
-        // for pixel `i` inside the target slice of `pixels * 4` bytes at
-        // a 4-aligned offset (admission). The plan's barriers and the one
-        // above order earlier accesses to the target. At most 2^21 pixels
-        // need at most 32768 groups.
-        unsafe {
-            record_dispatch(
-                &mut self.gpu,
-                cmd,
-                self.resolve,
-                &[colors, depth, buffers[target.group], status],
-                &[pixels as u32, target.offset as u32 / 4, u32::from(d.bgra)],
-                None,
-                pixels.div_ceil(64) as u32,
-            )
-        }?;
-        // SAFETY: recording outside rendering; fixed stages.
-        unsafe {
-            self.gpu.barrier(
-                cmd,
-                (Stage::COMPUTE_SHADER, Flags::SHADER_STORAGE_WRITE),
-                (Stage::HOST, Flags::HOST_READ),
-            )
+        let into = Resolved {
+            buffer: buffers[target.group],
+            first: (target.offset / 4) as u32,
+            pitch: d.width,
+            bgra: d.bgra,
         };
-        Ok(RecordedDraw { controls, status })
+        // SAFETY: `cmd` records outside rendering (precondition) and
+        // `self.resolve` came from `Resolve::new` on `self.gpu`. `record_pass`
+        // left both targets in `SHADER_READ_ONLY_OPTIMAL` with the draw's
+        // writes visible to compute sampled reads. A nonempty scissor lies
+        // inside those images, and their checked extent bounds its sides
+        // by `MAX_RESOLVE`. The target slice holds `width * height` pixels
+        // at pitch `width` from the 4-byte-aligned offset `first * 4`, and
+        // validation puts every scissor pixel within it. The local buffer
+        // has storage usage and at most `MAX_BYTES` (2^26) bytes, within
+        // 2^27. The plan's barriers and the one above order earlier accesses
+        // to the target with compute writes.
+        unsafe {
+            self.resolve
+                .record(&mut self.gpu, cmd, &targets, scissor, &into)
+        }?;
+        Ok(controls)
+    }
+
+    /// The batch's draw targets, made at its first draw: big enough for
+    /// every draw's scissor (at least 1x1), checked against the device's
+    /// image, framebuffer and resolve limits.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If `*made` is `None`, a success returns, and stores in `made`, new
+    /// targets of the plan's validated draw extent, each side within
+    /// `maxImageDimension2D`, the framebuffer limit and [`MAX_RESOLVE`].
+    /// Otherwise it returns `*made` unchanged.
+    fn draw_targets(&mut self, plan: &Plan, made: &mut Option<Targets>) -> Result<Targets, Error> {
+        if let Some(t) = *made {
+            return Ok(t);
+        }
+        let l = self.limits;
+        let [width, height] = plan.draw_extent().ok_or(Error::Invalid)?;
+        let side = |n: u32, framebuffer: u32| {
+            n <= l.max_image_dimension2_d.min(framebuffer).min(MAX_RESOLVE)
+        };
+        if !side(width, l.max_framebuffer_width) || !side(height, l.max_framebuffer_height) {
+            return Err(Error::Unsupported);
+        }
+        // SAFETY: every device supports both formats with these usages and
+        // optimal tiling (`targets`' precondition, met by the spec's required
+        // format support). The plan's draw extent is nonzero and within
+        // the limits checked above.
+        let t = unsafe { targets(&mut self.gpu, vk::Extent2D { width, height }) }?;
+        *made = Some(t);
+        Ok(t)
     }
 }

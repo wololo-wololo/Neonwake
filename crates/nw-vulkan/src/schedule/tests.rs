@@ -62,7 +62,7 @@ fn cpu_readmission_rejects_foreign_memory_tokens_and_terminal_scheduler() {
 
 #[test]
 fn invalid_limits_are_rejected_before_device_discovery() {
-    for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, 64 * MAX_BYTES + 1)] {
+    for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, MAX_BUDGET + 1)] {
         assert!(matches!(
             Scheduler::new(
                 Memory::with_backend(64, Backend::Model),
@@ -635,6 +635,59 @@ fn invalid_operations_capacity_and_cpu_contention_never_reach_driver() {
     c.driver.done = 2;
     assert_eq!(c.poll(), Err(Error::CompletionUnknown));
 }
+/// A walk keeps its 8 MiB admission bound (`docs/FIRST_ACCESS.md`) after
+/// other admissions grew to 64 MiB: an 8 MiB readable mapping and the
+/// 8-byte output exceed it.
+#[test]
+fn a_walk_keeps_its_eight_mib_admission_bound() {
+    use crate::residency::{Walk, admit};
+    let m = Memory::with_backend(9 << 20, Backend::Model);
+    let map = |start, len| {
+        let id = m.allocate(len as usize).unwrap();
+        let range = ByteRange::new(GuestVa(start), len).unwrap();
+        (m.map(range, id, 0, Protection::ReadWrite).unwrap(), range)
+    };
+    let (_, readable) = map(0x10_0000, 8 << 20);
+    let (mapping, range) = map(0x100_0000, 8);
+    let output = Binding {
+        mapping,
+        range,
+        write: true,
+    };
+    let walk = Walk {
+        root: readable.start(),
+        selector: 0,
+        max_steps: 1,
+    };
+    let (snapshot, bindings, op) = admit(&m, &[readable], walk, output).unwrap();
+    let mut c = Core::new(Fake::default(), m.clone(), 1, MAX_BUDGET).unwrap();
+    assert_eq!(
+        c.submit_with_snapshot(&bindings, &[op], Some(snapshot)),
+        Err(Error::Capacity)
+    );
+    assert_eq!(c.driver.calls, 0);
+}
+/// A word operation runs in one dispatch of at most 65535 groups, so its
+/// slice holds at most `MAX_WORD_BYTES` now that a binding may be 64 MiB.
+#[test]
+fn word_slices_fit_one_dispatch() {
+    // 65535 groups of 64 words, then one block more.
+    let len = 65_535 * 256 + 256;
+    let m = Memory::with_backend(len as usize, Backend::Model);
+    let id = m.allocate(len as usize).unwrap();
+    let range = ByteRange::new(GuestVa(0x10_0000), len).unwrap();
+    let mapping = m.map(range, id, 0, Protection::ReadWrite).unwrap();
+    let mut c = Core::new(Fake::default(), m, 1, MAX_BUDGET).unwrap();
+    for (bytes, expected) in [(len, Err(Error::Unsupported)), (len - 256, Ok(()))] {
+        let b = Binding {
+            mapping,
+            range: ByteRange::new(range.start(), bytes).unwrap(),
+            write: true,
+        };
+        let result = c.submit(&[b], &[Operation::Transform { words: 0 }]);
+        assert_eq!(result.map(|_| ()), expected, "{bytes} bytes");
+    }
+}
 #[test]
 fn hazards_retain_all_reader_scopes_and_alias_backing_identity() {
     let slices = [
@@ -1125,6 +1178,7 @@ impl Plan {
                 after: Access::ComputeReadWrite,
             }]],
             guest: Guest::default(),
+            draw_extent: None,
         }
     }
     pub(crate) fn test_walk() -> Self {
@@ -1157,6 +1211,7 @@ impl Plan {
             }],
             barriers: vec![vec![]],
             guest: Guest::default(),
+            draw_extent: None,
         }
     }
 }
@@ -1242,6 +1297,7 @@ impl Plan {
             operations,
             barriers,
             guest: Guest::default(),
+            draw_extent: None,
         }
     }
 }
@@ -1405,6 +1461,230 @@ fn guest_triangle() -> GuestDraw {
     }
 }
 
+/// A writable target with precisely these dimensions, without a GPU.
+fn draw_target(width: u32, height: u32) -> (Memory, Binding) {
+    let len = u64::from(width) * u64::from(height) * 4;
+    let memory = Memory::with_backend(len as usize, Backend::Model);
+    let backing = memory.allocate(len as usize).unwrap();
+    let range = ByteRange::new(GuestVa(0x10_0000), len).unwrap();
+    let mapping = memory
+        .map(range, backing, 0, Protection::ReadWrite)
+        .unwrap();
+    (
+        memory,
+        Binding {
+            mapping,
+            range,
+            write: true,
+        },
+    )
+}
+
+#[test]
+fn unused_draw_records_never_size_images_or_invalidate_a_fill() {
+    let mut unused = guest_triangle();
+    unused.scissor = [0, 0, u32::MAX, u32::MAX];
+    unused.width = u32::MAX;
+    unused.height = u32::MAX;
+    unused.target = usize::MAX;
+    for records in [1, 8, 64] {
+        let (memory, binding) = draw_target(1, 1);
+        let mut core = Core::new(Fake::default(), memory.clone(), 1, 20).unwrap();
+        let token = core
+            .submit_planned(
+                &[binding],
+                &[Operation::Fill {
+                    target: 0,
+                    value: 0x1234_5678,
+                }],
+                None,
+                Guest {
+                    draws: vec![unused.clone(); records],
+                    ..Guest::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(core.stats.live_bytes, 20, "unused records {records}");
+        core.driver.done = token.value;
+        core.poll().unwrap();
+        let mut bytes = [0; 4];
+        memory
+            .read_exact(binding.range.start(), &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, 0x1234_5678u32.to_le_bytes());
+        core.finish().unwrap();
+    }
+}
+
+#[test]
+fn planned_draw_extent_uses_only_validated_operation_references() {
+    let (memory, binding) = draw_target(8, 8);
+    let mut draw = guest_triangle();
+    draw.width = 8;
+    draw.height = 8;
+    let mut unused = draw.clone();
+    unused.scissor = [u32::MAX; 4];
+    for (scissor, operations, expected) in [
+        (
+            [0, 0, 8, 8],
+            vec![Operation::Fill {
+                target: 0,
+                value: 0,
+            }],
+            None,
+        ),
+        (
+            [8, 7, 0, 1],
+            vec![Operation::GuestDraw { draw: 1 }],
+            Some([1, 1]),
+        ),
+        (
+            [7, 8, 1, 0],
+            vec![Operation::GuestDraw { draw: 1 }],
+            Some([1, 1]),
+        ),
+        (
+            [2, 3, 4, 2],
+            vec![Operation::GuestDraw { draw: 1 }; 8],
+            Some([6, 5]),
+        ),
+    ] {
+        draw.scissor = scissor;
+        let (plan, ownership, _) = prepare(
+            &memory,
+            &[binding],
+            &operations,
+            Guest {
+                draws: vec![unused.clone(), draw.clone()],
+                ..Guest::default()
+            },
+            MAX_BYTES,
+        )
+        .unwrap();
+        assert_eq!(plan.draw_extent(), expected);
+        drop((plan, ownership));
+    }
+    draw.scissor = [7, 0, 2, 1];
+    assert!(matches!(
+        prepare(
+            &memory,
+            &[binding],
+            &[Operation::GuestDraw { draw: 0 }],
+            Guest {
+                draws: vec![draw.clone()],
+                ..Guest::default()
+            },
+            MAX_BYTES,
+        ),
+        Err(Error::Invalid)
+    ));
+    draw.scissor = [0, 0, 1, 1];
+    assert!(matches!(
+        prepare(
+            &memory,
+            &[binding],
+            &[Operation::GuestDraw { draw: 0 }; MAX_OPERATIONS + 1],
+            Guest {
+                draws: vec![draw],
+                ..Guest::default()
+            },
+            MAX_BYTES,
+        ),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(draw_image_bytes(None), Ok(0));
+    assert_eq!(draw_image_bytes(Some([1, 1])), Ok(18));
+    assert_eq!(draw_image_bytes(Some([u32::MAX; 2])), Err(Error::Capacity));
+}
+
+/// The rejecting driver distinguishes admission from recording without
+/// pretending to render: exact budget reaches it; one byte less does not.
+fn check_draw_budget(draws: Vec<GuestDraw>, operations: Vec<Operation>, expected: usize) {
+    let (memory, binding) = draw_target(draws[0].width, draws[0].height);
+    for (budget, calls) in [(expected - 1, 0), (expected, 1)] {
+        let mut core = Core::new(
+            Fake {
+                prepare_error: true,
+                ..Fake::default()
+            },
+            memory.clone(),
+            1,
+            budget,
+        )
+        .unwrap();
+        assert_eq!(
+            core.submit_planned(
+                &[binding],
+                &operations,
+                None,
+                Guest {
+                    draws: draws.clone(),
+                    ..Guest::default()
+                },
+            ),
+            Err(Error::Capacity)
+        );
+        assert_eq!(core.driver.calls, calls, "budget {budget}");
+        // Both admission refusal and driver refusal release canonical ownership.
+        memory
+            .write_exact(binding.range.start(), &[0x5a; 4])
+            .unwrap();
+    }
+}
+
+#[test]
+fn shared_draw_images_charge_one_cross_combined_extent_and_per_draw_controls() {
+    let mut draw = guest_triangle();
+    draw.width = 8;
+    draw.height = 8;
+    draw.scissor = [2, 3, 4, 2];
+    let control = (draw.vertex.control.len() + draw.pixel.control.len()) * 4;
+    for count in [1, 8, 64] {
+        // Canonical target: 256 bytes with five representations. Scratch
+        // image: right edge 6, bottom edge 5, 16-byte color plus 2-byte depth.
+        let expected = 1280 + 540 + count * control;
+        check_draw_budget(
+            vec![draw.clone()],
+            vec![Operation::GuestDraw { draw: 0 }; count],
+            expected,
+        );
+        eprintln!(
+            "{count} draw references: scratch 540 bytes, controls {} bytes",
+            count * control
+        );
+    }
+    let mut empty = draw.clone();
+    empty.scissor = [8, 8, 0, 0];
+    check_draw_budget(
+        vec![empty],
+        vec![Operation::GuestDraw { draw: 0 }],
+        1280 + 18 + control,
+    );
+    // The full operation bound remains admitted for repeated references.
+    check_draw_budget(
+        vec![draw.clone()],
+        vec![Operation::GuestDraw { draw: 0 }; MAX_OPERATIONS],
+        1280 + 540 + MAX_OPERATIONS * control,
+    );
+    draw.width = 64;
+    draw.height = 1;
+    draw.scissor = [48, 0, 16, 1];
+    let mut tall = draw.clone();
+    tall.width = 1;
+    tall.height = 64;
+    tall.scissor = [0, 48, 1, 16];
+    // Two individually narrow draws need a 64x64 shared rectangle, not
+    // the sum of their areas or the largest individual area.
+    check_draw_budget(
+        vec![draw, tall],
+        vec![
+            Operation::GuestDraw { draw: 0 },
+            Operation::GuestDraw { draw: 1 },
+        ],
+        1280 + 73728 + 2 * control,
+    );
+}
+
 #[test]
 fn draw_extent_overflow_is_refused_before_recording() {
     let mut draw = guest_triangle();
@@ -1566,10 +1846,11 @@ fn repeated_draw_bindings_keep_one_dependency_per_access_pair() {
 
 #[test]
 fn draw_work_caps_each_draw_and_the_batch() {
-    let vertex_cap = MAX_DRAW_VERTEX_WORK as u32;
+    // The logical work profile is independent of the enlarged binding budget.
+    let vertex_cap = 2_097_152;
     assert_eq!(
         draw_work(vertex_cap, 1, [0; 2]),
-        Ok((MAX_DRAW_VERTEX_WORK, 0))
+        Ok((u64::from(vertex_cap), 0))
     );
     assert_eq!(draw_work(vertex_cap + 1, 1, [0; 2]), Err(Error::Capacity));
 
@@ -1599,7 +1880,7 @@ fn draw_work_caps_each_draw_and_the_batch() {
 
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
-fn odd_depth_word_draw_preserves_exact_coverage() {
+fn odd_sized_draw_preserves_exact_coverage() {
     use std::time::{Duration, Instant};
 
     let (memory, mut binding, _) = fixture(Backend::Model);
