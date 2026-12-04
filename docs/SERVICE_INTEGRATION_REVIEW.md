@@ -63,6 +63,12 @@ and descriptor hazard queries cost O(log M + B), with B at most 64 batch
 bindings; a flush empties the batch so descriptor materialization retries at
 most once for the current command prefix.
 
+Draw admission caps aggregate per-batch work at 2,097,152 logical vertex/index
+items and 67,108,864 triangle/scissor candidate samples before coverage or
+culling. Checked work estimates precede dependency expansion; stage bindings
+are bounded and identical dependency accesses are coalesced. These are
+admission limits, not measured performance guarantees.
+
 ## Fixture admission and failure evidence
 
 Concurrent draw readers may legitimately make nonblocking admission return Busy.
@@ -88,7 +94,60 @@ profiles remain deliberately narrow; unsupported calls continue to refuse.
 Controller and audio host-device behavior beyond the documented fixtures remains
 separate. Hardware validation on one NVIDIA GPU does not establish other vendors.
 
-Final executable evidence and source revision are recorded below after the
-review corrections are frozen. Earlier failed integration fixtures and a
-resource-exhausted release link are retained locally and excluded from passing
-results.
+## Final validation
+
+Runtime/test source: `7783cb9f2371af3e26cfc220c7742b6f8507fb31`. The subsequent evidence-only
+commit changes this document. The frozen source passed formatting, workspace
+check/build, warnings-as-errors Clippy, synthetic replay and CLI status checks.
+
+| Check | Passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| Windows workspace debug | 1619 | 0 | 148 |
+| Windows workspace release | 1619 | 0 | 148 |
+| Host/memory fault injection | 110 | 0 | 4 |
+| GPU services debug, explicitly included | 31 | 0 | 0 |
+| GPU services release, explicitly included | 31 | 0 | 0 |
+| Vulkan/replay debug, explicitly included | 248 | 0 | 0 |
+| Vulkan/replay release, explicitly included | 248 | 0 | 0 |
+
+The workspace checks enable `nw-exec/gpu`; hardware suites explicitly use
+`--include-ignored --test-threads=1`. Default ignored tests are not silently
+counted as passed. The host/memory check enables `nw-memory/fault-injection`.
+Local debug/test builds disable debug symbols and incremental compilation;
+the release profile remains the repository default. Rust stays pinned to 1.98.1.
+
+Hardware: RTX 5090, driver 617.42, Vulkan SDK 1.4.363.1, with implicit overlay
+layers disabled and Khronos core/synchronization validation retained. All 13
+SPIR-V binaries pass `spirv-val --target-env vulkan1.3`. The new resolve binary
+reproduces exactly with `glslc --target-env=vulkan1.3 -O` (SHA256
+`E620C83D0B6689D726CA915F035122F2DB2F48AB03DCB6EC69902BC6F14746EE`).
+
+The final 100-repetition sweep ran 600 fresh processes and
+55,700 passing tests, with zero failures. Each repetition runs the
+executor CPU unit suite alongside sequential machine-service, GPU-service,
+draw, submission and odd-depth suites; only one GPU process runs at a time.
+The CPU suite excludes 19 optional tests by default (1,900
+repeated exclusions). The GPU-service suite explicitly runs the 17 excluded
+GPU cases; the host-audio-device test and optional read-latency measurement
+remain unrun.
+Source revision and all five executable hashes match before and after the sweep.
+This repetition is correctness evidence, not a throughput benchmark.
+
+Twenty-nine isolated compiled behavioral mutations were caught: eight
+service/startup/catalog and eight GPU command mutations at `82a4cb70`, then
+thirteen draw/descriptor mutations at `9c15d6f9`. Compiler errors are not counted;
+all mutations were restored. The final clean checks above include the later
+fixture corrections and reviewed draw extraction/integration.
+
+Both exact-source Windows/Ubuntu CI runs passed:
+[PR CI](https://github.com/wololo-wololo/Neonwake/actions/runs/47340901365) and
+[branch CI](https://github.com/wololo-wololo/Neonwake/actions/runs/47340896421).
+Independent review covered source, integration resolutions, costs and unsafe
+ownership/lifetime boundaries. Local raw logs, mutation restoration hashes and
+repetition records are retained under ignored `local/`.
+
+Earlier failed integration fixtures, the duplicate CI admission conflict,
+missing local validation-layer setup and a resource-exhausted release link are
+retained locally and excluded from passing results. The historical CI conflict
+source remains unproven as described above. Wide-index feature absence and
+other GPU vendors are not hardware-covered by this adapter.
