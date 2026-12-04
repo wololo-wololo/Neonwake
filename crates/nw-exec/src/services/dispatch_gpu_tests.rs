@@ -187,6 +187,8 @@ fn each_device(mut test: impl FnMut(Memory, Provider)) {
             continue;
         };
         devices += 1;
+        // Names the device each run used, so a log shows which GPUs a test
+        // covered; a device whose scheduler does not open is skipped.
         eprintln!(
             "device {i}: vendor {:#06x} device {:#06x}",
             profile.vendor, profile.device
@@ -1996,7 +1998,12 @@ fn add_dispatch(out: u64, addend: u32) -> Vec<u32> {
 /// the guest's copy reads that buffer into the second one, and an event
 /// and a range acquire over the copy close the compute command buffer.
 /// A flip built on the draw command buffer then shows the copy. Each read
-/// sees the write before it in command order, across both queues.
+/// sees the write before it in command order, across both queues. The
+/// dispatch and the copy use the same guest addresses, so the batch's
+/// hazards order them even without the acquire: this pins the end-to-end
+/// order through the builders, and `nw-vulkan`'s
+/// `code_written_through_an_alias_runs_after_the_barrier` pins the
+/// aliased case.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]

@@ -236,6 +236,64 @@ fn changed_code_recompiles_and_a_reused_program_hits() {
     }
 }
 
+/// Code written through one alias of a backing and run through another
+/// after the compute barrier (the compute partial flush, then an acquire):
+/// the program read for the dispatch is the one the copy wrote, because
+/// the executor compares canonical bytes, not guest addresses, before it
+/// reads code from canonical memory.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn code_written_through_an_alias_runs_after_the_barrier() {
+    use nw_gpu::builder::{ACQUIRE_CACHE, CS_PARTIAL_FLUSH, acquire, event};
+    const ALIASED: u64 = 0x10_0050_0000;
+    const ALIAS: u64 = 0x10_0060_0000;
+    let input: Vec<u32> = (0..WORDS as u32).collect();
+    let m = memory();
+    let backing = m.allocate(4096).unwrap();
+    for base in [ALIASED, ALIAS] {
+        let range = ByteRange::new(GuestVa(base), 4096).unwrap();
+        m.map(range, backing, 0, Protection::ReadWrite).unwrap();
+    }
+    // The new program takes its addend from an inline constant.
+    let mut new = program();
+    new[5] = vop2(0x25, 1, inline_u32(40), 1);
+    let len = new.len() as u32 * 4;
+    for (device, mut scheduler) in schedulers(&m) {
+        m.write_exact(GuestVa(ALIASED), &bytes(&program())).unwrap();
+        m.write_exact(GuestVa(C), &bytes(&new)).unwrap();
+        let mut executor = Executor::new(scheduler.device_waves());
+        let words = [
+            compute_program(
+                ALIASED,
+                [THREADS, 1, 1],
+                0,
+                rsrc2(9, [true, false, false], 1, 0),
+            ),
+            write_data(A, &input),
+            copy(C, ALIAS, len),
+            event(CS_PARTIAL_FLUSH).unwrap().to_vec(),
+            acquire(ACQUIRE_CACHE, 0, 0).unwrap().to_vec(),
+            user_data(&user(A, B, 2)),
+            dispatch([GROUPS, 1, 1], false),
+        ]
+        .concat();
+        let decoded = decode_submission(&m, &words);
+        match executor.execute(&mut scheduler, &decoded) {
+            Ok(report) => assert_eq!(report.dispatches, 1),
+            Err(Error::Wave { .. }) => continue,
+            Err(error) => panic!("device {device}: {error:?}"),
+        }
+        assert_eq!(
+            read(&m, B, WORDS),
+            input.iter().map(|v| v + 40).collect::<Vec<_>>(),
+            "device {device}: the copied program ran"
+        );
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+        eprintln!("device {device}: passed");
+    }
+}
+
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn unexecutable_commands_are_refused_after_earlier_work_publishes() {

@@ -118,13 +118,19 @@ pub const STALL: [u32; 2] = [pm4::make_unchecked(2, op::PFP_SYNC_ME, 0), 0];
 pub mod gcr {
     /// `GL1_RANGE` = 2: act on the coherence range only.
     pub const GL1_RANGE: u32 = 2 << 2;
+    /// Invalidate the metadata cache.
     pub const GLM_INV: u32 = 1 << 5;
+    /// Invalidate the scalar cache.
     pub const GLK_INV: u32 = 1 << 7;
+    /// Invalidate the vector L0 cache.
     pub const GLV_INV: u32 = 1 << 8;
+    /// Invalidate the GL1 cache.
     pub const GL1_INV: u32 = 1 << 9;
     /// `GL2_RANGE` = 2: act on the coherence range only.
     pub const GL2_RANGE: u32 = 2 << 11;
+    /// Invalidate the GL2 cache.
     pub const GL2_INV: u32 = 1 << 14;
+    /// Write back the GL2 cache.
     pub const GL2_WB: u32 = 1 << 15;
     /// `SEQ` = 2: the actions in reverse order.
     pub const SEQ_REVERSE: u32 = 2 << 16;
@@ -144,8 +150,8 @@ pub const ACQUIRE_CACHE: u32 = gcr::GL1_RANGE
     | gcr::GL2_INV
     | gcr::GL2_WB
     | gcr::SEQ_REVERSE;
-/// The poll interval an acquire call passes, written unchanged. It only
-/// paces the command processor's coherence polling.
+/// The one poll interval the acquire builder accepts, written unchanged. It
+/// only paces the command processor's coherence polling.
 pub const ACQUIRE_POLL: u32 = 0x190;
 /// Dwords of an `ACQUIRE_MEM` packet, header included.
 pub const ACQUIRE_DWORDS: usize = 8;

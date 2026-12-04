@@ -21,7 +21,7 @@ use crate::schedule::{
 use nw_gpu::builder::Flip;
 use nw_gpu::decode::{Compare, Decoded, Groups, Op};
 use nw_gpu::ordered::{ComputeLaunch, LaunchError, Ordered};
-use nw_memory::{ByteRange, GuestVa, Memory};
+use nw_memory::{BackingId, ByteRange, GuestVa, Mapping, Memory};
 use nw_shader::module_cache::{self, Lowering, ModuleCache};
 use nw_shader::ssa::Stage;
 use nw_shader::ssa::SystemValue;
@@ -112,6 +112,8 @@ struct Batch {
     /// The first command with an operation in this batch.
     first: Option<usize>,
     bindings: Vec<Binding>,
+    /// Each binding's canonical bytes, in binding order.
+    canonical: Vec<Canonical>,
     /// Bound ranges by start: (end, binding index).
     ranges: BTreeMap<u64, (u64, usize)>,
     bytes: usize,
@@ -125,6 +127,35 @@ enum Bound {
     Index(usize),
     /// Partially overlaps a range of the batch, or the batch is full.
     Flush,
+}
+
+/// A guest range's canonical identity: its backing and its byte range in
+/// that backing. Two guest addresses alias exactly when these overlap.
+#[derive(Clone, Copy)]
+struct Canonical {
+    backing: BackingId,
+    start: u64,
+    end: u64,
+}
+
+impl Canonical {
+    /// The canonical bytes of `range`, which lies inside `mapping`. Takes
+    /// and drops a nonblocking read lease, the only way to learn the
+    /// backing. O(log M) for M mappings.
+    fn of(memory: &Memory, mapping: Mapping, range: ByteRange) -> Result<Self, nw_memory::Error> {
+        let lease = memory.try_lease_read(mapping)?;
+        let (backing, _) = lease.backing_version()?;
+        let start = lease.backing_offset() as u64 + (range.start().0 - mapping.range().start().0);
+        Ok(Self {
+            backing,
+            start,
+            end: start + range.len(),
+        })
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.backing == other.backing && self.start < other.end && other.start < self.end
+    }
 }
 
 impl Batch {
@@ -154,6 +185,7 @@ impl Batch {
             return Ok(Bound::Flush);
         }
         let mapping = memory.resolve(range)?;
+        self.canonical.push(Canonical::of(memory, mapping, range)?);
         self.ranges.insert(start, (end, self.bindings.len()));
         self.bytes += len;
         self.bindings.push(Binding {
@@ -164,22 +196,29 @@ impl Batch {
         Ok(Bound::Index(self.bindings.len() - 1))
     }
 
-    /// Whether an output of this batch overlaps `[start, end)`. O(log b).
-    fn outputs_overlap(&self, start: u64, end: u64) -> bool {
-        let before = self
-            .ranges
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(_, &(e, i))| e > start && self.bindings[i].write);
-        before
-            || self
-                .ranges
-                .range(start..end)
-                .any(|(_, &(_, i))| self.bindings[i].write)
+    /// Whether an output of this batch writes bytes of `range`, inside
+    /// `mapping`, through any alias: compared by backing, not by guest
+    /// address. O(log M + b) for b <= `MAX_BINDINGS` bindings.
+    fn outputs_overlap(
+        &self,
+        memory: &Memory,
+        mapping: Mapping,
+        range: ByteRange,
+    ) -> Result<bool, nw_memory::Error> {
+        if !self.bindings.iter().any(|b| b.write) {
+            return Ok(false);
+        }
+        let query = Canonical::of(memory, mapping, range)?;
+        Ok(self
+            .bindings
+            .iter()
+            .zip(&self.canonical)
+            .any(|(b, &c)| b.write && c.overlaps(query)))
     }
 
     /// Removes the bindings from index `len` on.
     fn truncate(&mut self, len: usize) {
+        self.canonical.truncate(len);
         for binding in self.bindings.drain(len..) {
             self.ranges.remove(&binding.range.start().0);
             self.bytes -= binding.range.len() as usize;
@@ -272,7 +311,9 @@ impl Executor {
     /// error stops the submission there.
     ///
     /// For C commands, V register values, B bindings per batch and O
-    /// operations: O(V log V + C log V + C log B) host work, plus each
+    /// operations: O(V log V + C log V + C log B) host work, O(log M + B)
+    /// for each code range and descriptor word checked against the batch's
+    /// writes (M mappings, B <= `MAX_BINDINGS`), plus each
     /// program's compilation on a module-cache miss, each batch's
     /// scheduler admission and each flip's `present`.
     pub fn execute_presenting(
@@ -334,7 +375,8 @@ impl Executor {
             // Every operation already waits for the earlier accesses it
             // conflicts with, and batches publish in order: these only
             // order and flush caches the host does not have. Every access
-            // run here is tracked, so an acquire is already one full memory
+            // run here is tracked by canonical backing, aliases included,
+            // so an acquire is already one full memory
             // barrier in command order, a superset of its range and cache
             // actions (docs/GPU_SCHEDULING.md).
             Op::Event { .. } | Op::Acquire => {}
@@ -504,9 +546,12 @@ impl Executor {
         let end = code.range().start().0 + code.range().len();
         let len = (end - launch.shader.0).min(MAX_PROGRAM_BYTES) & !3;
         let code_range = ByteRange::new(launch.shader, len).map_err(memory_error)?;
-        // Code an earlier command of this batch writes is read after that
-        // command publishes.
-        if batch.outputs_overlap(launch.shader.0, launch.shader.0 + len) {
+        // Code an earlier command of this batch writes, through any alias,
+        // is read after that command publishes.
+        if batch
+            .outputs_overlap(scheduler.memory(), code, code_range)
+            .map_err(memory_error)?
+        {
             self.flush(scheduler, batch, command, report)?;
         }
         let lowered = self
@@ -544,11 +589,23 @@ impl Executor {
                 command,
                 what: "descriptors",
             })?;
-            // Descriptors written by unpublished work of this batch are read
-            // again once it has published.
-            if !batch.operations.is_empty()
-                && reads.iter().any(|&a| batch.outputs_overlap(a, a + 4))
-            {
+            // Descriptors written by unpublished work of this batch, through
+            // any alias, are read again once it has published.
+            let mut stale = false;
+            if !batch.operations.is_empty() {
+                for &a in &reads {
+                    let word = ByteRange::new(GuestVa(a), 4).map_err(memory_error)?;
+                    let mapping = memory.resolve(word).map_err(memory_error)?;
+                    if batch
+                        .outputs_overlap(memory, mapping, word)
+                        .map_err(memory_error)?
+                    {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
+            if stale {
                 self.flush(scheduler, batch, command, report)?;
                 continue;
             }
