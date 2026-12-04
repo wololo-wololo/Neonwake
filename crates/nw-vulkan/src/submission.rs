@@ -112,6 +112,13 @@ pub struct Executor {
     timeout: Duration,
 }
 
+/// The bytes a batch fills before a command whose bindings would exceed
+/// them starts a new batch (the admission limit before display-sized draw
+/// targets), so commands within it batch as before. A command that needs
+/// more, such as a draw into a 3840x2160 target, gets a batch of its own,
+/// up to [`MAX_BYTES`].
+const BATCH_BYTES: usize = 8 * 1024 * 1024;
+
 /// The binding set, operations and side tables of the batch being built.
 #[derive(Default)]
 struct Batch {
@@ -167,12 +174,16 @@ impl Canonical {
 
 impl Batch {
     /// The index of a binding of exactly `range`, adding one if no bound
-    /// range overlaps it. O(log b) for b bindings.
+    /// range overlaps it. `mark` is the number of bindings the batch held
+    /// before the current command: a command joins a nonempty batch only
+    /// within [`BATCH_BYTES`], and alone may bind up to [`MAX_BYTES`].
+    /// O(log b) for b bindings.
     fn bind(
         &mut self,
         memory: &Memory,
         range: ByteRange,
         write: bool,
+        mark: usize,
     ) -> Result<Bound, nw_memory::Error> {
         let (start, end) = (range.start().0, range.start().0 + range.len());
         if let Some((&s, &(e, index))) = self.ranges.range(..=start).next_back()
@@ -188,7 +199,11 @@ impl Batch {
             return Ok(Bound::Flush);
         }
         let len = usize::try_from(range.len()).unwrap_or(usize::MAX);
-        if self.bindings.len() == MAX_BINDINGS || self.bytes.saturating_add(len) > MAX_BYTES {
+        let total = self.bytes.saturating_add(len);
+        if self.bindings.len() == MAX_BINDINGS
+            || total > MAX_BYTES
+            || (mark > 0 && total > BATCH_BYTES)
+        {
             return Ok(Bound::Flush);
         }
         let mapping = memory.resolve(range)?;
@@ -560,7 +575,7 @@ impl Executor {
             let mut indices = Vec::with_capacity(ranges.len());
             for &(range, write) in ranges {
                 match batch
-                    .bind(scheduler.memory(), range, write)
+                    .bind(scheduler.memory(), range, write, mark)
                     .map_err(|error| Error::Memory { command, error })?
                 {
                     Bound::Index(i) => indices.push(i),

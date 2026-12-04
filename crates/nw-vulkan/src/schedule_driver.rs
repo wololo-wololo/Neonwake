@@ -39,8 +39,8 @@ pub(crate) struct Vulkan {
     guard: ComputePipeline,
     // `residency.comp`: four storage buffers and 24 bytes of push constants.
     residency: ComputePipeline,
-    // `resolve.comp`: four storage buffers and 12 bytes of push constants.
-    resolve: ComputePipeline,
+    // `resolve.comp`, which writes guest draws into their targets.
+    resolve: crate::draw::Resolve,
     // The triangle pipeline with fetched vertices.
     draw: vk::Pipeline,
     next_batch: u64,
@@ -71,8 +71,6 @@ pub(crate) struct Batch {
     guards: Vec<(Buffer, Guard)>,
     // Host-visible control buffers holding each guest shader's status.
     statuses: Vec<Buffer>,
-    // Each guest draw's host-visible `resolve.comp` status.
-    colors: Vec<Buffer>,
     // Guest modules, retained until the batch retires.
     _modules: Vec<Arc<Lowered>>,
 }
@@ -186,14 +184,13 @@ impl Vulkan {
         // needs an instance extension. Family supports graphics and compute
         // and belongs to the physical device from this context.
         let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
-        // SAFETY: the four authored compute shaders were built for Vulkan 1.3
+        // SAFETY: the three authored compute shaders were built for Vulkan 1.3
         // and validated with `spirv-val`, use only the `Shader` capability, and
         // declare `main` with a literal workgroup of 64 or 1 invocations. The
         // binding and push sizes match their sources: `schedule.comp` has one
         // storage buffer and four `uint` push constants, `guard.comp` two
-        // storage buffers and three, `residency.comp` four and six,
-        // `resolve.comp` four and three.
-        let (schedule, guard, residency, resolve) = unsafe {
+        // storage buffers and three, `residency.comp` four and six.
+        let (schedule, guard, residency) = unsafe {
             (
                 compute_pipeline(
                     &mut gpu,
@@ -216,15 +213,9 @@ impl Vulkan {
                     24,
                     None,
                 )?,
-                compute_pipeline(
-                    &mut gpu,
-                    include_bytes!("../shaders/resolve.comp.spv"),
-                    4,
-                    12,
-                    None,
-                )?,
             )
         };
+        let resolve = crate::draw::Resolve::new(&mut gpu)?;
         // SAFETY: `record_draw` is its only user, and renders to the single
         // attachment it requires.
         let draw = unsafe { triangle_pipeline(&mut gpu, true) }?;
@@ -322,12 +313,13 @@ impl Vulkan {
         commands.push(upload);
         let mut guards = Vec::new();
         let mut statuses = Vec::new();
-        let mut colors = Vec::new();
         let mut modules: Vec<Arc<Lowered>> = Vec::new();
         // One pipeline per distinct module of this batch, retired with it.
         let mut pipelines: HashMap<*const Lowered, (ComputePipeline, u32)> = HashMap::new();
         // One per distinct module pair and cull state.
         let mut draws: draws::DrawPipelines = HashMap::new();
+        // The batch's draw targets, made at its first draw.
+        let mut targets = None;
         for (i, &op) in plan.operations().iter().enumerate() {
             let cmd = self.gpu.begin()?;
             for d in &plan.barriers()[i] {
@@ -405,8 +397,9 @@ impl Vulkan {
                     // - a pipeline from `self.gpu` matching the buffers and push
                     //   words: `self.residency` has four bindings and 24 bytes.
                     // - storage buffers of at most 2^27 bytes: the arena, table
-                    //   and output group are bounded by the 8 MiB admission limit,
-                    //   and `checked` has 20 bytes; all have STORAGE_BUFFER usage.
+                    //   and output group are bounded by the 8 MiB walk
+                    //   admission limit, and `checked` has 20 bytes; all have
+                    //   STORAGE_BUFFER usage.
                     // - one group, and in-bounds accesses: the shader checks every
                     //   arena index against the arena length, reads only `rows`
                     //   six-word table rows, writes the five `checked` words,
@@ -701,9 +694,13 @@ impl Vulkan {
                     // before its graphics storage, index and compute
                     // accesses (`accesses`). `buffers` are this plan's local
                     // buffers, and `pipeline` was made for `d`'s modules.
-                    let recorded = unsafe { self.guest_draw(plan, &buffers, cmd, d, pipeline) }?;
-                    statuses.extend(recorded.controls);
-                    colors.push(recorded.status);
+                    // `targets` is this batch's, made by `guest_draw` for
+                    // `plan`, and the batch's command buffers are submitted
+                    // in recording order.
+                    let controls = unsafe {
+                        self.guest_draw(plan, &buffers, cmd, (d, pipeline), &mut targets)
+                    }?;
+                    statuses.extend(controls);
                 }
             }
             // SAFETY: `cmd` came from `begin`. Every helper above that renders
@@ -752,7 +749,6 @@ impl Vulkan {
             readbacks,
             guards,
             statuses,
-            colors,
             _modules: modules,
         })
     }
@@ -814,9 +810,9 @@ impl Vulkan {
         // SAFETY: `cmd` records outside rendering, by the precondition.
         // `self.guard` has two bindings and 12 push bytes, matching two buffers
         // and three words. Both are STORAGE_BUFFERs of `self.gpu`, of at most
-        // 8 MiB. Admission checked that the argument slice holds 12 or 16 bytes
-        // from `offset`, and the shader reads only those words and writes the
-        // five words of `checked`, with one group. The precondition orders
+        // `MAX_BYTES` (64 MiB). Admission checked that the argument slice
+        // holds 12 or 16 bytes from `offset`, and the shader reads only those
+        // words and writes the five words of `checked`, with one group. The precondition orders
         // earlier writes to the arguments; `checked` is new.
         unsafe {
             record_dispatch(
@@ -875,11 +871,13 @@ impl Vulkan {
         // - a pipeline from `self.gpu` matching the buffers and push words:
         //   `self.schedule` has one binding and 16 push bytes.
         // - storage buffers of at most 2^27 bytes: local buffers are
-        //   STORAGE_BUFFERs of at most 8 MiB, the admission limit.
+        //   STORAGE_BUFFERs of at most `MAX_BYTES` (64 MiB), the admission
+        //   limit.
         // - group limits and in-bounds accesses: admission checked a nonempty
-        //   word-aligned slice inside the buffer of at most 8 MiB, so `groups`
-        //   is 1-32768. The shader skips words past `count`, so `groups` groups
-        //   of 64 words cover the slice and stay inside it. An indirect buffer
+        //   word-aligned slice of at most `MAX_WORD_BYTES` (65535 * 256)
+        //   inside the buffer, so `groups` is 1-65535. The shader skips words
+        //   past `count`, so `groups` groups of 64 words cover the slice and
+        //   stay inside it. An indirect buffer
         //   from `guard` holds at most `groups` groups or zero work, has
         //   INDIRECT_BUFFER usage, and its barrier makes it visible.
         unsafe {
@@ -998,14 +996,6 @@ impl Driver for Vulkan {
                 .ok_or(Error::Invalid)?;
             if status != 0 {
                 return Err(Error::GuestStatus(status));
-            }
-        }
-        for &status in &batch.colors {
-            // SAFETY: the same completion proof; the upload initialized the
-            // word, and the resolve's barrier made its writes available to
-            // HOST before the batch's final signal.
-            if unsafe { self.gpu.download(status) }? != [0; 4] {
-                return Err(Error::GuestColor);
             }
         }
         batch

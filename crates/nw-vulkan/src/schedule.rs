@@ -11,9 +11,22 @@ pub(crate) mod tests;
 
 pub const MAX_BINDINGS: usize = 64;
 pub const MAX_OPERATIONS: usize = 256;
-pub const MAX_BYTES: usize = 8 * 1024 * 1024;
-/// Logical vertex-index items per batch, one per word of the binding budget.
-const MAX_DRAW_VERTEX_WORK: u64 = (MAX_BYTES / 4) as u64;
+/// Summed binding bytes of one admission: room for a 3840x2160 8-bit
+/// color target (31.6 MiB) with its programs' buffers, and at most the
+/// 2^27-byte minimum `maxStorageBufferRange` the driver binds a backing
+/// group (or all of them, for a walk) within.
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Summed binding bytes of a residency walk's admission.
+const WALK_BYTES: usize = 8 * 1024 * 1024;
+/// The largest logical byte budget a scheduler accepts.
+pub const MAX_BUDGET: usize = 512 * 1024 * 1024;
+/// The longest slice a word operation transforms: 65535 groups of 256
+/// bytes, the minimum `maxComputeWorkGroupCount`.
+const MAX_WORD_BYTES: usize = 65_535 * 256;
+/// Logical vertex-index items per batch: one per word of an 8 MiB binding
+/// budget. Larger targets (`MAX_BYTES`) do not raise the vertex work a
+/// batch may run.
+const MAX_DRAW_VERTEX_WORK: u64 = (8 * 1024 * 1024 / 4) as u64;
 /// Logical triangle/scissor pixel work per batch, before coverage or culling.
 const MAX_DRAW_RASTER_WORK: u64 = 64 * 1024 * 1024;
 /// Walk outcomes kept for `status`; older ones are forgotten (`StaleToken`).
@@ -47,10 +60,6 @@ pub enum Error {
     /// A guest indirect dispatch asked for more groups than the host runs
     /// on an axis. Its batch is cancelled unpublished.
     GuestGroups,
-    /// A guest draw wrote a color its target's format holds only through a
-    /// conversion the host does not model exactly (`resolve.comp`). Its
-    /// batch is cancelled unpublished.
-    GuestColor,
 }
 impl Error {
     /// Whether this is a walk's own result rather than a failure of the run:
@@ -65,7 +74,6 @@ impl Error {
                 | Self::TraversalDepth
                 | Self::GuestStatus(_)
                 | Self::GuestGroups
-                | Self::GuestColor
         )
     }
 }
@@ -737,11 +745,11 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
             Operation::Fill { target, .. } => {
                 slice(target)?;
             }
-            Operation::Word { words, .. } => {
-                slice(words)?;
-            }
-            Operation::Transform { words } => {
-                slice(words)?;
+            // One `schedule.comp` group a 256-byte block, at most 65535.
+            Operation::Word { words, .. } | Operation::Transform { words } => {
+                if slice(words)?.len > MAX_WORD_BYTES {
+                    return Err(Error::Unsupported);
+                }
             }
             Operation::Copy { source, target } => {
                 let (s, t) = (slice(source)?, slice(target)?);
@@ -764,7 +772,9 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
                 }
             }
             Operation::DispatchIndirect { words, arguments } => {
-                slice(words)?;
+                if slice(words)?.len > MAX_WORD_BYTES {
+                    return Err(Error::Unsupported);
+                }
                 if slice(arguments)?.len != 12 {
                     return Err(Error::Invalid);
                 }
@@ -807,6 +817,22 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// The extent of a batch's draw images, given its draws' scissors: the
+/// right and bottom edges of every nonempty scissor, at least 1x1 (the
+/// render area of an empty one, at the origin). O(D) for D draws.
+pub(crate) fn draw_extent(draws: &[GuestDraw]) -> [u32; 2] {
+    scissors_extent(draws.iter().map(|d| d.scissor))
+}
+
+fn scissors_extent(scissors: impl IntoIterator<Item = [u32; 4]>) -> [u32; 2] {
+    scissors
+        .into_iter()
+        .fold([1, 1], |[w, h], scissor| match scissor {
+            [_, _, 0, _] | [_, _, _, 0] => [w, h],
+            [x, y, sw, sh] => [w.max(x.saturating_add(sw)), h.max(y.saturating_add(sh))],
+        })
 }
 
 /// A draw's stages, target, scissor, viewport and indices are consistent
@@ -1068,8 +1094,19 @@ impl<D: Driver> Core<D> {
             return Err(Error::Capacity);
         }
         let available = self.budget.saturating_sub(self.stats.live_bytes);
-        let (mut plan, mut ownership, bytes) =
-            prepare(&self.memory, bindings, operations, guest, available / 3)?;
+        // A walk keeps its 8 MiB admission bound (`docs/FIRST_ACCESS.md`).
+        let limit = if snapshot.is_some() {
+            WALK_BYTES
+        } else {
+            MAX_BYTES
+        };
+        let (mut plan, mut ownership, bytes) = prepare(
+            &self.memory,
+            bindings,
+            operations,
+            guest,
+            (available / 3).min(limit),
+        )?;
         if let Some(snapshot) = snapshot {
             plan.table = Some(crate::residency::AddressTable::build(
                 &snapshot, &plan, bindings,
@@ -1102,13 +1139,13 @@ impl<D: Driver> Core<D> {
                             0
                         }
                 }),
-                // The control buffers, the color and depth images, their
-                // copies and the resolve status.
-                Operation::GuestDraw { draw } => plan.guest.draws.get(*draw).map_or(0, |d| {
-                    (d.vertex.control.len() + d.pixel.control.len()) * 4
-                        + d.width as usize * d.height as usize * (16 + 2) * 2
-                        + 8
-                }),
+                // The control buffers; the batch's draw images are charged
+                // once below.
+                Operation::GuestDraw { draw } => plan
+                    .guest
+                    .draws
+                    .get(*draw)
+                    .map_or(0, |d| (d.vertex.control.len() + d.pixel.control.len()) * 4),
                 Operation::Walk { .. } => {
                     // Atlas, table words/encoding/device copy, and guard/device/
                     // CPU readback. Metadata and allocation padding are separate.
@@ -1117,10 +1154,18 @@ impl<D: Driver> Core<D> {
                 _ => 0,
             })
             .sum();
+        // One color and one depth image shared by the batch's draws: 16 and
+        // 2 bytes a pixel.
+        let images = if plan.guest.draws.is_empty() {
+            0
+        } else {
+            let [width, height] = draw_extent(&plan.guest.draws);
+            width as usize * height as usize * (16 + 2)
+        };
         let bytes = bytes
             .checked_mul(3)
             .and_then(|b| b.checked_add(output.checked_mul(2)?))
-            .and_then(|b| b.checked_add(extra))
+            .and_then(|b| b.checked_add(extra)?.checked_add(images))
             .ok_or(Error::Capacity)?;
         if bytes > self.budget.saturating_sub(self.stats.live_bytes) {
             return Err(Error::Capacity);
@@ -1463,7 +1508,7 @@ impl Scheduler {
 }
 
 fn validate_limits(capacity: usize, budget: usize) -> Result<(), Error> {
-    if capacity == 0 || capacity > 64 || budget == 0 || budget > 64 * MAX_BYTES {
+    if capacity == 0 || capacity > 64 || budget == 0 || budget > MAX_BUDGET {
         Err(Error::Capacity)
     } else {
         Ok(())

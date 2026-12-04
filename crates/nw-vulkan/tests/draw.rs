@@ -1,8 +1,9 @@
 //! Authored guest draws executed in command order on Vulkan (#142): a
 //! graphics command buffer sets the NGG passthrough and pixel state, draws
 //! triangles with authored programs into a linear 8-bit target and flips
-//! it, and the pixels are compared exactly. Everything outside the modelled
-//! shape is refused. Run with the validation layer (including
+//! it, and the pixels are compared exactly, with every float converted to
+//! UNORM8 by the documented rule. Everything outside the modelled shape is
+//! refused. Run with the validation layer (including
 //! synchronization validation); any message fails the batch.
 
 use nw_gpu::authoring::*;
@@ -20,6 +21,9 @@ const COMMANDS: u64 = 0x30_0002_0000;
 const TARGET: u64 = 0x30_0010_0000;
 const POSITIONS: u64 = 0x30_0020_0000;
 const INDICES: u64 = 0x30_0030_0000;
+/// A display-sized target, up to 3840x2160.
+const LARGE: u64 = 0x31_0000_0000;
+const LARGE_BYTES: usize = 3840 * 2160 * 4;
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 16;
 const PIXELS: usize = (WIDTH * HEIGHT) as usize;
@@ -102,15 +106,21 @@ fn read(m: &Memory, address: u64, words: usize) -> Vec<u32> {
 /// Separate backings for each program, the commands, the target, the
 /// positions and the indices.
 fn memory() -> Memory {
-    let m = Memory::new(8 << 20);
-    for (base, size) in [
+    memory_with(8 << 20, &[])
+}
+
+/// [`memory`] with a `limit` and `more` backings.
+fn memory_with(limit: usize, more: &[(u64, usize)]) -> Memory {
+    let m = Memory::new(limit);
+    let fixed = [
         (VERTEX, 4096),
         (PIXEL, 4096),
         (COMMANDS, 64 * 1024),
         (TARGET, PIXELS * 4),
         (POSITIONS, 4096),
         (INDICES, 4096),
-    ] {
+    ];
+    for &(base, size) in fixed.iter().chain(more) {
         let b = m.allocate(size).unwrap();
         m.map(
             ByteRange::new(GuestVa(base), size as u64).unwrap(),
@@ -190,6 +200,26 @@ fn indexed(color: [f32; 4], wide: bool) -> Vec<u32> {
     .concat()
 }
 
+/// The draw of `setup` with the generic scissor's top-left at `(x, y)`
+/// (window offset disabled).
+fn scissored_draw(setup: &DrawSetup, (x, y): (u32, u32)) -> Vec<u32> {
+    use nw_gpu::decode::RegSpace;
+    use nw_gpu::graphics::reg;
+    let tl = x | y << 16 | 1 << 31;
+    [
+        draw_state(setup),
+        set_registers(&[(RegSpace::Context, reg::PA_SC_GENERIC_SCISSOR_TL, tl)]),
+        num_instances(1),
+        draw_auto(6),
+    ]
+    .concat()
+}
+
+/// `color` drawn with the generic scissor's top-left at `at`.
+fn scissored(color: [f32; 4], at: (u32, u32)) -> Vec<u32> {
+    scissored_draw(&setup(POSITIONS, 6, color, 0, false), at)
+}
+
 fn write_indices(m: &Memory, wide: bool) {
     let b: Vec<u8> = if wide {
         TRIANGLES
@@ -258,11 +288,10 @@ const RGBA_RED: u32 = 0xFF00_00FF;
 const BGRA_RED: u32 = 0xFFFF_0000;
 const RGBA_GREEN: u32 = 0xFF00_FF00;
 
-/// Decision: covered pixels convert exactly or the batch is refused. Listed
-/// and indexed draws (16- and 32-bit), instancing, RGBA and BGRA targets,
-/// the UNORM clamp of out-of-range colors and every cull and face
-/// combination give the exact expected pixels, and pixels the draw does not
-/// cover keep their bytes.
+/// Listed and indexed draws (16- and 32-bit), instancing, RGBA and BGRA
+/// targets, the UNORM clamp of out-of-range colors, a scissor away from the
+/// origin and every cull and face combination give the exact expected
+/// pixels, and pixels the draw does not cover keep their bytes.
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn guest_draws_write_exactly_the_covered_pixels() {
@@ -303,6 +332,17 @@ fn guest_draws_write_exactly_the_covered_pixels() {
                 untouched.clone(),
             ),
         ];
+        // Only x 16..32 and y 4..8 of the rectangle are inside the scissor.
+        let mut clipped = untouched.clone();
+        for y in 4..8 {
+            clipped[y * WIDTH as usize + 16..y * WIDTH as usize + 32].fill(RGBA_RED);
+        }
+        cases.push(("scissored", scissored(RED, (16, 4)), clipped));
+        // An empty scissor draws nothing (its vertex program still runs,
+        // over a 1x1 render area, and no resolve is recorded); the draw
+        // after it in the batch reuses the images.
+        let empty = [scissored(RED, (0, HEIGHT)), listed(GREEN, 0, false, 1)].concat();
+        cases.push(("empty scissor", empty, expected(RGBA_GREEN)));
         for wide in [false, true] {
             let name = if wide { "indexed32" } else { "indexed16" };
             cases.push((name, indexed(GREEN, wide), expected(RGBA_GREEN)));
@@ -319,7 +359,15 @@ fn guest_draws_write_exactly_the_covered_pixels() {
                 break;
             }
             let report = result.unwrap_or_else(|e| panic!("device {device} {name}: {e:?}"));
-            assert_eq!(report.draws, 1, "device {device} {name}");
+            if name == "empty scissor" {
+                assert_eq!(
+                    (report.draws, report.tokens.len()),
+                    (2, 1),
+                    "device {device}"
+                );
+            } else {
+                assert_eq!(report.draws, 1, "device {device} {name}");
+            }
             assert_eq!(read(&m, TARGET, PIXELS), pixels, "device {device} {name}");
             assert!(
                 scheduler.validation_messages().is_empty(),
@@ -558,37 +606,6 @@ fn draws_outside_the_modelled_shape_are_refused() {
         clear_target(&m);
         let last = |d: &nw_gpu::decode::Decoded| d.commands.len() - 1;
 
-        // A color between 0 and 1 needs the UNORM rounding the host does not
-        // model: the GPU detects it and the whole batch is cancelled, the
-        // write before the draw included.
-        let marker = INDICES + 0x800;
-        m.write_exact(GuestVa(marker), &[0; 4]).unwrap();
-        let words = [
-            write_data(marker, &[9]),
-            listed([0.5, 0.0, 0.0, 1.0], 0, false, 1),
-        ]
-        .concat();
-        let decoded = decode_graphics(&m, &words);
-        assert_eq!(
-            executor.execute(&mut scheduler, &decoded),
-            Err(Error::Schedule {
-                command: 0,
-                error: ScheduleError::GuestColor
-            }),
-            "device {device}"
-        );
-        assert_eq!(read(&m, TARGET, PIXELS), vec![SENTINEL; PIXELS]);
-        assert_eq!(read(&m, marker, 1), [0], "the batch was not published");
-        // A NaN too.
-        let decoded = decode_graphics(&m, &listed([f32::NAN, 0.0, 0.0, 1.0], 0, false, 1));
-        assert!(matches!(
-            executor.execute(&mut scheduler, &decoded),
-            Err(Error::Schedule {
-                error: ScheduleError::GuestColor,
-                ..
-            })
-        ));
-
         // 8-bit indices.
         let mut words = indexed(GREEN, false);
         let at = words.len() - 6 - 2;
@@ -812,4 +829,189 @@ fn oversized_draw_refusal_publishes_the_earlier_command_prefix() {
         scheduler.finish().unwrap();
         assert!(scheduler.validation_messages().is_empty());
     }
+}
+
+/// The UNORM8 byte of `f` by the rule `resolve.comp` implements
+/// (`docs/GPU_SCHEDULING.md`, Guest draws), computed independently: NaN is
+/// 0, other values clamp to [0, 1], and f * 255 (exact in f64, a 24-bit by
+/// 8-bit product) rounds to nearest, ties to even.
+fn unorm8(f: f32) -> u32 {
+    if f.is_nan() {
+        return 0;
+    }
+    (f64::from(f.clamp(0.0, 1.0)) * 255.0).round_ties_even() as u32
+}
+
+/// Boundary values of the float to UNORM8 conversion: every k/255 and every
+/// (k + 1/2)/255 near the ends and the middle with their neighbours one ulp
+/// away, the one exact tie 0.5, the smallest value that is not 0, zeros,
+/// denormals, infinities, NaNs and out-of-range values.
+fn conversion_cases() -> Vec<f32> {
+    let mut v = vec![
+        0.5,
+        1.0 / 510.0,
+        1.0 / 512.0,
+        1.0 / 256.0,
+        0.0,
+        -0.0,
+        1.0,
+        f32::from_bits(1),
+        f32::from_bits(0x007F_FFFF),
+        -f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::from_bits(0xFFC0_0000),
+        f32::from_bits(0x7F80_0001),
+        f32::MAX,
+        -1.0,
+        2.0,
+    ];
+    for k in [0u32, 1, 2, 126, 127, 128, 129, 253, 254, 255] {
+        for center in [k as f32 / 255.0, (k as f32 + 0.5) / 255.0] {
+            v.extend([center.next_down(), center, center.next_up()]);
+        }
+    }
+    v
+}
+
+/// Decision: a covered pixel's float exports convert to UNORM8 by the
+/// documented rule (D3D11 3.2.3.6, within Vulkan's conversion rules): NaN
+/// gives 0, values clamp to [0, 1] and f * 255 rounds to nearest, exactly.
+/// Each boundary value goes through a flat channel and is compared with the
+/// independent f64 reference.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn float_colors_convert_to_unorm8_by_the_documented_rule() {
+    let m = memory();
+    let cases = conversion_cases();
+    let mut ran = 0;
+    for (device, mut scheduler) in schedulers(&m) {
+        let mut executor = Executor::new(scheduler.device_waves());
+        let mut skipped = false;
+        // Channel 0 is interpolated, so it carries an exact 0; the flat
+        // channels carry the cases, three a draw.
+        for chunk in cases.chunks(3) {
+            let mut color = [0.0; 4];
+            for (c, &f) in color[1..].iter_mut().zip(chunk) {
+                *c = f;
+            }
+            clear_target(&m);
+            let decoded = decode_graphics(&m, &listed(color, 0, false, 1));
+            let result = executor.execute(&mut scheduler, &decoded);
+            if unsupported(&result) {
+                skipped = true;
+                break;
+            }
+            result.unwrap_or_else(|e| panic!("device {device} {chunk:?}: {e:?}"));
+            let [_, g, b, a] = color.map(unorm8);
+            let pixel = g << 8 | b << 16 | a << 24;
+            let got = read(&m, TARGET, 1)[0];
+            assert_eq!(
+                got,
+                pixel,
+                "device {device}: {:?} gave {got:#010x}",
+                chunk.iter().map(|f| f.to_bits()).collect::<Vec<_>>()
+            );
+        }
+        if skipped {
+            eprintln!("device {device}: skipped");
+            continue;
+        }
+        assert!(scheduler.validation_messages().is_empty());
+        scheduler.finish().unwrap();
+        eprintln!("device {device}: passed, {} values", cases.len());
+        ran += 1;
+    }
+    assert!(ran > 0, "no device ran a guest draw");
+}
+
+/// `color` drawn into the `width` by `height` target at `LARGE`, with the
+/// generic scissor's top-left at `at`.
+fn large(color: [f32; 4], (width, height): (u32, u32), at: (u32, u32)) -> Vec<u32> {
+    let setup = DrawSetup {
+        target: LARGE,
+        width,
+        height,
+        ..setup(POSITIONS, 6, color, 0, false)
+    };
+    scissored_draw(&setup, at)
+}
+
+/// Decision: a draw target's size is limited by the batch's binding limit
+/// and the scheduler's budget, not by a fixed pixel cap: the batch's draws
+/// share one color and one depth image sized to their scissors, and the
+/// resolve reads them directly. At 1024x1024, 1920x1080 and 3840x2160, a
+/// second draw into the same target with an offset scissor reuses the
+/// images in the same batch. A third draw into the small target joins that
+/// batch only while it stays within 8 MiB (1024x1024): after a display-sized
+/// target it starts a second batch. Every pixel of both targets is exact.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn display_sized_targets_are_drawn_exactly() {
+    let m = memory_with(64 << 20, &[(LARGE, LARGE_BYTES)]);
+    let mut ran = 0;
+    let n = nw_vulkan::discover().unwrap().len();
+    for device in 0..n {
+        let Ok(mut scheduler) = Scheduler::new(m.clone(), device, 2, 512 << 20) else {
+            continue;
+        };
+        let mut executor = Executor::new(scheduler.device_waves());
+        let mut skipped = false;
+        for (width, height) in [(1024u32, 1024u32), (1920, 1080), (3840, 2160)] {
+            let pixels = (width * height) as usize;
+            m.write_exact(GuestVa(LARGE), &bytes(&vec![SENTINEL; pixels]))
+                .unwrap();
+            clear_target(&m);
+            let extent = (width, height);
+            let inner = (width / 4, height / 4);
+            let words = [
+                large(RED, extent, (0, 0)),
+                large(GREEN, extent, inner),
+                listed(GREEN, 0, false, 1),
+            ]
+            .concat();
+            let decoded = decode_graphics(&m, &words);
+            let result = executor.execute(&mut scheduler, &decoded);
+            if unsupported(&result) {
+                skipped = true;
+                break;
+            }
+            let report =
+                result.unwrap_or_else(|e| panic!("device {device} {width}x{height}: {e:?}"));
+            assert_eq!(report.draws, 3);
+            let batches = if pixels * 4 <= 8 << 20 { 1 } else { 2 };
+            assert_eq!(report.tokens.len(), batches, "{width}x{height}");
+            let got = read(&m, LARGE, pixels);
+            let wrong = (0..pixels).find(|&i| {
+                let (x, y) = (i as u32 % width, i as u32 / width);
+                let quadrant = x < width / 2 && y < height / 2;
+                let want = if quadrant && x >= inner.0 && y >= inner.1 {
+                    RGBA_GREEN
+                } else if quadrant {
+                    RGBA_RED
+                } else {
+                    SENTINEL
+                };
+                got[i] != want
+            });
+            assert_eq!(wrong, None, "device {device} {width}x{height}");
+            assert_eq!(read(&m, TARGET, PIXELS), expected(RGBA_GREEN));
+            assert!(
+                scheduler.validation_messages().is_empty(),
+                "device {device}: {:?}",
+                scheduler.validation_messages()
+            );
+        }
+        if skipped {
+            eprintln!("device {device}: skipped");
+            continue;
+        }
+        scheduler.finish().unwrap();
+        assert_eq!(scheduler.retained_device_objects(), 0, "batch retired");
+        eprintln!("device {device}: passed");
+        ran += 1;
+    }
+    assert!(ran > 0, "no device ran a guest draw");
 }

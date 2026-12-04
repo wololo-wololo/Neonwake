@@ -245,7 +245,11 @@ impl DrawSetup {
             (g::CB_COLOR0_BASE, (self.target >> 8) as u32),
             (g::CB_COLOR0_BASE_EXT, (self.target >> 40) as u32),
             (g::CB_COLOR0_VIEW, 0),
-            (g::CB_COLOR0_INFO, 10 << 2 | u32::from(self.bgra) << 11),
+            // FORMAT 8_8_8_8, COMP_SWAP and SIMPLE_FLOAT.
+            (
+                g::CB_COLOR0_INFO,
+                10 << 2 | u32::from(self.bgra) << 11 | 1 << 17,
+            ),
             (g::CB_COLOR0_ATTRIB, 0),
             (
                 g::CB_COLOR0_ATTRIB2,

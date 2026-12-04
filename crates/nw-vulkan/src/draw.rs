@@ -1,13 +1,11 @@
 //! Vulkan recording of one guest draw (#142): the translated vertex and
-//! pixel modules rendered into a raw `R32G32B32A32_UINT` color image with a
-//! D16 coverage image, both copied to buffers for `resolve.comp`, which
-//! writes the covered pixels into the guest's target (see
-//! `docs/GPU_COMMANDS.md`, Draws).
+//! pixel modules rendered into the batch's raw `R32G32B32A32_UINT` color
+//! image with a D16 coverage image, which `resolve.comp` samples to write
+//! the covered pixels into the guest's target (see `docs/GPU_SCHEDULING.md`,
+//! Guest draws).
 
 use crate::Error;
-use crate::check::{
-    COPY_WRITE, copy_region, image, pipeline_layout, range, shader, single, storage_set_layout,
-};
+use crate::check::{image, pipeline_layout, range, shader, single, storage_set_layout};
 use crate::gpu::{Buffer, Gpu, Object};
 use ash::vk;
 use nw_shader::spirv::{FIRST_BUFFER_BINDING, Module};
@@ -156,27 +154,76 @@ pub(crate) unsafe fn draw_pipeline(
     })
 }
 
+/// A batch's color and depth images, shared by its guest draws in turn.
+#[derive(Clone, Copy)]
+pub(crate) struct Targets {
+    pub color: (vk::Image, vk::ImageView),
+    pub depth: (vk::Image, vk::ImageView),
+}
+
+/// Creates a batch's `COLOR` and `DEPTH` images of `extent`, usable as
+/// attachments and sampled images.
+///
+/// # Safety
+///
+/// The caller must ensure that `extent` is nonzero and within
+/// `maxImageDimension2D`, `maxFramebufferWidth` and `maxFramebufferHeight`.
+/// Every device supports the usages: the Vulkan specification's "Required
+/// Format Support" tables require `COLOR_ATTACHMENT` and `SAMPLED_IMAGE` with
+/// optimal tiling for `R32G32B32A32_UINT`, and `DEPTH_STENCIL_ATTACHMENT`
+/// and `SAMPLED_IMAGE` for `D16_UNORM`.
+///
+/// # Safety-usable invariant
+///
+/// Both images are new, single-sampled, with one mip level and layer, of
+/// `extent`, with bound memory and the `UNDEFINED` layout, and they and
+/// their views of their whole aspect are owned by `gpu` until the batch
+/// they are sealed into retires (`Gpu::retire`).
+pub(crate) unsafe fn targets(gpu: &mut Gpu, extent: vk::Extent2D) -> Result<Targets, Error> {
+    let usage = vk::ImageUsageFlags::SAMPLED;
+    // SAFETY: the formats' required support (above) and the precondition's
+    // extent; `COLOR`'s only aspect is color.
+    let color = unsafe {
+        image(
+            gpu,
+            COLOR,
+            extent,
+            usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            vk::ImageAspectFlags::COLOR,
+        )
+    }?;
+    // SAFETY: as above; `DEPTH`'s only aspect is depth.
+    let depth = unsafe {
+        image(
+            gpu,
+            DEPTH,
+            extent,
+            usage | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            vk::ImageAspectFlags::DEPTH,
+        )
+    }?;
+    Ok(Targets { color, depth })
+}
+
 /// What [`record_pass`] draws.
 pub(crate) struct Pass {
     pub pipeline: DrawPipeline,
     /// Sets for the pipeline's two set layouts.
     pub sets: [vk::DescriptorSet; 2],
-    pub extent: vk::Extent2D,
+    pub targets: Targets,
+    /// The render area: the scissor, or a 1x1 area when it is empty.
+    pub area: vk::Rect2D,
     pub viewport: vk::Viewport,
     pub scissor: vk::Rect2D,
     pub vertices: u32,
     pub instances: u32,
     /// The index buffer, the offset of its first index and its type.
     pub indices: Option<(Buffer, u64, vk::IndexType)>,
-    /// Receives the color image's pixels, 16 bytes each, row by row.
-    pub colors: Buffer,
-    /// Receives tightly packed 2-byte depth values, padded to whole words.
-    pub depth: Buffer,
 }
 
-/// Records `pass`: new color and depth images, cleared to 0 and 1.0, the
-/// draw, and copies of both images to `colors` and `depth`, which end
-/// visible to compute shader storage reads.
+/// Records `pass`: the targets' `area` cleared to 0 and depth 1.0, the draw,
+/// and both images moved to `SHADER_READ_ONLY_OPTIMAL` with the draw's
+/// writes visible to compute shader sampled reads.
 ///
 /// # Safety
 ///
@@ -186,44 +233,23 @@ pub(crate) struct Pass {
 /// - `pipeline` came from [`draw_pipeline`] on `gpu`, and `sets` are live
 ///   sets of its set layouts whose buffers the draw only accesses inside,
 ///   their earlier writes made visible to vertex and fragment shaders;
-/// - `extent` is nonzero and within the device's image and framebuffer
-///   limits, `scissor` inside it, and `viewport` within the viewport limits
-///   with zero depths;
+/// - `targets` came from [`targets`] on `gpu`, `area` is nonempty and inside
+///   their extent, `scissor` inside `area` or empty, and `viewport` within
+///   the viewport limits with zero depths;
+/// - every earlier access to the targets on this queue is in the first
+///   synchronization scope of an earlier barrier whose second scope includes
+///   the compute shader stage (as `record_pass`'s own final barrier is),
+///   with only compute shader reads after that barrier, or the targets are
+///   unused;
 /// - `indices`, if present, is a buffer of `gpu` with index usage holding
 ///   `vertices` indices of its type from its offset, a multiple of the
 ///   index size, its earlier writes made visible to index reads. A UINT32
-///   binding requires enabled `fullDrawIndexUint32`;
-/// - `colors` and `depth` are unused storage buffers of `gpu` with
-///   `TRANSFER_DST` usage. `colors` holds 16 bytes per pixel. `depth`
-///   holds exactly 2 bytes per pixel, rounded up to a multiple of 4.
+///   binding requires enabled `fullDrawIndexUint32`.
 pub(crate) unsafe fn record_pass(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
     pass: &Pass,
 ) -> Result<(), Error> {
-    let usage = vk::ImageUsageFlags::TRANSFER_SRC;
-    // SAFETY: Vulkan requires `COLOR` to support color attachments and
-    // `DEPTH` depth attachments with optimal tiling, both with transfer
-    // sources; the precondition bounds the extent.
-    let (color, color_view) = unsafe {
-        image(
-            gpu,
-            COLOR,
-            pass.extent,
-            usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            vk::ImageAspectFlags::COLOR,
-        )
-    }?;
-    // SAFETY: as above.
-    let (depth, depth_view) = unsafe {
-        image(
-            gpu,
-            DEPTH,
-            pass.extent,
-            usage | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-            vk::ImageAspectFlags::DEPTH,
-        )
-    }?;
     let color_write = (
         Stage::COLOR_ATTACHMENT_OUTPUT,
         Flags::COLOR_ATTACHMENT_WRITE,
@@ -232,8 +258,11 @@ pub(crate) unsafe fn record_pass(
         Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,
         Flags::DEPTH_STENCIL_ATTACHMENT_READ | Flags::DEPTH_STENCIL_ATTACHMENT_WRITE,
     );
-    let copy_read = (Stage::COPY, Flags::TRANSFER_READ);
-    let none = (Stage::NONE, Flags::NONE);
+    let sampled = (Stage::COMPUTE_SHADER, Flags::SHADER_SAMPLED_READ);
+    // Earlier passes' writes reach the compute stage through their final
+    // barrier, and their resolves read in it: all finish before the images
+    // are discarded and drawn again.
+    let resolved = (Stage::COMPUTE_SHADER, Flags::NONE);
     let transition = |image,
                       aspect,
                       (src, src_access): (Stage, Flags),
@@ -252,13 +281,15 @@ pub(crate) unsafe fn record_pass(
             .image(image)
             .subresource_range(range(aspect))
     };
+    let (color, color_view) = pass.targets.color;
+    let (depth, depth_view) = pass.targets.depth;
     let color_aspect = vk::ImageAspectFlags::COLOR;
     let depth_aspect = vk::ImageAspectFlags::DEPTH;
     let to_render = [
         transition(
             color,
             color_aspect,
-            none,
+            resolved,
             color_write,
             Layout::UNDEFINED,
             Layout::COLOR_ATTACHMENT_OPTIMAL,
@@ -266,32 +297,32 @@ pub(crate) unsafe fn record_pass(
         transition(
             depth,
             depth_aspect,
-            none,
+            resolved,
             depth_write,
             Layout::UNDEFINED,
             Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         ),
     ];
-    let to_copy = [
+    let to_read = [
         transition(
             color,
             color_aspect,
             color_write,
-            copy_read,
+            sampled,
             Layout::COLOR_ATTACHMENT_OPTIMAL,
-            Layout::TRANSFER_SRC_OPTIMAL,
+            Layout::SHADER_READ_ONLY_OPTIMAL,
         ),
         transition(
             depth,
             depth_aspect,
             depth_write,
-            copy_read,
+            sampled,
             Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            Layout::TRANSFER_SRC_OPTIMAL,
+            Layout::SHADER_READ_ONLY_OPTIMAL,
         ),
     ];
     let to_render = vk::DependencyInfo::default().image_memory_barriers(&to_render);
-    let to_copy = vk::DependencyInfo::default().image_memory_barriers(&to_copy);
+    let to_read = vk::DependencyInfo::default().image_memory_barriers(&to_read);
     let color_attachment = [vk::RenderingAttachmentInfo::default()
         .image_view(color_view)
         .image_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
@@ -312,19 +343,10 @@ pub(crate) unsafe fn record_pass(
             },
         });
     let rendering = vk::RenderingInfo::default()
-        .render_area(vk::Rect2D::default().extent(pass.extent))
+        .render_area(pass.area)
         .layer_count(1)
         .color_attachments(&color_attachment)
         .depth_attachment(&depth_attachment);
-    let color_region = [copy_region(pass.extent)];
-    let depth_region = [vk::BufferImageCopy::default()
-        .image_subresource(
-            vk::ImageSubresourceLayers::default()
-                .aspect_mask(depth_aspect)
-                .layer_count(1),
-        )
-        .image_extent(pass.extent.into())];
-    let odd = !pass.extent.width.is_multiple_of(2) && !pass.extent.height.is_multiple_of(2);
     let bind = vk::PipelineBindPoint::GRAPHICS;
     let device = gpu.device();
     // SAFETY: every command needs a recording command buffer whose queue
@@ -332,27 +354,24 @@ pub(crate) unsafe fn record_pass(
     // exclusive access to its pool, given by `&mut Gpu`. Borrowed data
     // outlives each call.
     // 1. The first barrier needs `synchronization2` (enabled by
-    //    `Gpu::device`) and the images' current `UNDEFINED` layout, which
-    //    `image` gives for these new images.
-    // 2. Rendering needs `dynamicRendering` and attachments matching their
-    //    layout, usage, formats and area: the images were made for them and
-    //    transitioned by the first barrier.
+    //    `Gpu::device`). Its `UNDEFINED` old layout is valid whatever the
+    //    current layout and discards the contents, which the clear
+    //    replaces; its compute source scope chains with the earlier
+    //    barrier's compute second scope (precondition), so it follows every
+    //    earlier attachment write and every resolve read after it, whether
+    //    or not a resolve was recorded.
+    // 2. Rendering needs `dynamicRendering`, attachments matching their
+    //    layout, usage and formats, and an area inside them: `targets` made
+    //    the images for this, the first barrier transitioned them, and the
+    //    precondition places `area` inside their extent.
     // 3. The draw needs a pipeline made for these formats with all its
     //    state set: `draw_pipeline` made it for `COLOR` and `DEPTH`, the
     //    sets match its layouts (precondition), and the viewport and
     //    scissor, its only dynamic state, are set here within limits. An
     //    indexed draw reads `vertices` indices inside its buffer.
     // 4. The second barrier, outside rendering, makes the attachment writes
-    //    visible to the copies and moves both images to `TRANSFER_SRC`.
-    // 5. The copies write each image's tightly packed pixels into buffers
-    //    with room for them (precondition), the depth aspect alone for the
-    //    depth image; a depth copy's buffer offset 0 is a multiple of 4.
-    // 6. For odd extents the whole final depth word is in bounds and
-    //    four-byte aligned by the size precondition. Fill that word
-    //    outside rendering before the copy overwrites its first half,
-    //    with a buffer barrier ordering the overlapping writes. Both
-    //    commands and the non-sparse transfer destination are from
-    //    `gpu` and use the same queue family.
+    //    visible to compute sampled reads and moves both images to
+    //    `SHADER_READ_ONLY_OPTIMAL`, valid for their `SAMPLED` usage.
     unsafe {
         device.cmd_pipeline_barrier2(commands, &to_render);
         device.cmd_begin_rendering(commands, &rendering);
@@ -368,52 +387,224 @@ pub(crate) unsafe fn record_pass(
             None => device.cmd_draw(commands, pass.vertices, pass.instances, 0, 0),
         }
         device.cmd_end_rendering(commands);
-        device.cmd_pipeline_barrier2(commands, &to_copy);
-        device.cmd_copy_image_to_buffer(
-            commands,
-            color,
-            Layout::TRANSFER_SRC_OPTIMAL,
-            pass.colors.handle,
-            &color_region,
-        );
-        if odd {
-            // The resolve loads u32 words, including the final padding.
-            let offset = pass.depth.size as u64 - 4;
-            device.cmd_fill_buffer(commands, pass.depth.handle, offset, 4, 0);
-            let tail = [vk::BufferMemoryBarrier2::default()
-                .src_stage_mask(Stage::ALL_TRANSFER)
-                .src_access_mask(Flags::TRANSFER_WRITE)
-                .dst_stage_mask(Stage::COPY)
-                .dst_access_mask(Flags::TRANSFER_WRITE)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(pass.depth.handle)
-                .offset(offset)
-                .size(4)];
-            let to_depth_copy = vk::DependencyInfo::default().buffer_memory_barriers(&tail);
-            device.cmd_pipeline_barrier2(commands, &to_depth_copy);
-        }
-        device.cmd_copy_image_to_buffer(
-            commands,
-            depth,
-            Layout::TRANSFER_SRC_OPTIMAL,
-            pass.depth.handle,
-            &depth_region,
-        );
+        device.cmd_pipeline_barrier2(commands, &to_read);
     }
-    let transfer_write = if odd {
-        (Stage::ALL_TRANSFER, Flags::TRANSFER_WRITE)
-    } else {
-        COPY_WRITE
-    };
-    // SAFETY: recording outside rendering. This orders the copy writes
-    // and, for odd extents, the fill that supplies the padding bytes.
-    unsafe {
-        gpu.barrier(
-            commands,
-            transfer_write,
-            (Stage::COMPUTE_SHADER, Flags::SHADER_STORAGE_READ),
-        )
-    };
     Ok(())
+}
+
+/// The descriptor types of `resolve.comp`'s bindings 0, 1 and 2 at set 0.
+const RESOLVE_BINDINGS: [vk::DescriptorType; 3] = [
+    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::STORAGE_BUFFER,
+];
+/// `resolve.comp`'s seven `uint` push constants.
+const RESOLVE_PUSH: u32 = 28;
+/// The widest and highest rectangle one resolve dispatch covers: 65535
+/// groups of 8 pixels, the minimum `maxComputeWorkGroupCount`.
+pub(crate) const MAX_RESOLVE: u32 = 65_535 * 8;
+
+/// `resolve.comp`'s pipeline: [`RESOLVE_BINDINGS`] and [`RESOLVE_PUSH`]
+/// bytes of push constants. Its objects are owned by the `Gpu` that
+/// created it.
+#[derive(Clone, Copy)]
+pub(crate) struct Resolve {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+/// The target a [`Resolve`] writes: `pitch` pixels a row from word `first`
+/// of `buffer`, in BGRA byte order if `bgra`.
+pub(crate) struct Resolved {
+    pub buffer: Buffer,
+    pub first: u32,
+    pub pitch: u32,
+    pub bgra: bool,
+}
+
+impl Resolve {
+    /// Creates the pipeline. If this succeeds, every object is live until
+    /// `gpu` is dropped.
+    pub fn new(gpu: &mut Gpu) -> Result<Self, Error> {
+        let bindings: Vec<_> = (0u32..)
+            .zip(RESOLVE_BINDINGS)
+            .map(|(binding, kind)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(binding)
+                    .descriptor_type(kind)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and
+        // distinct bindings within the per-stage limits: two sampled images
+        // and one storage buffer are within every device's minimums (16 and
+        // 4).
+        let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
+        // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
+        unsafe { gpu.own(Object::SetLayout(set_layout)) };
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(RESOLVE_PUSH)];
+        // SAFETY: `gpu` owns the live `set_layout`; the one push range is
+        // nonempty, a multiple of 4 and at most 128 bytes.
+        let layout = unsafe { pipeline_layout(gpu, &[set_layout], &push) }?;
+        // SAFETY: `resolve.comp` was compiled for Vulkan 1.3 with `glslc` and
+        // passed `spirv-val`; it uses only the `Shader` capability.
+        let module = unsafe { shader(gpu, include_bytes!("../shaders/resolve.comp.spv")) }?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let infos = [vk::ComputePipelineCreateInfo::default()
+            .layout(layout)
+            .stage(stage)];
+        // SAFETY: `vkCreateComputePipelines` needs live objects, an existing
+        // compute entry point, a layout matching the shader and a workgroup
+        // within limits. `resolve.comp` declares `main` with an 8x8x1
+        // workgroup (64 invocations, within every device's minimums), a
+        // sampled `utexture2D` at binding 0, a sampled `texture2D` at binding
+        // 1 and a storage buffer at binding 2 of set 0, and 28 bytes of push
+        // constants: exactly `layout`.
+        let pipeline = single(unsafe {
+            gpu.device()
+                .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
+        })?;
+        // SAFETY: `Gpu::own` needs a new, unowned child whose parents are
+        // owned. `pipeline` is new, and `gpu` owns its layout and module.
+        unsafe { gpu.own(Object::Pipeline(pipeline)) };
+        Ok(Self {
+            set_layout,
+            layout,
+            pipeline,
+        })
+    }
+
+    /// Records the resolve of the `scissor` rectangle of `targets` into
+    /// `into`, with a new descriptor set. Does nothing for an empty scissor.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `commands` came from [`Gpu::begin`] on `gpu` and is recording outside
+    ///   rendering, and `self` came from [`Resolve::new`] on `gpu`;
+    /// - `targets` came from [`targets`] on `gpu`, both images are in
+    ///   `SHADER_READ_ONLY_OPTIMAL` with their earlier writes visible to
+    ///   compute sampled reads, and `scissor` lies inside their extent and is
+    ///   at most [`MAX_RESOLVE`] pixels wide and high;
+    /// - `into.buffer` came from [`Gpu::buffer`] on `gpu` with storage usage
+    ///   and at most `2^27` bytes, its earlier accesses synchronized with
+    ///   compute storage writes, and word `first + y * pitch + x` of every
+    ///   pixel `(x, y)` of `scissor` is inside it.
+    pub unsafe fn record(
+        self,
+        gpu: &mut Gpu,
+        commands: vk::CommandBuffer,
+        targets: &Targets,
+        scissor: vk::Rect2D,
+        into: &Resolved,
+    ) -> Result<(), Error> {
+        let vk::Extent2D { width, height } = scissor.extent;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: 2,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 1,
+            },
+        ];
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&sizes);
+        // SAFETY: `vkCreateDescriptorPool` needs a live device and nonzero
+        // counts.
+        let pool = unsafe { gpu.device().create_descriptor_pool(&info, None) }?;
+        // SAFETY: `Gpu::own` needs a new, unowned child, which `pool` is.
+        unsafe { gpu.own(Object::DescriptorPool(pool)) };
+        crate::gpu::injected(crate::gpu::Call::Descriptor)?;
+        let set_layouts = [self.set_layout];
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&set_layouts);
+        // SAFETY: `vkAllocateDescriptorSets` needs a live pool with room,
+        // exclusive access to it and live layouts. The pool is new, local and
+        // holds exactly this set's descriptors; `gpu` keeps the layout live.
+        // The pool frees the set.
+        let set = unsafe { gpu.device().allocate_descriptor_sets(&info) }?[0];
+        let image = |view| {
+            [vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(Layout::SHADER_READ_ONLY_OPTIMAL)]
+        };
+        let (colors, depth) = (image(targets.color.1), image(targets.depth.1));
+        let storage = [vk::DescriptorBufferInfo::default()
+            .buffer(into.buffer.handle)
+            .range(vk::WHOLE_SIZE)];
+        let write = |binding: u32| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(RESOLVE_BINDINGS[binding as usize])
+        };
+        let writes = [
+            write(0).image_info(&colors),
+            write(1).image_info(&depth),
+            write(2).buffer_info(&storage),
+        ];
+        // SAFETY: `vkUpdateDescriptorSets` needs a live set not in use and
+        // descriptors matching its bindings: live views of images with
+        // `SAMPLED` usage, whose formats support sampling (`targets`), in the
+        // layout they are in when the dispatch runs (precondition), and a
+        // live storage buffer whose whole range is within the `2^27`-byte
+        // minimum `maxStorageBufferRange` (precondition).
+        unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
+        crate::gpu::injected(crate::gpu::Call::Descriptor)?;
+        let push: Vec<u8> = [
+            scissor.offset.x as u32,
+            scissor.offset.y as u32,
+            width,
+            height,
+            into.pitch,
+            into.first,
+            u32::from(into.bgra),
+        ]
+        .iter()
+        .flat_map(|w| w.to_ne_bytes())
+        .collect();
+        let bind = vk::PipelineBindPoint::COMPUTE;
+        let device = gpu.device();
+        // SAFETY: every command needs a recording command buffer with compute
+        // support outside rendering and exclusive access to its pool, given
+        // by the preconditions, `begin` and `&mut Gpu`. Borrowed data
+        // outlives each call. The set and pipeline share `self.layout`, and
+        // the 28 push bytes fill its push range. The dispatch needs everything
+        // bound and group counts within the minimum `maxComputeWorkGroupCount`
+        // of 65535: both sides are at most `MAX_RESOLVE` (precondition), so
+        // `ceil(n / 8)` is at most 65535. The shader reads pixel `origin + g`
+        // of each image for `g < size`, inside them, and writes word
+        // `first + y * pitch + x` of each such pixel, inside `into.buffer`
+        // (precondition); a buffer of at most 2^27 bytes keeps that index
+        // below 2^25, so the `uint` arithmetic does not wrap. Earlier accesses
+        // are synchronized (precondition).
+        unsafe {
+            device.cmd_bind_pipeline(commands, bind, self.pipeline);
+            device.cmd_bind_descriptor_sets(commands, bind, self.layout, 0, &[set], &[]);
+            device.cmd_push_constants(
+                commands,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &push,
+            );
+            device.cmd_dispatch(commands, width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        Ok(())
+    }
 }

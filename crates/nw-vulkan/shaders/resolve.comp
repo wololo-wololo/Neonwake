@@ -1,37 +1,50 @@
 #version 460
+#extension GL_EXT_samplerless_texture_functions : require
 // Resolves a guest draw into its COLOR_8_8_8_8 UNORM target (#142). Each
-// covered pixel's raw 32-bit export becomes a byte: +-0 and negative values
-// give 0, values from 1 up (including +inf) give 255. NaN and values in
-// (0, 1), whose rounding no public source pins down for the guest, set the
-// status instead and leave the pixel. Uncovered pixels keep their bytes.
-layout(local_size_x = 64) in;
-layout(set = 0, binding = 0, std430) readonly buffer Colors { uvec4 colors[]; };
-// D16 depth, two pixels a word: 0 where the draw wrote, 0xFFFF elsewhere.
-layout(set = 0, binding = 1, std430) readonly buffer Depth { uint depth[]; };
+// covered pixel of the scissor rectangle gets its raw 32-bit float exports
+// converted to bytes (see `unorm8`); uncovered pixels keep their bytes.
+layout(local_size_x = 8, local_size_y = 8) in;
+// The raw bits of the pixel program's exports.
+layout(set = 0, binding = 0) uniform utexture2D colors;
+// D16 depth: 0 where the draw wrote, 1.0 elsewhere.
+layout(set = 0, binding = 1) uniform texture2D depth;
 layout(set = 0, binding = 2, std430) buffer Target { uint target[]; };
-layout(set = 0, binding = 3, std430) buffer Status { uint status; };
-layout(push_constant) uniform Parameters { uint pixels; uint first; uint bgra; } p;
+// The scissor rectangle, the target's pitch in pixels and its first word.
+layout(push_constant) uniform Parameters {
+    uvec2 origin;
+    uvec2 size;
+    uint pitch;
+    uint first;
+    uint bgra;
+} p;
 
-// The byte, or 256 for a value the target can't hold exactly.
+// FLOAT -> UNORM8 (D3D11 functional spec 3.2.3.6; docs/GPU_SCHEDULING.md,
+// Guest draws): NaN, -0 and values below 1/510 give 0, values from 1 up
+// (+inf included) give 255, and every other value the integer nearest to
+// f * 255, computed exactly. The only float whose product is a tie is 0.5
+// (127.5), which rounds up to 128, as round-half-even does too.
 uint unorm8(uint bits) {
-    uint magnitude = bits & 0x7FFFFFFFu;
-    if (magnitude > 0x7F800000u) return 256u; // NaN
-    if (magnitude == 0u || (bits >> 31) != 0u) return 0u;
-    if (magnitude >= 0x3F800000u) return 255u;
-    return 256u;
+    if (bits >= 0x7F800001u) return 0u; // NaN, -0 and negatives
+    if (bits >= 0x3F800000u) return 255u;
+    uint exponent = bits >> 23;
+    // f < 2^-9, so f * 255 < 0.5 (denormals and +0 included).
+    if (exponent < 118u) return 0u;
+    // f = m * 2^(exponent - 150) with a 24-bit m, so f * 255 = m * 255 /
+    // 2^s with s in 24..32. `twice` is floor(2 f 255) (below 2^9), and
+    // floor(f 255 + 1/2) = floor((floor(2 f 255) + 1) / 2).
+    uint product = ((bits & 0x7FFFFFu) | 0x800000u) * 255u;
+    uint twice = product >> (149u - exponent);
+    return (twice + 1u) >> 1;
 }
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= p.pixels) return;
-    if (((depth[i >> 1] >> ((i & 1u) * 16u)) & 0xFFFFu) != 0u) return;
-    uvec4 c = colors[i];
-    uint r = unorm8(c.x), g = unorm8(c.y), b = unorm8(c.z), a = unorm8(c.w);
-    if (max(max(r, g), max(b, a)) > 255u) {
-        atomicOr(status, 1u);
-        return;
-    }
-    target[p.first + i] = p.bgra != 0u
-        ? b | g << 8 | r << 16 | a << 24
-        : r | g << 8 | b << 16 | a << 24;
+    uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= p.size.x || g.y >= p.size.y) return;
+    ivec2 at = ivec2(p.origin + g);
+    if (texelFetch(depth, at, 0).r != 0.0) return;
+    uvec4 c = texelFetch(colors, at, 0);
+    uint r = unorm8(c.x), gr = unorm8(c.y), b = unorm8(c.z), a = unorm8(c.w);
+    target[p.first + uint(at.y) * p.pitch + uint(at.x)] = p.bgra != 0u
+        ? b | gr << 8 | r << 16 | a << 24
+        : r | gr << 8 | b << 16 | a << 24;
 }

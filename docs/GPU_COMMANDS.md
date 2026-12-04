@@ -319,7 +319,11 @@ and the cull state. The modelled shape is:
 - 32-bit ABGR color export to target 0 only, position export 4, no Z;
 - one target: `CB_COLOR0` linear, `COLOR_8_8_8_8` UNORM in RGBA or BGRA
   order, pitch equal to its width (a multiple of 64), one sample, no
-  compression; `CB_TARGET_MASK` and `CB_SHADER_MASK` 0xF; ROP copy; no
+  compression, `ROUND_MODE` 0 (round to nearest, the UNORM conversion of
+  `docs/GPU_SCHEDULING.md`, Guest draws) and `SIMPLE_FLOAT` 1 (the only
+  value Mesa sets; what 0 changes is undocumented); `BLEND_CLAMP` and
+  `BLEND_BYPASS` are accepted, as they act only on blending;
+  `CB_TARGET_MASK` and `CB_SHADER_MASK` 0xF; ROP copy; no
   blending, depth, stencil, alpha-to-mask, MSAA, conservative raster or VRS;
 - the viewport transform on every axis with D3D clip space and linear
   attribute clipping, pixel centers at .5, and every enabled scissor inside
