@@ -12,7 +12,7 @@
 //! (Draws).
 //!
 //! Registers this module does not read are assumed not to change the
-//! draw's output: binning, small-primitive filters, stereo, the edge rule
+//! draw's output: binning, small-primitive filters, stereo
 //! and the guard band. Those that would are listed as residuals there.
 //!
 //! Field positions follow Mesa's public gfx10.3 register database
@@ -42,6 +42,7 @@ pub mod reg {
     pub const PA_SC_WINDOW_SCISSOR_TL: u32 = 0x081;
     pub const PA_SC_WINDOW_SCISSOR_BR: u32 = 0x082;
     pub const PA_SC_CLIPRECT_RULE: u32 = 0x083;
+    pub const PA_SC_EDGERULE: u32 = 0x08C;
     pub const CB_TARGET_MASK: u32 = 0x08E;
     pub const CB_SHADER_MASK: u32 = 0x08F;
     pub const PA_SC_GENERIC_SCISSOR_TL: u32 = 0x090;
@@ -480,6 +481,9 @@ impl Ordered<'_> {
             (reg::PA_CL_VS_OUT_CNTL, "PA_CL_VS_OUT_CNTL", u32::MAX, 0),
             // Pixel centers at .5, round to even, 1/256 subpixel steps.
             (reg::PA_SU_VTX_CNTL, "PA_SU_VTX_CNTL", u32::MAX, 0x2D),
+            // ER_TRI L:R:T:B = 1010: the left/top convention used by
+            // RADV. Other primitive edge fields do not affect triangles.
+            (reg::PA_SC_EDGERULE, "PA_SC_EDGERULE ER_TRI", 0xF, 0xA),
             (reg::PA_SC_WINDOW_OFFSET, "PA_SC_WINDOW_OFFSET", u32::MAX, 0),
             (
                 reg::PA_SC_CLIPRECT_RULE,

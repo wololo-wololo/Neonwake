@@ -265,6 +265,7 @@ impl DrawSetup {
             (g::PA_SU_VTX_CNTL, 0x2D),
             (g::PA_SC_WINDOW_OFFSET, 0),
             (g::PA_SC_CLIPRECT_RULE, 0xFFFF),
+            (g::PA_SC_EDGERULE, 0xAAAA_AAAA),
             (g::PA_SC_MODE_CNTL_0, 1 << 1),
             (g::PA_CL_CLIP_CNTL, 1 << 19 | 1 << 21 | 1 << 24),
             (g::PA_SU_SC_MODE_CNTL, self.cull),

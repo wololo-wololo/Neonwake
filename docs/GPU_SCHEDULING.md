@@ -431,11 +431,24 @@ because whether the guest runs the vertex program for the vertices of an
 incomplete triangle is not modelled, and the program can write memory.
 Enforced by `draws_outside_the_modelled_shape_are_refused`.
 
-Cost per draw of W by H pixels: two images and three buffers of
-W·H·(16 + 2) bytes each way, counted in the batch's 8 MiB budget, so a
-target of more than about 230,000 pixels needs a larger budget (a 1080p
-target does not fit yet). The resolve is O(W·H) on the GPU, the host work
-O(1) beyond the dispatch path's.
+A 32-bit index binding requires the device's `fullDrawIndexUint32`
+feature. Index bytes may come from an earlier GPU command, so the feature
+check covers any value the draw can read from the binding.
+
+For a W by H draw, the batch charges approximately 36·W·H logical bytes
+for the two attachments and their storage-buffer copies, plus control
+and status bytes. This is separate from the 8 MiB cap on admitted
+canonical binding bytes. The resolve is O(W·H) on the GPU. Each shader
+stage can bind up to 32 storage buffers. Dependency planning keeps one
+entry per access kind and canonical group, so repeated descriptors do
+not increase the number of barriers for that group.
+
+A batch admits up to 2,097,152 vertex-index items, counting instances,
+and 67,108,864 triangle-scissor pixel candidates. The latter charges the
+whole scissor for each triangle before culling or coverage. These are
+logical bounds for the current subset. They do not predict GPU time.
+An over-budget draw fails before shader compilation, and cumulative
+work is checked before the scheduler stages backing data.
 
 `tests/draw.rs` (GPU, validation and synchronization validation on) draws an
 authored rectangle as two triangles with an authored passthrough vertex

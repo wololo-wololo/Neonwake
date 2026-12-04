@@ -624,3 +624,106 @@ fn draws_outside_the_modelled_shape_are_refused() {
     }
     assert!(ran > 0, "no device ran a guest draw");
 }
+
+/// Separate guest addresses cannot hide target feedback. Adjacent bytes
+/// within the same backing remain a valid independent vertex resource.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn canonical_target_aliases_are_refused_but_adjacent_bytes_draw() {
+    const ALIAS: u64 = 0x30_0040_0000;
+    let mut rendered = 0;
+    for offset in [0u64, 256, (PIXELS * 4) as u64] {
+        let m = memory();
+        let target_range = ByteRange::new(GuestVa(TARGET), (PIXELS * 4) as u64).unwrap();
+        m.unmap(m.resolve(target_range).unwrap()).unwrap();
+        let backing = m.allocate(8192).unwrap();
+        m.map(target_range, backing, 0, Protection::ReadWrite)
+            .unwrap();
+        m.map(
+            ByteRange::new(GuestVa(ALIAS), 96).unwrap(),
+            backing,
+            offset,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+        for (device, mut scheduler) in schedulers(&m) {
+            clear_target(&m);
+            m.write_exact(GuestVa(ALIAS), &bytes(&listed_positions()))
+                .unwrap();
+            let before = read(&m, TARGET, PIXELS);
+            let words = [
+                draw_state(&setup(ALIAS, 6, RED, 0, false)),
+                num_instances(1),
+                draw_auto(6),
+            ]
+            .concat();
+            let decoded = decode_graphics(&m, &words);
+            let mut executor = Executor::new(scheduler.device_waves());
+            let result = executor.execute(&mut scheduler, &decoded);
+            if offset < (PIXELS * 4) as u64 {
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Schedule {
+                            error: ScheduleError::Invalid,
+                            ..
+                        })
+                    ),
+                    "device {device}, offset {offset}: {result:?}"
+                );
+                assert_eq!(
+                    read(&m, TARGET, PIXELS),
+                    before,
+                    "rejected before publication"
+                );
+            } else if !unsupported(&result) {
+                assert_eq!(result.unwrap().draws, 1);
+                assert_eq!(read(&m, TARGET, PIXELS), expected(RGBA_RED));
+                rendered += 1;
+            }
+            scheduler.finish().unwrap();
+            assert!(scheduler.validation_messages().is_empty());
+        }
+    }
+    assert!(
+        rendered > 0,
+        "no supported device rendered the disjoint case"
+    );
+}
+/// Pin ER_TRI=0xA against the tested device's actual pixel-center boundary
+/// behavior. This is hardware evidence for that device, not all vendors.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn pixel_center_edges_include_left_and_top_but_exclude_right_and_bottom() {
+    let m = memory();
+    // Move the existing rectangle by exactly half a pixel on each axis:
+    // its boundary passes through sample centers, not pixel boundaries.
+    let positions: Vec<u32> = TRIANGLES
+        .iter()
+        .flat_map(|&i| {
+            let [x, y, z, w] = CORNERS[i];
+            [x + 1.0 / WIDTH as f32, y - 1.0 / HEIGHT as f32, z, w].map(f32::to_bits)
+        })
+        .collect();
+    m.write_exact(GuestVa(POSITIONS), &bytes(&positions))
+        .unwrap();
+    let mut ran = 0;
+    for (device, mut scheduler) in schedulers(&m) {
+        clear_target(&m);
+        let decoded = decode_graphics(&m, &listed(RED, 0, false, 1));
+        let mut executor = Executor::new(scheduler.device_waves());
+        let result = executor.execute(&mut scheduler, &decoded);
+        if !unsupported(&result) {
+            assert_eq!(result.unwrap().draws, 1);
+            assert_eq!(
+                read(&m, TARGET, PIXELS),
+                expected(RGBA_RED),
+                "device {device}: left/top sample centers included, right/bottom excluded"
+            );
+            ran += 1;
+        }
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+    assert!(ran > 0, "no supported device ran the boundary oracle");
+}

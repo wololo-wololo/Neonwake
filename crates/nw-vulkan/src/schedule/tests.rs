@@ -954,3 +954,176 @@ fn only_output_groups_are_charged_for_readback() {
     assert_eq!(c.stats.live_bytes, 0);
     assert_eq!(m.pending_operations(), Ok(0));
 }
+
+/// A minimal scheduled triangle, with no stage storage bindings.
+fn guest_triangle() -> GuestDraw {
+    use nw_shader::{
+        module_cache::Lowered,
+        spirv::{emit_pixel, emit_vertex},
+        ssa::{Stage, SystemValue},
+        testing::{asm::*, compile_planned, graphics_programs},
+        translate::{InputValue, TranslateOptions},
+    };
+    use std::sync::Arc;
+
+    let [vertex, pixel] = [Stage::Vertex, Stage::Pixel].map(|stage| {
+        let mut options = TranslateOptions::with_user_data(32, stage, 0);
+        let code = if stage == Stage::Vertex {
+            options.vgprs = vec![(0, InputValue::System(SystemValue::VertexIndex))];
+            graphics_programs::vertex()
+        } else {
+            let mut code = vec![vop1(OP_V_MOV_B32, 0, inline_u32(0))];
+            code.extend(exp(0, 0xF, [0; 4], true, true));
+            code.push(S_ENDPGM);
+            code
+        };
+        let (function, plan) = compile_planned(&code, 0x1000, &options).unwrap();
+        let module = if stage == Stage::Vertex {
+            emit_vertex(&function, &plan)
+        } else {
+            emit_pixel(&function, &plan)
+        }
+        .unwrap();
+        assert_eq!(module.interface().buffers, 0);
+        GuestStage {
+            control: vec![0; module.interface().control_words() as usize],
+            module: Arc::new(Lowered { plan, module }),
+            buffers: Vec::new(),
+        }
+    });
+    GuestDraw {
+        vertex,
+        pixel,
+        target: 0,
+        width: 1,
+        height: 1,
+        bgra: false,
+        viewport: [0.0, 0.0, 1.0, 1.0],
+        scissor: [0, 0, 1, 1],
+        cull_front: false,
+        cull_back: false,
+        front_clockwise: false,
+        vertices: 3,
+        instances: 1,
+        indices: None,
+    }
+}
+
+#[test]
+fn draw_extent_overflow_is_refused_before_recording() {
+    let mut draw = guest_triangle();
+    let slice = |_| {
+        Ok(Slice {
+            group: 0,
+            offset: 0,
+            len: 4,
+            write: true,
+        })
+    };
+    assert_eq!(validate_draw(&draw, slice), Ok(()));
+    for (width, height) in [
+        ((1 << 31) - 1, (1 << 31) + 1),
+        (1 << 31, 1 << 31),
+        (u32::MAX, u32::MAX),
+    ] {
+        draw.width = width;
+        draw.height = height;
+        assert_eq!(validate_draw(&draw, slice), Err(Error::Invalid));
+    }
+}
+
+#[test]
+fn repeated_draw_bindings_keep_one_dependency_per_access_pair() {
+    use Access::{ComputeReadWrite, CopyWrite, GraphicsReadWrite, IndexRead};
+    let slices = [
+        Slice {
+            group: 0,
+            offset: 0,
+            len: 4,
+            write: true,
+        },
+        Slice {
+            group: 1,
+            offset: 0,
+            len: 16,
+            write: true,
+        },
+        Slice {
+            group: 1,
+            offset: 16,
+            len: 8,
+            write: false,
+        },
+    ];
+    let mut draw = guest_triangle();
+    draw.indices = Some((2, false));
+    let op = Operation::GuestDraw { draw: 0 };
+    for slots in [1, 8, 32] {
+        // Model multiple descriptor slots naming the same canonical buffer.
+        draw.vertex.buffers = vec![1; slots];
+        draw.pixel.buffers = vec![1; slots];
+        let guest = Guest {
+            draws: vec![draw.clone()],
+            ..Guest::default()
+        };
+        let dependencies = dependencies_with(&slices, &[op, op], &guest, 2).unwrap();
+        let edges = |i: usize| {
+            dependencies[i]
+                .iter()
+                .map(|edge| (edge.group, edge.before, edge.after))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            edges(0),
+            [
+                (0, CopyWrite, ComputeReadWrite),
+                (1, CopyWrite, GraphicsReadWrite),
+                (1, CopyWrite, IndexRead),
+            ],
+            "{slots} descriptor slots per stage"
+        );
+        assert_eq!(
+            edges(1),
+            [
+                (0, ComputeReadWrite, ComputeReadWrite),
+                (1, GraphicsReadWrite, GraphicsReadWrite),
+                (1, IndexRead, GraphicsReadWrite),
+                (1, GraphicsReadWrite, IndexRead),
+            ],
+            "{slots} descriptor slots per stage"
+        );
+    }
+}
+
+#[test]
+fn draw_work_caps_each_draw_and_the_batch() {
+    let vertex_cap = MAX_DRAW_VERTEX_WORK as u32;
+    assert_eq!(
+        draw_work(vertex_cap, 1, [0; 2]),
+        Ok((MAX_DRAW_VERTEX_WORK, 0))
+    );
+    assert_eq!(draw_work(vertex_cap + 1, 1, [0; 2]), Err(Error::Capacity));
+
+    let instances = (MAX_DRAW_RASTER_WORK / 256) as u32;
+    assert_eq!(
+        draw_work(3, instances, [16, 16]),
+        Ok((3 * u64::from(instances), MAX_DRAW_RASTER_WORK))
+    );
+    assert_eq!(draw_work(3, instances + 1, [16, 16]), Err(Error::Capacity));
+    assert_eq!(draw_work(3, 2, [u32::MAX; 2]), Err(Error::Capacity));
+
+    let mut draw = guest_triangle();
+    let op = Operation::GuestDraw { draw: 0 };
+    for (vertices, instances, scissor) in [(vertex_cap, 1, [0; 4]), (3, instances, [0, 0, 16, 16])]
+    {
+        draw.vertices = vertices;
+        draw.instances = instances;
+        draw.scissor = scissor;
+        let guest = Guest {
+            draws: vec![draw.clone()],
+            ..Guest::default()
+        };
+        assert_eq!(validate_draw_work(&[op], &guest), Ok(()));
+        assert_eq!(validate_draw_work(&[op, op], &guest), Err(Error::Capacity));
+    }
+}

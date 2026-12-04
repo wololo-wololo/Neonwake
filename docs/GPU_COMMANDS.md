@@ -193,8 +193,13 @@ only shape waves leave the launch unchanged, and the scissor intersection.
 
 Not modelled yet: indirect draws, 8-bit indices, other primitive types,
 non-passthrough NGG (#88), depth and stencil targets, blending, MSAA, tiled
-or compressed targets, other formats, more than one target, and the edge
-rule and subpixel precision beyond the host's own (coverage is the host's).
+or compressed targets, other formats, more than one target, and subpixel
+precision beyond the host's own. Triangle edge state must be explicitly
+programmed with `PA_SC_EDGERULE.ER_TRI = 0xA` (left/top included, right/bottom
+excluded), the RADV convention; other triangle masks refuse. Vulkan permits
+implementation-dependent boundary ownership, so the exact pixel-center edge
+oracle in `tests/draw.rs` is a device acceptance gate, not evidence for every
+vendor. Cross-vendor boundary equivalence remains unverified.
 
 `nw_gpu::authoring` builds the packets of these fixtures. It is shared with
 the Vulkan executor's tests and holds only self-authored encodings of the

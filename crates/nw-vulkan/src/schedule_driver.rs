@@ -135,6 +135,7 @@ impl Vulkan {
             subgroup_size_control: feature("subgroupSizeControl"),
             compute_full_subgroups: feature("computeFullSubgroups"),
             shader_int64: feature("shaderInt64"),
+            full_draw_index_uint32: feature("fullDrawIndexUint32"),
             zero_initialize_workgroup_memory: feature("shaderZeroInitializeWorkgroupMemory"),
             maximal_reconvergence,
             // Guest draws (`guest::graphics_support`).
@@ -718,6 +719,11 @@ impl Vulkan {
         pipelines: &mut DrawPipelines,
         modules: &mut Vec<Arc<Lowered>>,
     ) -> Result<DrawPipeline, Error> {
+        // Indices may come from an earlier GPU write. A CPU check of the
+        // initial upload would not establish the values this draw uses.
+        if d.indices.is_some_and(|(_, wide)| wide) && !self.features.full_draw_index_uint32 {
+            return Err(Error::Unsupported);
+        }
         let raster = Raster {
             cull_front: d.cull_front,
             cull_back: d.cull_back,
@@ -908,8 +914,9 @@ impl Vulkan {
         // the viewport limits (both checked above), with zero depths. The
         // index binding holds exactly `vertices` indices (validation) at a
         // 4-aligned slice offset (admission) of a local buffer with index
-        // usage. `colors` and `depth` are new storage and transfer buffers
-        // with room for every pixel.
+        // usage. Pipeline selection checked the enabled full-index-range
+        // feature for a UINT32 binding. `colors` and `depth` are new storage
+        // and transfer buffers with room for every pixel.
         unsafe { record_pass(&mut self.gpu, cmd, &pass) }?;
         // The draw's storage writes, before the host reads the statuses and
         // before the resolve writes the target, which may share a local

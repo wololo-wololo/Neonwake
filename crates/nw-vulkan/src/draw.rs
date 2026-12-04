@@ -190,7 +190,8 @@ pub(crate) struct Pass {
 ///   with zero depths;
 /// - `indices`, if present, is a buffer of `gpu` with index usage holding
 ///   `vertices` indices of its type from its offset, a multiple of the
-///   index size, its earlier writes made visible to index reads;
+///   index size, its earlier writes made visible to index reads. A UINT32
+///   binding requires enabled `fullDrawIndexUint32`;
 /// - `colors` and `depth` are unused storage buffers of `gpu` with
 ///   `TRANSFER_DST` usage and room for every pixel.
 pub(crate) unsafe fn record_pass(
@@ -266,7 +267,7 @@ pub(crate) unsafe fn record_pass(
             none,
             depth_write,
             Layout::UNDEFINED,
-            Layout::DEPTH_ATTACHMENT_OPTIMAL,
+            Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         ),
     ];
     let to_copy = [
@@ -283,7 +284,7 @@ pub(crate) unsafe fn record_pass(
             depth_aspect,
             depth_write,
             copy_read,
-            Layout::DEPTH_ATTACHMENT_OPTIMAL,
+            Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             Layout::TRANSFER_SRC_OPTIMAL,
         ),
     ];
@@ -299,7 +300,7 @@ pub(crate) unsafe fn record_pass(
         })];
     let depth_attachment = vk::RenderingAttachmentInfo::default()
         .image_view(depth_view)
-        .image_layout(Layout::DEPTH_ATTACHMENT_OPTIMAL)
+        .image_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
         .clear_value(vk::ClearValue {

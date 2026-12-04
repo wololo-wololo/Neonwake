@@ -12,6 +12,10 @@ mod tests;
 pub const MAX_BINDINGS: usize = 64;
 pub const MAX_OPERATIONS: usize = 256;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Logical vertex-index items per batch, one per word of the binding budget.
+const MAX_DRAW_VERTEX_WORK: u64 = (MAX_BYTES / 4) as u64;
+/// Logical triangle/scissor pixel work per batch, before coverage or culling.
+const MAX_DRAW_RASTER_WORK: u64 = 64 * 1024 * 1024;
 /// Walk outcomes kept for `status`; older ones are forgotten (`StaleToken`).
 pub const MAX_WALK_OUTCOMES: usize = 1024;
 static EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -420,7 +424,11 @@ pub(crate) fn dependencies(
     dependencies_with(slices, operations, &Guest::default(), groups)
 }
 
-/// [`dependencies`] for operations that may include guest launches.
+/// [`dependencies`] for validated operations that may include guest
+/// launches. Per backing, each distinct access contributes at most one
+/// dependency to each distinct preceding access. O(G + O + A log(1 + G))
+/// for G groups, O operations and A binding accesses, with a fixed set
+/// of access kinds per group and operation.
 pub(crate) fn dependencies_with(
     slices: &[Slice],
     operations: &[Operation],
@@ -436,7 +444,10 @@ pub(crate) fn dependencies_with(
             if access.writes() && !s.write {
                 return Err(Error::Invalid);
             }
-            current.entry(s.group).or_default().push(access);
+            let group = current.entry(s.group).or_default();
+            if !group.contains(&access) {
+                group.push(access);
+            }
         }
         let mut barriers = Vec::new();
         for (group, accesses) in current {
@@ -480,6 +491,7 @@ fn prepare(
     {
         return Err(Error::Capacity);
     }
+    validate_draw_work(operations, &guest)?;
     let mut groups: BTreeMap<BackingId, Vec<(usize, CpuLease, usize, u64)>> = BTreeMap::new();
     let mut sum = 0usize;
     for (i, b) in bindings.iter().enumerate() {
@@ -590,9 +602,44 @@ fn prepare(
         }
         plan.inputs.push(input);
     }
-    plan.barriers = dependencies_with(&plan.slices, operations, &plan.guest, plan.inputs.len())?;
     validate_operations(&plan)?;
+    plan.barriers = dependencies_with(&plan.slices, operations, &plan.guest, plan.inputs.len())?;
     Ok((plan, ownership, total))
+}
+
+/// Bounds draw work independent of the bytes retained by the batch. One
+/// triangle can cover the entire scissor even if other triangles cover it too.
+pub(crate) fn draw_work(
+    vertices: u32,
+    instances: u32,
+    scissor: [u32; 2],
+) -> Result<(u64, u64), Error> {
+    let vertices = u64::from(vertices);
+    let instances = u64::from(instances);
+    let vertex_work = vertices * instances;
+    let [width, height] = scissor.map(u64::from);
+    let raster_work = (vertices.div_ceil(3) * instances)
+        .checked_mul(width * height)
+        .ok_or(Error::Capacity)?;
+    if vertex_work > MAX_DRAW_VERTEX_WORK || raster_work > MAX_DRAW_RASTER_WORK {
+        return Err(Error::Capacity);
+    }
+    Ok((vertex_work, raster_work))
+}
+
+fn validate_draw_work(operations: &[Operation], guest: &Guest) -> Result<(), Error> {
+    let mut vertices_left = MAX_DRAW_VERTEX_WORK;
+    let mut raster_left = MAX_DRAW_RASTER_WORK;
+    for &op in operations {
+        if let Operation::GuestDraw { draw } = op {
+            let d = guest.draws.get(draw).ok_or(Error::Invalid)?;
+            let [_, _, width, height] = d.scissor;
+            let (vertices, raster) = draw_work(d.vertices, d.instances, [width, height])?;
+            vertices_left = vertices_left.checked_sub(vertices).ok_or(Error::Capacity)?;
+            raster_left = raster_left.checked_sub(raster).ok_or(Error::Capacity)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_operations(plan: &Plan) -> Result<(), Error> {
@@ -706,9 +753,11 @@ fn validate_draw(
     if p.targets != 1 || p.params & !v.params != 0 {
         return Err(Error::Invalid);
     }
+    let target = slice(d.target)?;
     for (stage, expected, lowering) in stages {
         let interface = stage.module.module.interface();
-        if interface.stage != expected
+        if stage.buffers.len() > nw_shader::resources::ShaderResourceInfo::MAX_BUFFERS
+            || interface.stage != expected
             || interface.wave_lowering != Some(lowering)
             || stage.buffers.len() != interface.buffers as usize
             || stage.control.len() != interface.control_words() as usize
@@ -717,17 +766,25 @@ fn validate_draw(
         }
         for &b in &stage.buffers {
             // A guest program may write any buffer it binds.
-            if !slice(b)?.write {
+            let buffer = slice(b)?;
+            if !buffer.write
+                || (buffer.group == target.group
+                    && buffer.offset < target.offset + target.len
+                    && target.offset < buffer.offset + buffer.len)
+            {
+                // The attachment is rendered separately, then resolved.
+                // Canonical target feedback through any guest alias is
+                // therefore outside this draw model.
                 return Err(Error::Invalid);
             }
         }
     }
-    let target = slice(d.target)?;
     let pixels = u64::from(d.width) * u64::from(d.height);
+    let bytes = pixels.checked_mul(4).ok_or(Error::Invalid)?;
     let [x, y, w, h] = d.scissor.map(u64::from);
     if !target.write
-        || pixels == 0
-        || target.len as u64 != pixels * 4
+        || bytes == 0
+        || target.len as u64 != bytes
         || x + w > u64::from(d.width)
         || y + h > u64::from(d.height)
         || !d.viewport.iter().all(|v| v.is_finite())

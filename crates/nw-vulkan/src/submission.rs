@@ -17,7 +17,7 @@
 
 use crate::schedule::{
     Binding, Error as ScheduleError, GuestDraw, GuestGroups, GuestLaunch, GuestStage, MAX_BINDINGS,
-    MAX_BYTES, MAX_OPERATIONS, Operation, Scheduler, Status, Token,
+    MAX_BYTES, MAX_OPERATIONS, Operation, Scheduler, Status, Token, draw_work,
 };
 use nw_gpu::builder::Flip;
 use nw_gpu::decode::{Compare, Decoded, Draw, Groups, IndexType, Op};
@@ -650,6 +650,14 @@ impl Executor {
         if !vertices.is_multiple_of(3) {
             return Err(unsupported("incomplete triangle"));
         }
+        let s = launch.scissor;
+        let scissor = if s.is_empty() {
+            [0; 4]
+        } else {
+            [s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0]
+        };
+        draw_work(vertices, instances, [scissor[2], scissor[3]])
+            .map_err(|error| Error::Schedule { command, error })?;
         let wave = |wave32| if wave32 { 32 } else { 64 };
         let v = &launch.vertex;
         let mut vertex = TranslateOptions::ngg_passthrough(PassthroughLaunch {
@@ -732,12 +740,6 @@ impl Executor {
             buffers: pixel_buffers.to_vec(),
         };
         let viewport = launch.viewport;
-        let s = launch.scissor;
-        let scissor = if s.is_empty() {
-            [0; 4]
-        } else {
-            [s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0]
-        };
         batch.operations.push(Operation::GuestDraw {
             draw: batch.draws.len(),
         });

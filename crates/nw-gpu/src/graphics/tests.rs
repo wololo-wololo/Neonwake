@@ -556,3 +556,48 @@ fn the_scissor_is_every_enabled_scissor_and_the_target() {
     let empty = with(empty, C, reg::PA_CL_VPORT_XSCALE, 8f32.to_bits());
     assert!(rect(&empty).unwrap().is_empty());
 }
+
+#[test]
+fn triangle_edge_rule_is_explicit_and_checked_at_each_draw() {
+    use RegSpace::Context as C;
+    let base = setup().registers();
+    let expected = launch(&base, AUTO).unwrap();
+    for mask in 0..16 {
+        // Point/line/rectangle edge fields cannot change triangle coverage.
+        for other in [0, 0xFFFF_FFF0] {
+            let registers = with(base.clone(), C, reg::PA_SC_EDGERULE, other | mask);
+            let result = launch(&registers, AUTO);
+            if mask == 0xA {
+                assert_eq!(result, Ok(expected));
+            } else {
+                assert_eq!(
+                    result,
+                    Err(LaunchError::Unsupported {
+                        field: "PA_SC_EDGERULE ER_TRI"
+                    })
+                );
+            }
+        }
+    }
+    let mut missing = base.clone();
+    missing.retain(|&(space, offset, _)| space != C || offset != reg::PA_SC_EDGERULE);
+    assert_eq!(
+        launch(&missing, AUTO),
+        Err(LaunchError::MissingState {
+            what: "PA_SC_EDGERULE ER_TRI"
+        })
+    );
+    let mut commands = decoded(&base, AUTO);
+    let first = commands.commands.len() - 1;
+    set(&mut commands, C, reg::PA_SC_EDGERULE, 0x5);
+    push(&mut commands, Op::Draw(AUTO));
+    let second = commands.commands.len() - 1;
+    let ordered = Ordered::new(&commands).unwrap();
+    assert!(ordered.graphics_launch(first).is_ok());
+    assert_eq!(
+        ordered.graphics_launch(second),
+        Err(LaunchError::Unsupported {
+            field: "PA_SC_EDGERULE ER_TRI"
+        })
+    );
+}
