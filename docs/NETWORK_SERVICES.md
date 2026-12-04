@@ -128,7 +128,8 @@ Per-call checks, in order:
 - Poll: a null result is an invalid argument.
 - `NpAuthCodeGet(request, param, code, issuer)` and
   `NpAuthIdTokenGet(request, param, token)`:
-  1. A null param or null output is `0x80550301`.
+  1. A null param, or a null code or token output, is `0x80550301`. The
+     issuer pointer is neither checked nor written (one source decides this).
   2. The size word must be `0x20` or `0x28` respectively, else `0x80550302`.
   3. A user id of `-1`, any null client id, secret or scope pointer, or a
      request id of 0 or below is `0x80550301`.
