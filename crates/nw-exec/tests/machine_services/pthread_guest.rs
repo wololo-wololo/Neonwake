@@ -229,7 +229,13 @@ fn kernel_steps(at: &At) -> Vec<Step> {
             &[d(ATTR), u64::MAX],
             status(EINVAL),
         ),
-        step("attr recursive", ATTR_SET, &[d(ATTR), 2], 0),
+        // An `int` argument is the low half of its register.
+        step(
+            "attr recursive",
+            ATTR_SET,
+            &[d(ATTR), 0xdead_beef_0000_0002],
+            0,
+        ),
         step("attr get recursive", ATTR_GET, &[d(ATTR), d(TYPE2)], 0),
         step(
             "attr get to rom",
