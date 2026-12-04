@@ -96,7 +96,7 @@ pub enum Service {
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
     /// `(initialization parameters: null) -> 0` (#136). A non-null record
-    /// is refused. Errors (refused, see [`Self::refuses_errors`]):
+    /// is refused. Errors (refused: the session ends, no code is answered):
     /// [`Local::user_init`].
     UserInitialize,
     /// `(user id out, 4 bytes) -> 0`. Errors (refused):
@@ -471,7 +471,8 @@ impl Dispatcher {
     }
 
     /// Supplies the session's local users and input source. Without it
-    /// there is no user (ENOENT) and no input source (ENODEV). Call it
+    /// there is no user (the user calls are refused) and no input source
+    /// (ENODEV). Call it
     /// before the first guest call: it replaces all user and device state.
     pub fn set_local(&mut self, local: Local) {
         self.local = local;
@@ -843,8 +844,10 @@ impl Dispatcher {
     /// [`Coordinator::respond`] (a value or a negated guest error) or, for
     /// a wait that cannot finish now, [`Coordinator::block`]. `Err` is a
     /// host failure that the driver answers with [`Coordinator::abort`]:
-    /// an unbound import or a diagnostic trap (`MissingImport`), a copy
-    /// failure, contention or a kernel failure. O(1) dispatch, then the
+    /// an unbound import or a diagnostic trap (`MissingImport`), an error
+    /// of a service that [refuses errors](Service::refuses_errors)
+    /// (`UnsupportedProfile`), a copy failure, contention or a kernel
+    /// failure. O(1) dispatch, then the
     /// provider's cost.
     fn serve<P: MemoryPort + 'static>(
         &mut self,
