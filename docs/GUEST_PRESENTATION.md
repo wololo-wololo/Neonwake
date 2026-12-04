@@ -93,8 +93,13 @@ observer. The model itself never waits.
 ## Window screen
 
 `nw_vulkan::screen::WindowScreen` implements `Screen` on Windows. It opens its own
-window and its own validated device, which needs `VK_EXT_swapchain_maintenance1`
-present fences. It presents with FIFO and UNORM swapchain images in the sRGB
+window and its own device, which needs `VK_EXT_swapchain_maintenance1` present
+fences. Validation is an explicit choice: `WindowScreen::new` enables the
+Khronos validation layer, as tests and diagnostics need, and
+`WindowScreen::with_validation` takes `Validation::Enabled` or
+`Validation::Disabled`, so a host without the layer can present.
+`WindowScreen::validation` reports the choice the instance was created with;
+without validation no message can be reported. It presents with FIFO and UNORM swapchain images in the sRGB
 color space. The guest's sRGB-encoded bytes are copied unchanged, so they reach
 the display as encoded.
 
@@ -137,7 +142,7 @@ the display as encoded.
   kept for `take_captures`, up to 16 images. This is for diagnostics only.
 
 `Gpu::enqueue_with` adds binary semaphore waits and signals to the existing
-timeline submission. `Gpu::wait_value` waits for a timeline value with the
+timeline submission. `Gpu::wait` waits for a timeline value with the
 standard timeout.
 
 ## Interfaces for #141 and #142
@@ -199,7 +204,10 @@ representation, are performance work (#13/#15).
 
 ## Validation
 
-Source revision `11f36809`. Windows 11, RTX 5090, driver 617.42, Vulkan SDK
+Measured at the #144 work branch's revision `11f36809`, before #175 merged it
+into main; main was not measured as a whole afterwards. The later fixes in
+[AUDIT_175_FIXES.md](AUDIT_175_FIXES.md) record their own runs. Windows 11,
+RTX 5090, driver 617.42, Vulkan SDK
 1.4.363.1, implicit layers disabled (`VK_LOADER_LAYERS_DISABLE=~implicit~`).
 Khronos validation and synchronization validation are on, and every hardware
 test asserts zero messages.
