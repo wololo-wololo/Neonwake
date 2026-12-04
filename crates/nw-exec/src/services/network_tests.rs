@@ -921,7 +921,10 @@ fn the_manifest_selects_network_services_by_name() {
         assert!(names.insert(service.name()), "{service:?}");
         assert_eq!(Service::from_name(service.name().as_bytes()), Some(service));
     }
-    assert_eq!(names.len(), Service::ALL.len() + Service::NETWORK.len());
+    assert_eq!(
+        names.len(),
+        Service::ALL.len() + Service::NETWORK.len() + Service::SAVE_DATA.len()
+    );
     let text = b"service NetStateGet net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";
     assert!(manifest::parse(text, 1 << 20).is_ok());
     let partial = b"service NetCallbackCheck net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";

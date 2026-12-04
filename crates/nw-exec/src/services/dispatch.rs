@@ -16,6 +16,8 @@ use super::modules::{Image, SystemModules};
 use super::network::Network;
 use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
+use super::save_data::SaveMemory;
+use super::save_store::SaveStore;
 use super::sync::{Objects, Step, finished};
 use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
 use super::vm::Vm;
@@ -217,6 +219,17 @@ pub enum Service {
     NpAuthRequestAbort,
     /// `(request) -> 0`.
     NpAuthRequestDelete,
+    // Save-data memory family (#135, `save_data.rs`): console result codes.
+    /// `(parameter) -> 0`; the parameter is not interpreted.
+    SaveDataInitialize,
+    /// `() -> 0`; prepared slots become stale.
+    SaveDataTerminate,
+    /// `(setup record, result out) -> 0`, loading the slot from the store.
+    SaveDataMemorySetup,
+    /// `(get record) -> 0`, copying slot bytes and parameter out.
+    SaveDataMemoryGet,
+    /// `(set record) -> 0`, committing the updated slot durably first.
+    SaveDataMemorySet,
 }
 
 const I32: Arg = Arg::Int {
@@ -385,10 +398,22 @@ impl Service {
         Self::NpAuthRequestAbort,
         Self::NpAuthRequestDelete,
     ];
+    /// The save-data memory family (#135), kept apart like [`Self::NETWORK`].
+    pub const SAVE_DATA: [Self; 5] = [
+        Self::SaveDataInitialize,
+        Self::SaveDataTerminate,
+        Self::SaveDataMemorySetup,
+        Self::SaveDataMemoryGet,
+        Self::SaveDataMemorySet,
+    ];
 
-    /// Every service: [`Self::ALL`], then [`Self::NETWORK`].
+    /// Every service: [`Self::ALL`], [`Self::NETWORK`], then
+    /// [`Self::SAVE_DATA`].
     pub fn each() -> impl Iterator<Item = Self> {
-        Self::ALL.into_iter().chain(Self::NETWORK)
+        Self::ALL
+            .into_iter()
+            .chain(Self::NETWORK)
+            .chain(Self::SAVE_DATA)
     }
 
     /// The authored file service a POSIX-convention file service runs, or
@@ -495,9 +520,14 @@ impl Service {
             Self::NpAuthRequestPoll => "NpAuthRequestPoll",
             Self::NpAuthRequestAbort => "NpAuthRequestAbort",
             Self::NpAuthRequestDelete => "NpAuthRequestDelete",
+            Self::SaveDataInitialize => "SaveDataInitialize",
+            Self::SaveDataTerminate => "SaveDataTerminate",
+            Self::SaveDataMemorySetup => "SaveDataMemorySetup",
+            Self::SaveDataMemoryGet => "SaveDataMemoryGet",
+            Self::SaveDataMemorySet => "SaveDataMemorySet",
         }
     }
-    /// The service with exactly this stable name. O(|ALL| + |NETWORK|) bounded
+    /// The service with exactly this stable name. O(|ALL| + |NETWORK| + |SAVE_DATA|) bounded
     /// comparisons.
     pub fn from_name(name: &[u8]) -> Option<Self> {
         Self::each().find(|s| s.name().as_bytes() == name)
@@ -597,6 +627,13 @@ impl Service {
             Self::NpAccountAgeGet => signature(&[I32, I32, U64], STATUS),
             Self::NpAuthCodeGet => signature(&[I32, U64, U64, U64], STATUS),
             Self::NpAuthIdTokenGet => signature(&[I32, U64, U64], STATUS),
+            // Save data (#135): record pointers as plain integers; each
+            // provider checks its own nulls and copies its own records.
+            Self::SaveDataInitialize | Self::SaveDataMemoryGet | Self::SaveDataMemorySet => {
+                signature(&[U64], STATUS)
+            }
+            Self::SaveDataTerminate => signature(&[], STATUS),
+            Self::SaveDataMemorySetup => signature(&[U64, U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -683,6 +720,9 @@ pub struct Dispatcher {
     vm: Option<Vm>,
     /// Offline network registrations and requests (#138): fixed tables.
     network: Network,
+    /// Save-data memory slots (#135); no store until
+    /// [`Dispatcher::install_save_store`].
+    save_data: SaveMemory,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -790,6 +830,7 @@ impl Dispatcher {
             audio: None,
             vm: None,
             network: Network::new(),
+            save_data: SaveMemory::new(),
         })
     }
 
@@ -844,6 +885,18 @@ impl Dispatcher {
     /// The memory services' state, for inspection.
     pub fn memory_services(&self) -> Option<&Vm> {
         self.vm.as_ref()
+    }
+
+    /// Installs the durable host store the save-data memory services use
+    /// (#135). Without one, a setup stops the session (`UnsupportedProfile`);
+    /// no save ever succeeds without durable storage. A second install
+    /// replaces nothing and is `Duplicate(0)`.
+    pub fn install_save_store(&mut self, store: SaveStore) -> Result<(), DispatchError> {
+        if self.save_data.install(store) {
+            Ok(())
+        } else {
+            Err(DispatchError::Duplicate(0))
+        }
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -1001,6 +1054,10 @@ impl Dispatcher {
     /// authorization requests).
     pub fn network_live(&self) -> (usize, usize, usize) {
         self.network.live()
+    }
+    /// Save-data memory state (#135): (initialized, prepared live slots).
+    pub fn save_data_live(&self) -> (bool, usize) {
+        self.save_data.live()
     }
     /// Open guest file descriptors.
     pub fn open_files(&self) -> usize {
@@ -1689,6 +1746,15 @@ impl Dispatcher {
             | Service::NpAuthRequestDelete => {
                 // A console result code, not a negated errno.
                 let code = self.network.call(access, service, &args)?;
+                Ok(Ok(u64::from(code)))
+            }
+            Service::SaveDataInitialize
+            | Service::SaveDataTerminate
+            | Service::SaveDataMemorySetup
+            | Service::SaveDataMemoryGet
+            | Service::SaveDataMemorySet => {
+                // A console result code, not a negated errno.
+                let code = self.save_data.call(access, service, &args)?;
                 Ok(Ok(u64::from(code)))
             }
         }
