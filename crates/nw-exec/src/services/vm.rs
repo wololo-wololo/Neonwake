@@ -679,11 +679,16 @@ impl Vm {
         memory: &Memory,
         mut change: Change,
     ) -> Result<Refused<()>, nw_memory::Error> {
+        // Every early return frees a flexible backing made for the change.
         if !memory.same_address_space(&self.memory) {
+            self.abandon(change)?;
             return Err(nw_memory::Error::StaleMapping);
         }
         for &s in &change.remove {
-            let area = *self.areas.get(&s).ok_or(nw_memory::Error::StaleMapping)?;
+            let Some(&area) = self.areas.get(&s) else {
+                self.abandon(change)?;
+                return Err(nw_memory::Error::StaleMapping);
+            };
             if let Some(m) = area.mapping {
                 match memory.try_lease(m) {
                     Ok(probe) => drop(probe),

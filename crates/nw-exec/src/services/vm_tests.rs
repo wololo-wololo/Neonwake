@@ -795,3 +795,37 @@ fn unrelated_edits_proceed_while_the_gpu_writes_the_allocation() {
     assert_eq!(vm.apply(&memory, change), Ok(Ok(())));
     drop(publication);
 }
+
+#[test]
+fn a_change_refused_before_any_step_frees_its_flexible_backing() {
+    let mut vm = vm();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    let plan = |vm: &mut Vm| {
+        vm.plan_flexible(None, PAGE, rw, false, false)
+            .unwrap()
+            .unwrap()
+            .1
+    };
+    // An area to remove that the engine does not hold (an internal error).
+    let memory = vm.memory().clone();
+    let mut change = plan(&mut vm);
+    assert!(change.created.is_some());
+    assert_eq!(memory.allocated_bytes().unwrap() as u64, PAGE);
+    change.remove.push(ARENA + ARENA_LEN - PAGE);
+    assert_eq!(
+        vm.apply(&memory, change),
+        Err(nw_memory::Error::StaleMapping)
+    );
+    assert_eq!((vm.flexible_used(), vm.flexible_held()), (0, 0));
+    assert_eq!(memory.allocated_bytes().unwrap(), 0);
+    // Another address space.
+    let change = plan(&mut vm);
+    assert_eq!(memory.allocated_bytes().unwrap() as u64, PAGE);
+    let foreign = Memory::with_backend(1 << 20, Backend::Model);
+    assert_eq!(
+        vm.apply(&foreign, change),
+        Err(nw_memory::Error::StaleMapping)
+    );
+    assert_eq!((vm.flexible_used(), vm.flexible_held()), (0, 0));
+    assert_eq!(memory.allocated_bytes().unwrap(), 0);
+}
