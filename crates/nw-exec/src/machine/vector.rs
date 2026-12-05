@@ -7,6 +7,8 @@ use iced_x86::{Code, Instruction, OpKind, Register};
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
     Move,
+    /// VMOVSD register forms: low quadword from src2, high quadword from src1.
+    MergeLowQword,
     CompareBytes,
     TestBits,
     StringIndex,
@@ -71,7 +73,12 @@ pub(super) fn decode(i: &Instruction) -> Result<Option<Operation>, Error> {
         | Code::VEX_Vmovdqu_xmm_xmmm128
         | Code::VEX_Vmovdqu_xmmm128_xmm
         | Code::VEX_Vmovdqu_ymm_ymmm256
-        | Code::VEX_Vmovdqu_ymmm256_ymm => Operation::Move,
+        | Code::VEX_Vmovdqu_ymmm256_ymm
+        | Code::VEX_Vmovsd_xmm_m64
+        | Code::VEX_Vmovsd_m64_xmm => Operation::Move,
+        Code::VEX_Vmovsd_xmm_xmm_xmm | Code::VEX_Vmovsd_xmm_xmm_xmm_0F11 => {
+            Operation::MergeLowQword
+        }
         Code::VEX_Vxorps_xmm_xmm_xmmm128 | Code::VEX_Vpxor_xmm_xmm_xmmm128 => Operation::Xor,
         Code::VEX_Vmovdqa_xmm_xmmm128
         | Code::VEX_Vmovdqa_xmmm128_xmm
@@ -219,6 +226,10 @@ pub(super) fn execute<P: MemoryPort>(
         return Ok(());
     }
     let mut bytes = read(operands[1], p, r)?;
+    if matches!(op, Operation::MergeLowQword) {
+        let low = read(operands[2], p, r)?;
+        bytes[..8].copy_from_slice(&low[..8]);
+    }
     if matches!(op, Operation::CompareBytes) {
         let right = read(operands[2], p, r)?;
         for (byte, right) in bytes[..width].iter_mut().zip(&right[..width]) {
