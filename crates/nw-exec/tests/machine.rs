@@ -17,6 +17,8 @@ mod atomic_count;
 mod atomic_pair;
 #[path = "machine/bit_count.rs"]
 mod bit_count;
+#[path = "machine/byte_broadcast.rs"]
+mod byte_broadcast;
 #[path = "machine/division.rs"]
 mod division;
 #[path = "machine/mulx.rs"]

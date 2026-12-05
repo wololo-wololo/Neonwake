@@ -21,6 +21,8 @@ pub(super) enum Operation {
     ExtractLane,
     /// Repeat the low quadword into two or four destination lanes.
     BroadcastQword,
+    /// Repeat the low byte into every destination byte.
+    BroadcastByte,
     /// Four quadword selectors in imm8, over the old 256-bit source.
     PermuteQwords,
 }
@@ -50,7 +52,7 @@ pub(super) fn operand(i: &Instruction, n: u32) -> Result<ir::Operand, Error> {
             }
         }
         // The admitted code fixes the size, including the m64 extract destination.
-        OpKind::Memory if matches!(i.memory_size().size(), 4 | 8 | 16 | 32) => {
+        OpKind::Memory if matches!(i.memory_size().size(), 1 | 4 | 8 | 16 | 32) => {
             ir::memory_operand(*i, n, i.memory_size().size())
         }
         OpKind::Immediate8 => Ok(ir::Operand::Imm(i.immediate8().into())),
@@ -89,6 +91,9 @@ pub(super) fn decode(i: &Instruction) -> Result<Option<Operation>, Error> {
         | Code::VEX_Vpextrq_rm64_xmm_imm8 => Operation::ExtractLane,
         Code::VEX_Vpbroadcastq_xmm_xmmm64 | Code::VEX_Vpbroadcastq_ymm_xmmm64 => {
             Operation::BroadcastQword
+        }
+        Code::VEX_Vpbroadcastb_xmm_xmmm8 | Code::VEX_Vpbroadcastb_ymm_xmmm8 => {
+            Operation::BroadcastByte
         }
         Code::VEX_Vpermq_ymm_ymmm256_imm8 => Operation::PermuteQwords,
         Code::VEX_Vpcmpeqb_xmm_xmm_xmmm128 | Code::VEX_Vpcmpeqb_ymm_ymm_ymmm256 => {
@@ -280,6 +285,11 @@ pub(super) fn execute<P: MemoryPort>(
         for (i, destination) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             *destination = source.as_chunks::<8>().0[((select >> (i * 2)) & 3) as usize];
         }
+    }
+    if matches!(op, Operation::BroadcastByte) {
+        let value = bytes[0];
+        bytes = [0; 32];
+        bytes[..width].fill(value);
     }
     if matches!(op, Operation::BroadcastQword) {
         let lane = bytes.as_chunks::<8>().0[0];
