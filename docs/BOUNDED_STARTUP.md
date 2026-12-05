@@ -289,6 +289,19 @@ capacity claim. Canonical-memory admission still charges every backing, and the
 8 GiB worker job remains the independent hard bound. Allocation failure is never
 converted into success.
 
+The launcher's sparse VM arena spans `[64 GiB, 128 TiB)`, ending at the
+low canonical user-address ceiling. The previous `[64 GiB, 128 GiB)` window
+refused otherwise supported fixed reservations at higher addresses.
+Link-time reservations exclude images, and the lower bound keeps loader,
+runtime and thread-pool storage outside the VM owner's reach. Requests below
+the arena, crossing its end or wrapping still stop with `unsupported-profile`.
+This changes address capacity only: reservations create no backing, and the
+direct/flexible budgets, area-count limits and worker memory cap still apply.
+Reservation cost depends on recorded areas and mappings, not address span;
+there is no scan or allocation per page in a reserved hole. Synthetic launcher
+tests reserve 16 KiB, 1 GiB and 1 TiB, map and access one page, then unmap the
+whole range. They also cover the last canonical page and boundary refusals.
+
 ## Logical CPU selection
 
 `startup-run --deferred-stops --guest-cpus <1..64>` explicitly selects the
