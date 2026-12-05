@@ -242,6 +242,20 @@ allocation, plus the existing lookup for a memory source. Authored tests cover
 all register pairs and byte values, aliased sources, exact-end and readonly
 memory reads, faults, malformed encodings and contained launcher execution.
 
+VEX `VMOVSD` uses the four forms in the
+[Intel instruction reference](https://cdrdv2-public.intel.com/858447/253667-088-sdm-vol-2b.pdf#page=117).
+Both register opcodes merge bits 63:0 from source two and bits 127:64 from
+source one, reading the old state even when registers alias. Register results
+clear YMM bits 255:128; memory loads clear every destination bit above 63.
+Memory loads/stores transfer exactly eight bytes and preserve all other state.
+The W/L bits are ignored as specified by WIG/LIG. Reserved memory-form vvvv,
+LOCK/66 prefixes, truncation, legacy SSE and EVEX forms stay refused.
+These are bit copies, including NaNs and signed zeros: no floating-point
+arithmetic, host SIMD requirement, CPUID change or native-fixture admission.
+The shared vector path uses fixed 32-byte staging, constant-size copies and
+existing canonical lookup for memory. All source reads and destination checks
+precede architectural commitment; fault tests verify unchanged state and bytes.
+
 `CMPXCHG16B` uses a full 16-byte compare/exchange under the coordinator mutex,
 including accesses through canonical aliases. Both locked and unlocked forms
 receive conservative indivisibility. The address must be 16-byte aligned and

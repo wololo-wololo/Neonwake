@@ -21,6 +21,8 @@ mod runtime_objects;
 mod semaphore;
 #[path = "startup_run/system_modules.rs"]
 mod system_modules;
+#[path = "startup_run/vmovsd.rs"]
+mod vmovsd;
 use nw_loader::container::{
     sparse::{ModuleInput, ModulePlacement, Role, SparseProcessPlan},
     test_fixtures::{Extras, Spec, Sym, bytes_with},

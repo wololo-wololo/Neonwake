@@ -39,6 +39,8 @@ mod vector_dword;
 mod vector_fill;
 #[path = "machine/vector_qword.rs"]
 mod vector_qword;
+#[path = "machine/vmovsd.rs"]
+mod vmovsd;
 
 struct Setup {
     memory: Memory,
