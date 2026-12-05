@@ -859,6 +859,13 @@ fn read_inputs(paths: &[OsString], input_bytes: &mut u64) -> Result<Vec<Vec<u8>>
 /// diagnostic slots on the model backend, with `headroom` bytes of explicit
 /// later-allocation capacity (zero for admission only).
 fn plan_inputs(buffers: &[Vec<u8>], headroom: usize) -> Result<SparseProcessPlan<'_>, Reason> {
+    plan_inputs_backend(buffers, headroom, nw_memory::Backend::Model)
+}
+fn plan_inputs_backend(
+    buffers: &[Vec<u8>],
+    headroom: usize,
+    backend: nw_memory::Backend,
+) -> Result<SparseProcessPlan<'_>, Reason> {
     let inputs: Vec<_> = buffers
         .iter()
         .enumerate()
@@ -871,8 +878,7 @@ fn plan_inputs(buffers: &[Vec<u8>], headroom: usize) -> Result<SparseProcessPlan
             },
         })
         .collect();
-    let plan = SparseProcessPlan::new(&inputs, nw_memory::Backend::Model, Default::default())
-        .map_err(plan_reason)?;
+    let plan = SparseProcessPlan::new(&inputs, backend, Default::default()).map_err(plan_reason)?;
     if headroom == 0 {
         return Ok(plan);
     }

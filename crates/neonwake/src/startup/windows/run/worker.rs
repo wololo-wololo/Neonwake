@@ -9,7 +9,7 @@ use super::{
     VM_DIRECT_BYTES, VM_FLEXIBLE_BYTES, VM_RESERVED, WORKER_MEMORY,
 };
 use crate::startup::windows::{
-    MAX_MODULES, PROVIDERS, Reason, SERVICE_BASE, plan_inputs, providers, read_inputs,
+    MAX_MODULES, PROVIDERS, Reason, SERVICE_BASE, plan_inputs_backend, providers, read_inputs,
 };
 use nw_exec::{
     Error as ExecError,
@@ -34,7 +34,14 @@ use nw_memory::{ByteRange, GuestVa};
 use std::{ffi::OsString, io::Write, process::ExitCode, time::Instant};
 
 pub(crate) fn worker(args: &[OsString]) -> ExitCode {
-    if nw_host::worker::require_current_worker_limits(WORKER_MEMORY).is_err() {
+    let native = args.get(3).is_some_and(|s| s == super::ENGINE)
+        && args.get(4).is_some_and(|s| s == "native");
+    let limits = if native {
+        nw_host::worker::require_current_native_broker_limits(WORKER_MEMORY)
+    } else {
+        nw_host::worker::require_current_worker_limits(WORKER_MEMORY)
+    };
+    if limits.is_err() {
         return ExitCode::from(2);
     }
     let parsed = (|| {
@@ -56,6 +63,7 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
             .parse()
             .ok()
             .filter(|b| (1..=BUDGET_DEFAULT_MAX).contains(b))?;
+        let rest = if native { rest.get(2..)? } else { rest };
         let (gpu, rest) = match rest {
             [flag, value, rest @ ..]
                 if flag == super::gpu_profile::FLAG || flag == super::gpu_profile::PRESENT_FLAG =>
@@ -98,6 +106,9 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
     let mut record = Record::new(inputs.len(), manifest.is_some(), main, delegate, budget);
     record.gpu = gpu;
     record.guest_cpus = u64::from(cpus);
+    if native {
+        record.options |= super::NATIVE_BIT;
+    }
     if system_modules.is_some() {
         record.options |= super::SYSTEM_MODULES_BIT;
     }
@@ -284,7 +295,12 @@ fn execute(
         Ok(buffers) => buffers,
         Err(reason) => return record.refuse(Stage::Input, reason_code(reason)),
     };
-    let plan = match plan_inputs(&buffers, HEADROOM) {
+    let backend = if record.options & super::NATIVE_BIT != 0 {
+        nw_memory::Backend::Host
+    } else {
+        nw_memory::Backend::Model
+    };
+    let plan = match plan_inputs_backend(&buffers, HEADROOM, backend) {
         Ok(plan) => plan,
         Err(reason) => return record.refuse(Stage::Plan, reason_code(reason)),
     };
@@ -350,6 +366,18 @@ fn execute(
             return record.refuse(Stage::Admission, admission_code(cause));
         }
     };
+    if record.options & super::NATIVE_BIT != 0 {
+        let configured = owner
+            .enable_native(nw_exec::machine::NativeConfig {
+                process_memory: WORKER_MEMORY,
+                block_timeout: std::time::Duration::from_secs(2),
+            })
+            .ok();
+        if configured.is_none() {
+            record_cleanup(record, owner.close().err());
+            return record.refuse(Stage::Admission, "native-configuration");
+        }
+    }
     record.counts[4] = owner.deferred_imports() as u64;
     record.counts[5] = owner.services().len() as u64;
     let accounting = owner.accounting();
@@ -366,6 +394,7 @@ fn execute(
         system_modules,
         record,
     );
+    record.native = owner.native_counts();
     let cleanup = owner.close().err();
     record_cleanup(record, cleanup);
     if let Err((stage, code)) = outcome {

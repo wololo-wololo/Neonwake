@@ -23,6 +23,9 @@ mod byte_broadcast;
 mod division;
 #[path = "machine/mulx.rs"]
 mod mulx;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "machine/native_launch.rs"]
+mod native_launch;
 #[path = "machine/popcnt.rs"]
 mod popcnt;
 #[path = "machine/report.rs"]
@@ -268,8 +271,21 @@ fn services_modify_the_real_stack_and_callbacks_keep_host_frames_private() {
         0, 0, 0x70, 0xff, 0xd0, 0x48, 0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 24, 0xc3, 0xc5, 0xe8,
         0x57, 0xd2, 0xb8, 7, 0, 0, 0, 0xc3,
     ];
-    for native in [false, true] {
-        let s = setup(&code, native, &[(service, ImportId(1))]);
+    let cases = [false, true].map(|native| setup(&code, native, &[(service, ImportId(1))]));
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let cases = {
+        let mut cases = Vec::from(cases);
+        let mut s = setup(&code, true, &[(service, ImportId(1))]);
+        s.machine
+            .enable_native(nw_exec::machine::NativeConfig {
+                process_memory: 512 << 20,
+                block_timeout: Duration::from_secs(2),
+            })
+            .unwrap();
+        cases.push(s);
+        cases
+    };
+    for s in cases {
         std::thread::scope(|scope| {
             let mut p = s.c.enter().unwrap();
             p.write(GuestVa(s.base + 0x10001), &[0x96; 16]).unwrap();

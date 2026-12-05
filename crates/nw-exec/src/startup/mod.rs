@@ -213,6 +213,17 @@ pub(super) fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
 }
 
 impl<'a> StartupOwner<'a> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn native_counts(&self) -> [u64; 2] {
+        self.machine.native_counts()
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn enable_native(
+        &mut self,
+        config: crate::machine::NativeConfig,
+    ) -> Result<(), crate::Error> {
+        self.machine.enable_native(config)
+    }
     /// Admits a linked diagnostic image under an explicit profile. On refusal
     /// everything built so far is released, the image is closed, and the
     /// primary cause and any cleanup failure are reported separately.

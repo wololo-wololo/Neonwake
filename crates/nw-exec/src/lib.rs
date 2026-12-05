@@ -61,6 +61,9 @@ pub enum Error {
     MissingFunction,
     Memory(nw_memory::Error),
     Host,
+    /// Observed native exception; Failure retains its logical PC. Counts
+    /// exclude the incomplete native block and are a lower bound on progress.
+    NativeFault(u32),
     Thread,
     Reentry,
     ImportPanic,
@@ -150,6 +153,7 @@ impl Error {
             Self::MissingFunction => "missing-function",
             Self::Memory(_) => "guest-memory-error",
             Self::Host => "host-execution-error",
+            Self::NativeFault(_) => "native-cpu-fault",
             Self::Thread => "worker-thread-error",
             Self::Reentry => "unsupported-reentry",
             Self::ImportPanic => "import-panic",

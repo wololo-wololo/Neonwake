@@ -1,5 +1,7 @@
-//! Wire record format (`NWRUN005`) and consistency validation for `startup-run`.
-use super::{DELEGATE_PREINIT_BIT, MAX_BUDGET, MAX_DEFERRED_ENTRIES, SYSTEM_MODULES_BIT};
+//! Wire record format (`NWRUN006`) and consistency validation for `startup-run`.
+use super::{
+    DELEGATE_PREINIT_BIT, MAX_BUDGET, MAX_DEFERRED_ENTRIES, NATIVE_BIT, SYSTEM_MODULES_BIT,
+};
 use crate::startup::windows::{MAX_INPUT, MAX_MODULES};
 use nw_exec::{
     coordinator::{ImportId, Request},
@@ -7,12 +9,13 @@ use nw_exec::{
 };
 use nw_memory::GuestVa;
 
-pub(super) const VERSION: &[u8; 8] = b"NWRUN005";
+pub(super) const VERSION: &[u8; 8] = b"NWRUN006";
 /// Nine private words: presence, import index, RSP, six integer arguments.
 const CALL_AT: usize = 320;
 const GPU_AT: usize = CALL_AT + 9 * 8;
 const CPU_AT: usize = GPU_AT + 14 * 8;
-pub(super) const RECORD_BYTES: usize = CPU_AT + 8;
+const NATIVE_AT: usize = CPU_AT + 8;
+pub(super) const RECORD_BYTES: usize = NATIVE_AT + 16;
 /// Private stopping-import identity text at `[256..320]`.
 pub(super) const IDENTITY_AT: usize = 256;
 pub(super) const IDENTITY_BYTES: usize = 64;
@@ -140,6 +143,7 @@ pub(super) struct Record {
     pub(super) gpu: super::gpu_profile::Report,
     /// Zero means unconfigured; otherwise 1..=64 logical CPUs.
     pub(super) guest_cpus: u64,
+    pub(super) native: [u64; 2],
 }
 
 const BACKSLASH: u8 = 0x5c;
@@ -190,6 +194,7 @@ impl Record {
             import_call: None,
             gpu: [0; 14],
             guest_cpus: 0,
+            native: [0; 2],
         }
     }
     pub(super) fn refuse(&mut self, stage: Stage, code: impl Into<String>) {
@@ -253,7 +258,15 @@ impl Record {
         {
             out.copy_from_slice(&word.to_le_bytes());
         }
-        bytes[CPU_AT..].copy_from_slice(&self.guest_cpus.to_le_bytes());
+        bytes[CPU_AT..NATIVE_AT].copy_from_slice(&self.guest_cpus.to_le_bytes());
+        for (out, word) in bytes[NATIVE_AT..]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(self.native)
+        {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
         bytes
     }
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -313,7 +326,14 @@ impl Record {
             private,
             identity,
             import_call,
-            guest_cpus: u64::from_le_bytes(bytes[CPU_AT..].try_into().ok()?),
+            guest_cpus: u64::from_le_bytes(bytes[CPU_AT..NATIVE_AT].try_into().ok()?),
+            native: std::array::from_fn(|i| {
+                u64::from_le_bytes(
+                    bytes[NATIVE_AT + i * 8..NATIVE_AT + (i + 1) * 8]
+                        .try_into()
+                        .unwrap(),
+                )
+            }),
             gpu: std::array::from_fn(|i| {
                 u64::from_le_bytes(
                     bytes[GPU_AT + i * 8..GPU_AT + (i + 1) * 8]
@@ -333,6 +353,9 @@ impl Record {
         let initialized = self.flags & INITIALIZED != 0;
         let entry = self.flags & ENTRY_STARTED != 0;
         self.guest_cpus <= 64
+            && self.native[0] <= self.native[1]
+            && (self.options & NATIVE_BIT != 0 || self.native == [0;2])
+            && (executed || self.native == [0;2])
             && super::gpu_profile::consistent(&self.gpu)
             && (self.gpu[3] == 0 || self.stage >= Stage::Dispatcher)
             && (self.stage == Stage::Run || (self.gpu[5..8] == [0; 3] && self.gpu[11..14] == [0; 3]))
@@ -349,7 +372,7 @@ impl Record {
             && (!initialized || c[7] == c[6])
             && c[3] <= MAX_DEFERRED_ENTRIES
             && (self.class != Class::DeferredImport || self.phase == "import")
-            && self.options & !(DELEGATE_PREINIT_BIT | SYSTEM_MODULES_BIT) == 0
+            && self.options & !(DELEGATE_PREINIT_BIT | SYSTEM_MODULES_BIT | NATIVE_BIT) == 0
             && u64::from(self.delegated) < c[0]
             && (self.options & DELEGATE_PREINIT_BIT != 0 || self.delegated == 0)
             && (self.stage > Stage::Lifecycle || self.delegated == 0)
@@ -507,7 +530,7 @@ mod tests {
             r.class = Class::Budget;
             r.private[4] = NONE;
         }));
-        cases.push(mutate(&|r| r.options = 4));
+        cases.push(mutate(&|r| r.options = 8));
         cases.push(mutate(&|r| r.delegated = 3));
         cases.push(mutate(&|r| {
             r.refuse(Stage::Lifecycle, "init-record");

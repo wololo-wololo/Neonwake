@@ -6,6 +6,7 @@ use std::{
     ptr::NonNull,
     sync::{Arc, atomic::Ordering},
 };
+pub mod block;
 mod os;
 
 pub const MAX_REGIONS: usize = 4096;
@@ -348,7 +349,25 @@ impl Pointers<'_> {
         Ok(address as *mut u8)
     }
 }
-struct Gates(Vec<Arc<Inner>>);
+pub(crate) struct Gates(pub(crate) Vec<Arc<Inner>>);
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Gates {
+    pub(crate) fn acquire(regions: &[Region]) -> io::Result<Self> {
+        let mut owners: Vec<_> = regions.iter().map(|r| r.backing.0.clone()).collect();
+        owners.sort_unstable_by_key(Arc::as_ptr);
+        owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let mut held = Self(Vec::with_capacity(owners.len()));
+        for owner in owners {
+            {
+                let _guard = owner.lock.write().map_err(|_| poisoned())?;
+                owner.check_native()?;
+                owner.native.store(true, Ordering::Release);
+            }
+            held.0.push(owner);
+        }
+        Ok(held)
+    }
+}
 impl Drop for Gates {
     fn drop(&mut self) {
         for owner in &self.0 {

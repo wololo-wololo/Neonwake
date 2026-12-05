@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 mod flags;
 mod ir;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod native_run;
 mod report;
 mod run;
 mod step;
@@ -12,6 +14,8 @@ use crate::{
     Error,
     coordinator::{Coordinator, ImportId, MemoryPort, Participant},
 };
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use native_run::NativeConfig;
 use nw_memory::{ByteRange, CpuLease, GuestVa, Memory};
 pub use report::{Failure, Phase, Summary};
 pub(crate) use run::call_frame;
@@ -101,6 +105,10 @@ struct CodeRange {
 /// alias can acquire them. Instructions are fetched/decoded on demand, so callers
 /// need executable extents, not a complete list of fixture function boundaries.
 pub struct Machine {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    native: Option<NativeConfig>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    native_counts: [std::sync::atomic::AtomicU64; 2],
     memory: Memory,
     code: Vec<CodeRange>,
     imports: BTreeMap<GuestVa, ImportId>,
@@ -236,6 +244,10 @@ impl Machine {
             }
         }
         Ok(Self {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            native: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            native_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             memory: memory.clone(),
             code,
             imports: table,
@@ -267,13 +279,16 @@ impl Machine {
             self.range(ip).map(|_| ())
         }
     }
-    fn decode(&self, ip: u64) -> Result<ir::Decoded, (Phase, Error)> {
+    fn decode<P: MemoryPort>(
+        &self,
+        p: &Participant<P>,
+        ip: u64,
+    ) -> Result<ir::Decoded, (Phase, Error)> {
         let c = self.range(ip).map_err(|error| (Phase::Fetch, error))?;
         let size = (c.range.start().0 + c.range.len() - ip).min(15) as usize;
         let mut bytes = [0; 15];
-        c.lease
-            .read(GuestVa(ip), &mut bytes[..size])
-            .map_err(|error| (Phase::Fetch, error.into()))?;
+        p.read_code(&c.lease, GuestVa(ip), &mut bytes[..size])
+            .map_err(|error| (Phase::Fetch, error))?;
         ir::decode(ip, &bytes[..size]).map_err(|error| (Phase::Decode, error))
     }
     /// One instruction, committing registers only after its memory operation.
@@ -299,7 +314,7 @@ impl Machine {
         let _cpu = p
             .instruction_cpu()
             .map_err(|error| (Phase::Safepoint, error))?;
-        let instruction = self.decode(r.rip)?;
+        let instruction = self.decode(p, r.rip)?;
         step::execute(self, p, r, instruction).map_err(|error| (Phase::Instruction, error))
     }
 }
