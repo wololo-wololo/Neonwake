@@ -124,6 +124,16 @@ pub(super) fn execute<P: MemoryPort>(
             };
             write(a, p, &mut next, result)?;
         }
+        Op::Mulx => {
+            // Both sources use the old state, even when destinations alias RDX
+            // or an address register. A failed read changes no architectural state.
+            let source = read(i.operands[2], p, r)?;
+            let product = u128::from(r.gpr[2] & mask(width)) * u128::from(source);
+            // Truncate the low half; the shifted high half always fits u64.
+            // Write high last: equal destinations retain the high product half.
+            write(b, p, &mut next, product as u64)?;
+            write(a, p, &mut next, (product >> (width * 8)) as u64)?;
+        }
         Op::Div => {
             // Read the divisor before writing implicit destinations (including
             // AL/AH/AX/RAX and DX/RDX aliases). Use u128 for the full dividend.

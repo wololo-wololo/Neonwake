@@ -124,6 +124,7 @@ pub(super) enum Op {
     Shr,
     Sar,
     Imul,
+    Mulx,
     Div,
     LeadingZeros,
     PopulationCount,
@@ -218,6 +219,14 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         M::Shr => Op::Shr,
         M::Sar => Op::Sar,
         M::Imul if i.op_count() >= 2 => Op::Imul,
+        M::Mulx
+            if matches!(
+                i.code(),
+                Code::VEX_Mulx_r32_r32_rm32 | Code::VEX_Mulx_r64_r64_rm64
+            ) =>
+        {
+            Op::Mulx
+        }
         M::Div
             if matches!(
                 i.code(),

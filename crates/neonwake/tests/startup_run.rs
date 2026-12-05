@@ -9,6 +9,8 @@ mod host_services;
 mod import_evidence;
 #[path = "startup_run/memory.rs"]
 mod memory;
+#[path = "startup_run/mulx.rs"]
+mod mulx;
 #[path = "startup_run/pthread.rs"]
 mod pthread;
 #[path = "startup_run/runtime_objects.rs"]

@@ -214,6 +214,21 @@ canonical lookup and a 2/4/8-byte read. Authored tests cover those three sizes,
 all counts/bit positions, aliases, exact boundaries, readonly reads and faults
 on both canonical backends.
 
+The checked machine admits the 32/64-bit VEX `MULX` forms described in the
+[Intel instruction reference](https://cdrdv2-public.intel.com/858447/253667-088-sdm-vol-2b.pdf#page=161).
+The width-limited EDX/RDX and explicit source produce an unsigned double-width
+product. Operand one receives the high half, operand two the low half; identical
+destinations retain the high half. Both sources are read before either write,
+32-bit results zero-extend, and all flags retain their values. Invalid locked,
+legacy operand-size-prefixed, nonzero-VEX.L and truncated encodings refuse.
+No CPUID policy, host BMI2 requirement or native-fixture admission is added.
+One fixed-width `u128` multiplication and two register writes use O(1) time and
+storage without allocation. Memory sources add the existing canonical lookup
+and exactly 4/8-byte reads. Authored shift/add-oracle tests cover both widths,
+register/address aliases, boundary and readonly reads, unchanged state on faults,
+and both canonical backends; a contained launcher fixture exercises the results
+and preserved flags through guest branches.
+
 `CMPXCHG16B` uses a full 16-byte compare/exchange under the coordinator mutex,
 including accesses through canonical aliases. Both locked and unlocked forms
 receive conservative indivisibility. The address must be 16-byte aligned and
