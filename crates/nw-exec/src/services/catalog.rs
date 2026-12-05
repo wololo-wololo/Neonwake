@@ -137,6 +137,7 @@ pub(super) const fn family(service: Service) -> Service {
         KernelThreadAttrInit | KernelThreadAttrDestroy => KernelThreadAttrInit,
         KernelThreadAttrGet => KernelThreadAttrGet,
         KernelThreadAttrGetStack => KernelThreadAttrGetStack,
+        KernelThreadAttrGetAffinity => KernelThreadAttrGetAffinity,
         HeapTraceInfo => HeapTraceInfo,
         ApplicationHeapSet => ApplicationHeapSet,
         SanitizerNewReplacements => SanitizerNewReplacements,

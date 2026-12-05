@@ -141,6 +141,41 @@ impl Setup {
         base: u64,
         code: impl FnOnce(u64, u64, u64) -> Code,
     ) -> Result<Self, Error> {
+        Self::try_new_profile(native, slots, imports, initial, base, None, code)
+    }
+
+    fn with_cpus(
+        native: bool,
+        cpus: Option<u8>,
+        imports: usize,
+        code: impl Fn(u64, u64, u64) -> Code,
+    ) -> Self {
+        for attempt in 1..=SETUP_ATTEMPTS {
+            if let Ok(setup) = Self::try_new_profile(
+                native,
+                1,
+                imports,
+                &vec![0xa5; PAGE as usize],
+                next_base(),
+                cpus,
+                &code,
+            ) {
+                return setup;
+            }
+            assert!(attempt < SETUP_ATTEMPTS);
+        }
+        unreachable!()
+    }
+
+    fn try_new_profile(
+        native: bool,
+        slots: usize,
+        imports: usize,
+        initial: &[u8],
+        base: u64,
+        cpus: Option<u8>,
+        code: impl FnOnce(u64, u64, u64) -> Code,
+    ) -> Result<Self, Error> {
         let data = base + PAGE;
         let alias = data + PAGE;
         let code = code(base, data, alias).0;
@@ -208,7 +243,15 @@ impl Setup {
                 AddressMode::CheckedTranslated,
             )
         };
-        let coordinator = match Coordinator::start(port, mode) {
+        let started = match cpus {
+            Some(count) => Coordinator::start_with_cpus(
+                port,
+                mode,
+                nw_exec::coordinator::CpuTopology::new(count).unwrap(),
+            ),
+            None => Coordinator::start(port, mode),
+        };
+        let coordinator = match started {
             Ok(coordinator) => coordinator,
             Err(error) => {
                 let failure = memory.take_native_failure();

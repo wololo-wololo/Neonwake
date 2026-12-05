@@ -59,7 +59,7 @@ Public `queued_frames`, `presented_frames` and `hidden_frames` distinguish
 accepted snapshots, retired presentations and minimized-window completions.
 Queued presentation alone never increments `presented_frames`. Presentation
 reports zero offscreen captures; capture mode reports zero presentations.
-The checked `NWRUN004` record is 504 bytes and rejects counters belonging to
+The checked `NWRUN005` record is 512 bytes and rejects counters belonging to
 another mode, completion totals above queued totals and overflow. This plumbing
 does not establish that an actual game reached rendering, that its format word
 is qualified, or that input and interactive cold starts work.

@@ -177,6 +177,7 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 pub struct StartupOwner<'a> {
     machine: Machine,
     coordinator: Option<Coordinator<CheckedCanonicalPort>>,
+    cpu_topology: Option<crate::coordinator::CpuTopology>,
     pool: Arc<Mutex<ThreadPool>>,
     services: Box<[Service]>,
     /// Deferred-stop function entries admitted as trap imports after the
@@ -272,6 +273,7 @@ impl<'a> StartupOwner<'a> {
         Ok(Self {
             machine,
             coordinator: None,
+            cpu_topology: None,
             pool,
             services,
             deferred_imports,
@@ -460,6 +462,18 @@ impl<'a> StartupOwner<'a> {
         result
     }
 
+    /// Select once before creating the dispatcher. No implicit host topology.
+    pub fn set_cpu_topology(
+        &mut self,
+        topology: crate::coordinator::CpuTopology,
+    ) -> Result<(), crate::Error> {
+        if self.coordinator.is_some() || self.cpu_topology.is_some() {
+            return Err(crate::Error::OutOfOrder);
+        }
+        self.cpu_topology = Some(topology);
+        Ok(())
+    }
+
     /// A dispatcher whose import IDs are exactly this owner's bound service
     /// entries, woken by this owner's coordinator. The first call starts the
     /// checked-translated coordinator over the retained storage, which
@@ -475,10 +489,17 @@ impl<'a> StartupOwner<'a> {
         let coordinator = match &self.coordinator {
             Some(coordinator) => coordinator,
             None => self.coordinator.insert(
-                Coordinator::start(
-                    CheckedCanonicalPort::new(self.memory().clone()),
-                    AddressMode::CheckedTranslated,
-                )
+                match self.cpu_topology {
+                    Some(topology) => Coordinator::start_with_cpus(
+                        CheckedCanonicalPort::new(self.memory().clone()),
+                        AddressMode::CheckedTranslated,
+                        topology,
+                    ),
+                    None => Coordinator::start(
+                        CheckedCanonicalPort::new(self.memory().clone()),
+                        AddressMode::CheckedTranslated,
+                    ),
+                }
                 .map_err(SessionError::Coordinator)?,
             ),
         };

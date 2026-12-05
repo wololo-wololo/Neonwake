@@ -157,14 +157,14 @@ before the worker launches says `"not-attempted"`.
 
 ## Record
 
-`NWRUN004`, 504 bytes: stage (input, providers, plan, link, admission,
+`NWRUN005`, 512 bytes: stage (input, providers, plan, link, admission,
 lifecycle, dispatcher, run), class (refused-before-execution, entry-returned,
 deferred-import, unsupported-instruction, guest-memory-fault,
 budget-exhausted, run-limit, initializer-refused, execution-stop), flags
 (provider manifest, entry-owned main, first instruction reached, first
 instruction retired, initialization complete, entry started, pool and storage
 cleanup failures), options and delegated module count, a lowercase code, a
-phase, sixteen counts, private identity fields, an optional failed-import call, and fourteen GPU profile/result words (see [GPU launch](GPU_LAUNCH.md)). The parent rejects unknown values,
+phase, sixteen counts, private identity fields, an optional failed-import call, fourteen GPU profile/result words and one selected logical CPU count (see [GPU launch](GPU_LAUNCH.md)). The parent rejects unknown values,
 nonzero reserved bytes and inconsistent combinations: execution flags,
 steps or a phase before the run stage; an entry without initialization; a
 deferred-import class without a trap import, a row and the import phase;
@@ -288,3 +288,14 @@ that exceed the previous 1.5 GiB diagnostic profile; it is not a retail hardware
 capacity claim. Canonical-memory admission still charges every backing, and the
 8 GiB worker job remains the independent hard bound. Allocation failure is never
 converted into success.
+
+## Logical CPU selection
+
+`startup-run --deferred-stops --guest-cpus <1..64>` explicitly selects the
+canonical instruction scheduler's available logical CPUs. Zero is not accepted
+as an option; omitting the option leaves topology unconfigured and affinity
+queries refuse. The immutable count is installed before dispatcher creation,
+recorded as `guest_cpu_count` (zero when unconfigured), and checked by the parent
+against its requested count. Each instruction holds one available CPU permit;
+imports and parked threads hold none. This is diagnostic virtual capacity, not
+host pinning or a console timing claim. See [the affinity contract](PTHREAD_ADAPTER.md#explicit-logical-cpu-affinity-224).

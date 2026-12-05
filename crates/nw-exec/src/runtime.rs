@@ -319,6 +319,7 @@ impl Runtime {
             return Err(Error::Stack);
         }
         if let Some(participant) = guest.participant.as_mut() {
+            participant.native_profile()?;
             guest.claim = Some(participant.claim_stack_frame(guest.rsp)?);
             participant.write(guest.rsp, &[0; 16])?;
         }

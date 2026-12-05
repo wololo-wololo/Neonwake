@@ -81,6 +81,7 @@ pub struct GuestThread<P: MemoryPort> {
 pub(crate) struct TlsResolver {
     pool: Arc<Mutex<ThreadPool>>,
     identity: crate::tls::ThreadIdentity,
+    pub(crate) affinity: Option<crate::coordinator::CpuTopology>,
 }
 impl TlsResolver {
     pub(crate) fn stack(&self) -> Result<ByteRange, Error> {
@@ -108,6 +109,7 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
         self.participant.check_owner(owner)?;
         Ok(TlsResolver {
             identity: lock(&self.pool).identity(&self.block)?,
+            affinity: self.participant.cpu_topology(),
             pool: Arc::clone(&self.pool),
         })
     }
@@ -273,6 +275,9 @@ impl<P: MemoryPort> GuestThread<P> {
 /// poll and import goes to the thread's participant, and the runtime's exit
 /// drops the thread, which exits the participant and frees the slot.
 impl<P: MemoryPort + 'static> Safepoint for GuestThread<P> {
+    fn native_profile(&self) -> Result<(), Error> {
+        self.participant.native_profile()
+    }
     fn stop_flag(&self) -> &AtomicBool {
         Safepoint::stop_flag(&self.participant)
     }

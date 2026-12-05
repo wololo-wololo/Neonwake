@@ -201,3 +201,105 @@ fn pthread_adapters_run_from_guest_code_and_tear_down_cleanly() {
         }
     }
 }
+
+#[test]
+fn affinity_query_runs_only_with_explicit_cpu_topology() {
+    let services = [
+        "KernelThreadAttrInit",
+        "KernelThreadAttrDestroy",
+        "KernelThreadAttrGetAffinity",
+        "ThreadSelf",
+        "KernelThreadAttrGet",
+    ];
+    for (cpus, mask) in [(0, 0u64), (1, 1), (6, 63), (64, u64::MAX)] {
+        let mut spec = Spec::importer();
+        spec.attrs.clear();
+        spec.symbols.clear();
+        spec.relocs.clear();
+        let mut manifest = String::new();
+        for (i, service) in services.iter().enumerate() {
+            let nid = format!("AFF{i:08}");
+            spec.symbols.push(Sym {
+                name: format!("{nid}#B#C").into_bytes(),
+                ..Sym::import()
+            });
+            spec.relocs.push((7, (i + 1) as u32));
+            manifest.push_str(&format!(
+                "service {service} module 0x102 library 0x7 {nid}\n"
+            ));
+        }
+        let slots = import_slots(&spec, &Extras::default());
+        let mut g = Guest {
+            code: vec![0x48, 0x83, 0xec, 0x48],
+            slots: &slots,
+        };
+        g.call(0, &[Arg::Slot(ATTR)], 0);
+        for snapshot in [false, true] {
+            if snapshot {
+                g.invoke(3); // self
+                g.code
+                    .extend_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0x8d, 0x74, 0x24, ATTR]);
+                g.invoke(4); // snapshot into attr
+            }
+            // Eight-byte canaries on both sides of the output.
+            for at in [0x28, 0x30, 0x38] {
+                g.code
+                    .extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, at, 0x5a, 0x5a, 0x5a, 0x5a]);
+            }
+            g.call(2, &[Arg::Slot(ATTR), Arg::Slot(0x30)], 0);
+            g.code.extend_from_slice(&[0x48, 0xb8]);
+            g.code.extend_from_slice(&mask.to_le_bytes());
+            g.code
+                .extend_from_slice(&[0x48, 0x39, 0x44, 0x24, 0x30, 0x74, 2, 0x0f, 0x0b]);
+            for at in [0x28, 0x38] {
+                g.code.extend_from_slice(&[
+                    0x48, 0x81, 0x7c, 0x24, at, 0x5a, 0x5a, 0x5a, 0x5a, 0x74, 2, 0x0f, 0x0b,
+                ]);
+            }
+        }
+        g.call(1, &[Arg::Slot(ATTR)], 0);
+        g.call(2, &[Arg::Slot(ATTR), Arg::Slot(0x30)], EINVAL);
+        g.code
+            .extend_from_slice(&[0x48, 0x83, 0xc4, 0x48, 0x31, 0xc0, 0xc3]);
+        let input = Temp::new(&bytes_with(
+            &spec,
+            Role::Main,
+            &[],
+            &Extras {
+                code: g.code,
+                ..Default::default()
+            },
+        ));
+        let manifest = Temp::new(manifest.as_bytes());
+        let count = cpus.to_string();
+        let mut args = vec![
+            "--deferred-stops".as_ref(),
+            "--providers".as_ref(),
+            manifest.0.as_os_str(),
+        ];
+        if cpus != 0 {
+            args.extend([
+                std::ffi::OsStr::new("--guest-cpus"),
+                std::ffi::OsStr::new(&count),
+            ]);
+        }
+        args.push(input.0.as_os_str());
+        let text = report(&args);
+        assert!(
+            text.contains(&format!("\"guest_cpu_count\":{cpus}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(if cpus == 0 {
+                r#""reason":"unsupported-profile""#
+            } else {
+                r#""class":"entry-returned""#
+            }),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#),
+            "{text}"
+        );
+    }
+}

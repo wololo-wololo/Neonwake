@@ -296,6 +296,9 @@ impl Machine {
         p.check_memory(&self.memory)
             .map_err(|error| (Phase::Admission, error))?;
         p.safepoint().map_err(|error| (Phase::Safepoint, error))?;
+        let _cpu = p
+            .instruction_cpu()
+            .map_err(|error| (Phase::Safepoint, error))?;
         let instruction = self.decode(r.rip)?;
         step::execute(self, p, r, instruction).map_err(|error| (Phase::Instruction, error))
     }

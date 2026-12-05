@@ -67,6 +67,12 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
             }
             rest => ([0; 14], rest),
         };
+        let (cpus, rest) = match rest {
+            [flag, value, rest @ ..] if flag == super::GUEST_CPUS => {
+                (super::parse_cpus(value)?, rest)
+            }
+            rest => (0, rest),
+        };
         let (system_modules, rest) = match rest {
             [flag, path, rest @ ..] if flag == super::SYSTEM_MODULES => (Some(path), rest),
             rest => (None, rest),
@@ -83,13 +89,15 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
             inputs,
             gpu,
             system_modules,
+            cpus,
         ))
     })();
-    let Some((main, delegate, budget, manifest, inputs, gpu, system_modules)) = parsed else {
+    let Some((main, delegate, budget, manifest, inputs, gpu, system_modules, cpus)) = parsed else {
         return ExitCode::from(2);
     };
     let mut record = Record::new(inputs.len(), manifest.is_some(), main, delegate, budget);
     record.gpu = gpu;
+    record.guest_cpus = u64::from(cpus);
     if system_modules.is_some() {
         record.options |= super::SYSTEM_MODULES_BIT;
     }
@@ -446,6 +454,13 @@ fn run_owned(
     let kernel = Kernel::new(false);
     let clock = super::host_services::clock(kernel.services())
         .map_err(|code| (Stage::Dispatcher, code.to_owned()))?;
+    if record.guest_cpus != 0 {
+        let topology = nw_exec::coordinator::CpuTopology::new(record.guest_cpus as u8)
+            .map_err(|e| (Stage::Dispatcher, e.code().to_owned()))?;
+        owner
+            .set_cpu_topology(topology)
+            .map_err(|e| (Stage::Dispatcher, e.code().to_owned()))?;
+    }
     let mut dispatcher = owner
         .dispatcher(
             kernel.services(),
