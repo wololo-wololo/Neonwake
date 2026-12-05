@@ -268,6 +268,16 @@ memory lookup costs. No allocation, host AVX requirement, CPUID change or
 native-fixture admission is added. Authored tests cover all register pairs,
 aliases, bit patterns, memory boundaries, readonly reads, faults and launcher use.
 
+VEX.256 `VBROADCASTF128` reads exactly 16 bytes from memory and copies them into
+both YMM halves, as specified by the same Intel VBROADCAST reference. No arithmetic
+or flag changes occur. A single canonical read completes before the destination
+is committed; failed reads leave registers and memory unchanged. Register sources,
+L=0, W=1, reserved vvvv, LOCK/66 prefixes, truncation and EVEX remain refused.
+Fixed 32-byte staging and one 16-byte copy use O(1) time and space, plus existing
+memory lookup costs. Authored tests cover every destination, extended addressing,
+unaligned and exact-end reads, aliases, readonly sources, faults and launcher use.
+No allocation, host AVX requirement, CPUID change or native-fixture admission is added.
+
 `CMPXCHG16B` uses a full 16-byte compare/exchange under the coordinator mutex,
 including accesses through canonical aliases. Both locked and unlocked forms
 receive conservative indivisibility. The address must be 16-byte aligned and

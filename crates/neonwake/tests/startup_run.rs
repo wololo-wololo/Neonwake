@@ -21,6 +21,8 @@ mod runtime_objects;
 mod semaphore;
 #[path = "startup_run/system_modules.rs"]
 mod system_modules;
+#[path = "startup_run/vbroadcastf128.rs"]
+mod vbroadcastf128;
 #[path = "startup_run/vbroadcastsd.rs"]
 mod vbroadcastsd;
 #[path = "startup_run/vmovsd.rs"]

@@ -29,6 +29,8 @@ mod popcnt;
 mod report;
 #[path = "machine/variable_shift.rs"]
 mod variable_shift;
+#[path = "machine/vbroadcastf128.rs"]
+mod vbroadcastf128;
 #[path = "machine/vbroadcastsd.rs"]
 mod vbroadcastsd;
 #[path = "machine/vector.rs"]
