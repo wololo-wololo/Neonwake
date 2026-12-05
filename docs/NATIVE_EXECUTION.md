@@ -229,6 +229,19 @@ register/address aliases, boundary and readonly reads, unchanged state on faults
 and both canonical backends; a contained launcher fixture exercises the results
 and preserved flags through guest branches.
 
+The checked vector path admits VEX.128/256 `VPBROADCASTB xmm/ymm, xmm/m8`
+following the [Intel instruction reference](https://cdrdv2-public.intel.com/858448/326018-088-sdm-vol-2c.pdf#page=448).
+It repeats the original low source byte into all 16/32 destination bytes,
+clears the upper YMM half for VEX.128, and preserves flags and other registers.
+Memory sources read exactly one byte through canonical ownership checks; faults
+leave the entire register state and RIP unchanged. Reserved W/vvvv bits, LOCK,
+legacy operand-size prefixes, truncation and EVEX forms remain refused.
+There is no host AVX2 requirement, CPUID change or native-fixture admission.
+Execution uses a fixed 32-byte temporary and at most 32 byte writes, without
+allocation, plus the existing lookup for a memory source. Authored tests cover
+all register pairs and byte values, aliased sources, exact-end and readonly
+memory reads, faults, malformed encodings and contained launcher execution.
+
 `CMPXCHG16B` uses a full 16-byte compare/exchange under the coordinator mutex,
 including accesses through canonical aliases. Both locked and unlocked forms
 receive conservative indivisibility. The address must be 16-byte aligned and
