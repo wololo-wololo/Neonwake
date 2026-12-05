@@ -256,6 +256,18 @@ The shared vector path uses fixed 32-byte staging, constant-size copies and
 existing canonical lookup for memory. All source reads and destination checks
 precede architectural commitment; fault tests verify unchanged state and bytes.
 
+VEX.256 `VBROADCASTSD` repeats the original low 64 bits of an XMM or memory
+source into all four YMM lanes, following the
+[Intel instruction reference](https://cdrdv2-public.intel.com/858448/326018-088-sdm-vol-2c.pdf#page=18).
+It reuses the quadword broadcast operation, copying exact bits without floating-point
+arithmetic or flag changes. Memory reads cover exactly eight bytes through canonical
+ownership checks; failed reads preserve all architectural state. L=0, W=1,
+reserved vvvv, LOCK/66 prefixes, truncation and EVEX forms remain refused.
+Fixed 32-byte staging and four lane copies take O(1) time and space, plus existing
+memory lookup costs. No allocation, host AVX requirement, CPUID change or
+native-fixture admission is added. Authored tests cover all register pairs,
+aliases, bit patterns, memory boundaries, readonly reads, faults and launcher use.
+
 `CMPXCHG16B` uses a full 16-byte compare/exchange under the coordinator mutex,
 including accesses through canonical aliases. Both locked and unlocked forms
 receive conservative indivisibility. The address must be 16-byte aligned and

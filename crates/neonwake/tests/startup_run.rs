@@ -21,6 +21,8 @@ mod runtime_objects;
 mod semaphore;
 #[path = "startup_run/system_modules.rs"]
 mod system_modules;
+#[path = "startup_run/vbroadcastsd.rs"]
+mod vbroadcastsd;
 #[path = "startup_run/vmovsd.rs"]
 mod vmovsd;
 use nw_loader::container::{
