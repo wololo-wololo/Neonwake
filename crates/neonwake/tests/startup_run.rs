@@ -97,6 +97,35 @@ fn build(code: Vec<u8>) -> Vec<u8> {
     )
 }
 
+#[test]
+fn popcnt_executes_in_contained_launcher_and_retires_cleanly() {
+    let input = Temp::new(&build(vec![
+        0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov rax,-1
+        0xf3, 0x48, 0x0f, 0xb8, 0xc0, // popcnt rax,rax
+        0x75, 2, 0x0f, 0x0b, // nonzero source: jnz +2; ud2
+        0x48, 0x83, 0xf8, 64, 0x74, 2, 0x0f, 0x0b, // count must be 64
+        0x31, 0xc0, // xor eax,eax (sets PF)
+        0xf3, 0x0f, 0xb8, 0xc0, // popcnt eax,eax
+        0x74, 2, 0x0f, 0x0b, // zero source: jz +2; ud2
+        0x7b, 2, 0x0f, 0x0b, // PF must clear: jnp +2; ud2
+        0xc3,
+    ]));
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--guest-cpus".as_ref(),
+        "6".as_ref(),
+        input.0.as_os_str(),
+    ]);
+    for field in [
+        r#""class":"entry-returned""#,
+        r#""guest_cpu_count":6"#,
+        r#""initialization_complete":true,"entry_started":true"#,
+        r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#,
+    ] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+}
+
 /// `sub rsp,8; mov rcx,slot; mov rax,[rcx]; call rax; add rsp,8; ret`.
 fn call(slot: u64) -> Vec<u8> {
     let mut c = vec![0x48, 0x83, 0xec, 8, 0x48, 0xb9];

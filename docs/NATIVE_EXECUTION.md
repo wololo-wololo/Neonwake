@@ -201,6 +201,19 @@ Undefined arithmetic flags are preserved deterministically. Reads complete
 before state changes, and ordinary 16/32/64-bit destination write rules apply.
 This operation has constant time and storage cost.
 
+The checked machine admits `POPCNT r16/r32/r64, r/m16/r/m32/r/m64`, following
+the [Intel POPCNT instruction reference](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf#page=1139).
+Only source-width bits contribute; 16-bit destinations preserve upper bits and
+32-bit destinations zero-extend. ZF reports a zero source; CF/PF/AF/SF/OF clear,
+and other flags retain their values. The source read completes before any
+register, flag or RIP change, including when destination and address base alias.
+Locked and malformed encodings refuse. This adds no host feature requirement,
+CPUID emulation or native-fixture admission. Counting uses fixed-width Rust
+`count_ones`, O(1) time/storage, no allocation; memory operands add the existing
+canonical lookup and a 2/4/8-byte read. Authored tests cover those three sizes,
+all counts/bit positions, aliases, exact boundaries, readonly reads and faults
+on both canonical backends.
+
 `CMPXCHG16B` uses a full 16-byte compare/exchange under the coordinator mutex,
 including accesses through canonical aliases. Both locked and unlocked forms
 receive conservative indivisibility. The address must be 16-byte aligned and
