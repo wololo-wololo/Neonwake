@@ -124,11 +124,37 @@ impl Mask {
 pub(super) const fn family(service: Service) -> Service {
     use Service::*;
     match service {
+        KernelSemaphoreCreate
+        | KernelSemaphoreWait
+        | KernelSemaphorePoll
+        | KernelSemaphoreSignal
+        | KernelSemaphoreDelete => KernelSemaphoreCreate,
+        ProcessParameters => ProcessParameters,
+        PosixMutexLock | PosixMutexUnlock => PosixMutexLock,
+        HardwareEnhancedAvailable => HardwareEnhancedAvailable,
+        PosixCondBroadcast => PosixCondBroadcast,
+        KernelRwlockInit | KernelRwlockDestroy => KernelRwlockInit,
+        KernelThreadAttrInit | KernelThreadAttrDestroy => KernelThreadAttrInit,
+        KernelThreadAttrGet => KernelThreadAttrGet,
+        KernelThreadAttrGetStack => KernelThreadAttrGetStack,
+        HeapTraceInfo => HeapTraceInfo,
+        ApplicationHeapSet => ApplicationHeapSet,
+        SanitizerNewReplacements => SanitizerNewReplacements,
+        SanitizerMallocReplacements => SanitizerMallocReplacements,
         FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => FileOpen,
         EventCreate | EventSignal | EventWait | EventClose => EventCreate,
         MutexCreate | MutexLock | MutexTrylock | MutexUnlock | MutexClose => MutexCreate,
-        ThreadCreate | ThreadExit | ThreadJoin | ThreadDetach | ThreadSelf | KeyCreate
-        | KeyDelete | KeySetValue | KeyGetValue | ErrnoLocation => ThreadCreate,
+        KernelMutexAttrInit
+        | KernelMutexAttrDestroy
+        | KernelMutexAttrSetType
+        | KernelMutexAttrGetType => KernelMutexAttrInit,
+        KernelMutexInit | KernelMutexDestroy | KernelMutexLock | KernelMutexTrylock
+        | KernelMutexUnlock => KernelMutexInit,
+        ThreadCreate | ThreadExit | ThreadJoin | ThreadDetach | KeyCreate | KeyDelete
+        | KeySetValue | KeyGetValue | ErrnoLocation => ThreadCreate,
+        // The current participant already owns its thread identity; querying it
+        // needs no guest thread creation or key-management bindings.
+        ThreadSelf => ThreadSelf,
         PosixClockGettime => PosixClockGettime,
         StaticTlsGetAddr => StaticTlsGetAddr,
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,

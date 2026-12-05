@@ -16,6 +16,9 @@ pub use materialize::{BuildError, MaterializedSegment, UnlinkedStorageImage};
 
 pub const LAYOUT_PAGE: u64 = 16 << 10;
 pub const COPY_CHUNK: usize = 1 << 20;
+/// Explicit runtime capacity beyond the separately bounded image profile.
+/// Selecting this capacity allocates nothing; the execution owner bounds OS use.
+pub const MAX_RUNTIME_HEADROOM: usize = 7 << 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -201,6 +204,7 @@ pub struct SparseProcessPlan<'a> {
     backend: Backend,
     memory_capacity: usize,
     logical_limit: usize,
+    runtime_headroom: usize,
     /// Logical bytes added for a linked resolver object region; not headroom.
     object_bytes: usize,
     inspection: dynamic::InspectionUsage,
@@ -230,6 +234,24 @@ impl<'a> SparseProcessPlan<'a> {
             .checked_add(bytes)
             .filter(|&total| total <= self.logical_limit)
             .ok_or(Error::Limit)?;
+        self.runtime_headroom = 0;
+        Ok(self)
+    }
+    /// Selects a separate runtime allocation budget, replacing prior headroom.
+    /// LOADs and resolver objects still fit the original image logical limit;
+    /// at most 7 GiB of extra capacity is admitted, without allocating storage.
+    /// The caller must bound runtime placement, OS costs and process lifetime.
+    /// O(1); ordinary `with_memory_headroom` retains its image-inclusive ceiling.
+    pub fn with_runtime_headroom(mut self, bytes: usize) -> Result<Self, Error> {
+        if bytes > MAX_RUNTIME_HEADROOM {
+            return Err(Error::Limit);
+        }
+        self.memory_capacity = self
+            .cost
+            .logical_bytes
+            .checked_add(bytes)
+            .ok_or(Error::Overflow)?;
+        self.runtime_headroom = bytes;
         Ok(self)
     }
     /// Unallocated logical capacity selected for later owners, not reserved VAs

@@ -1931,6 +1931,53 @@ store to it since. Without an entry block, a call stops the session with
 `UnsupportedProfile`. Each call is O(1). Rationale and tests are in
 [remaining startup evidence](STARTUP_TCB_ARGUMENT_EVIDENCE.md#caller-profiles-admitted-from-private-call-site-decoding).
 
+### Process parameter getter
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `ProcessParameters` | none read | the guest address of the main module's process parameter envelope |
+
+Its own family. The startup owner names the envelope admission already
+checked and relocated (`StartupOwner::process_parameters`) when it builds the
+dispatcher, so the answer is the same canonical bytes the loader admitted,
+never a copy. The dispatcher keeps the envelope's range, the final view that
+held it at admission and that view's canonical Memory, never a bare address.
+Each call answers only if three things still hold: the session's coordinator
+serves that Memory (another address space is `StaleCapability`); the admitted
+view is still mapped (a replaced or unmapped view is `StaleCapability`); and
+the whole range is readable through the session's checked access (otherwise
+the access error, such as `Permission`). Any failure stops the session; no
+address is answered. A process whose main module declares no envelope stops
+the session (`UnsupportedProfile`) instead of answering null.
+
+- Decision: answer the envelope's start, because a companion C library reads
+  the process parameters through this getter during its own initializer and
+  takes its error path on a null answer. Private real-input evidence of that
+  call order stays local.
+- Decision: re-check the envelope on every call instead of trusting the
+  address captured when the dispatcher was built, because an envelope view
+  can be replaced or have its protection changed after admission, and an
+  address alone cannot tell the admitted envelope from what replaced it.
+- Cost: O(log M) per call for M mappings (one memory-identity check, one
+  mapping lookup, one checked access); one optional `Memory` handle, mapping
+  and range in the dispatcher.
+- Decision (#216): one implementation, answered in the dispatcher's sealed
+  service access (`Dispatcher::with_process_parameters`), because all three
+  checks then run under the epoch that also serves the guest's reads. The
+  stale-mapping conversion is shared with `StartupOwner::read_parameter`
+  (`startup::mapping_error`). Ownership and admission are in
+  [startup ownership](STARTUP_OWNERSHIP.md).
+- Tests: `process_parameter_getter_answers_the_bound_envelope_address`,
+  `process_parameter_getter_stops_without_an_envelope` and
+  `process_parameter_getter_rejects_replaced_and_foreign_storage`
+  (dispatcher); `the_owner_names_the_main_process_envelope_to_its_dispatcher`,
+  `guest_code_reads_the_admitted_envelope_address_from_the_getter` and
+  `a_replaced_or_unreadable_envelope_stops_the_getter_instead_of_answering`
+  (owner, with guest code and a real session);
+  `guest_code_reads_the_admitted_process_envelope_through_the_run` and
+  `process_parameter_getter_returns_the_admitted_envelope_and_refuses_absence`
+  (`startup-run`, both with clean pool and storage teardown).
+
 ## Registry and clock evidence
 
 All of the following were run on Windows: formatting check, all-target Clippy
@@ -2367,3 +2414,9 @@ checked before allocation); building one is O(F) time and memory.
   focus flag when it gains focus and clears it when it loses it.
 - The real host test passes with or without a gamepad attached; guest
   acceptance must prove guest-visible actions, not host input.
+
+## Kernel semaphore startup adapters
+
+The bounded FIFO, unit-wait profile and its explicit refusals are documented in
+[KERNEL_SEMAPHORES.md](KERNEL_SEMAPHORES.md). It shares the canonical object and
+wait-token owner; it does not replace counting semantics with events.

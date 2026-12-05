@@ -2,6 +2,8 @@
 //! of a linked process inside the contained worker (docs/BOUNDED_STARTUP.md).
 //! A completed protocol, including an entry that returns, is still reported
 //! as untested: executing under deferred stops is not startup.
+mod gpu_profile;
+mod host_services;
 mod record;
 mod worker;
 
@@ -33,11 +35,32 @@ const EVIDENCE: &str = "--evidence";
 const COMPANION_PREINIT: &str = "--companion-preinit";
 /// Option bit: shared preinit arrays delegated to their module's `DT_INIT`.
 const DELEGATE_PREINIT_BIT: u8 = 1;
+const SYSTEM_MODULES_BIT: u8 = 2;
+const SYSTEM_MODULES: &str = "--system-modules";
 /// The loader's deferred-entry cap (`binding::MAX_DEFERRED`).
 const MAX_DEFERRED_ENTRIES: u64 = nw_loader::container::binding::MAX_DEFERRED as u64;
 /// Never-mapped deferred-stop region, inside the first 4 GiB slot that holds
 /// no module and above the service entries. An explicit diagnostic choice.
 const STOP_BASE: u64 = 0x2000_0000;
+/// Catalog data storage, above the entire 64 MiB deferred-stop range and
+/// below the thread pool. Kept separate from startup-check's object layout.
+const OBJECT_BASE: u64 = 0x3000_0000;
+// The largest deferred-stop region ends at or below the object region, and
+// the largest object region ends at or below the pool, for every input.
+const _: () = assert!(
+    STOP_BASE + MAX_DEFERRED_ENTRIES * nw_loader::container::binding::DEFERRED_STRIDE
+        <= OBJECT_BASE
+        && OBJECT_BASE + nw_loader::container::sparse::linked::services::MAX_OBJECT_BYTES
+            <= POOL_BASE
+);
+/// Persistent runtime state, outside the pool and all module slots.
+const RUNTIME_BASE: u64 = 0x5000_0000;
+/// Explicit virtual-memory arena; linking rejects any image overlap.
+const VM_BASE: u64 = 64 << 30;
+const VM_RESERVED: u64 = 64 << 30;
+/// Diagnostic physical budgets, not a claim about retail hardware capacity.
+const VM_DIRECT_BYTES: u64 = 6 << 30;
+const VM_FLEXIBLE_BYTES: u64 = 64 << 20;
 /// The thread pool's link-time reservation, also in the first slot.
 const POOL_BASE: u64 = 0x4000_0000;
 const POOL_RESERVED: u64 = 256 << 20;
@@ -45,8 +68,11 @@ const POOL_RESERVED: u64 = 256 << 20;
 const POOL_SLOTS: usize = 4;
 const STACK_BYTES: u64 = 1 << 20;
 const GUARD_BYTES: u64 = LAYOUT_PAGE;
-/// Explicit later-allocation capacity for the pool's stacks and TLS blocks.
-const HEADROOM: usize = 64 << 20;
+/// Explicit later-allocation capacity: the VM direct budget, the flexible
+/// budget at its held factor, and 64 MiB for the pool's stacks and TLS blocks.
+const HEADROOM: usize = (VM_DIRECT_BYTES
+    + VM_FLEXIBLE_BYTES * nw_exec::services::vm::FLEXIBLE_HELD_FACTOR
+    + (64 << 20)) as usize;
 pub(super) const DEFAULT_BUDGET: u64 = 50_000_000;
 const MAX_BUDGET: u64 = 1_000_000_000;
 pub(super) const BUDGET_DEFAULT_MAX: u64 = MAX_BUDGET;
@@ -55,14 +81,17 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIESCENCE: Duration = Duration::from_secs(5);
 const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Job per-process committed-memory limit of the worker.
-const WORKER_MEMORY: usize = 4 << 30;
+const WORKER_MEMORY: usize = 8 << 30;
 /// Neutral argv[0]; the authentic program name is unproven.
-const PROGRAM: &[u8] = b"main";
+const PROGRAM: &str = "main";
 
 /// Parsed parent options. Flags precede inputs; `--deferred-stops` is
 /// required first, so the policy is always an explicit selection.
 struct Options<'a> {
     manifest: Option<&'a OsString>,
+    system_modules: Option<&'a OsString>,
+    gpu: Option<&'a OsString>,
+    gpu_flag: &'static str,
     main: MainOwner,
     delegate: bool,
     budget: u64,
@@ -81,6 +110,9 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
     }
     let mut options = Options {
         manifest: None,
+        system_modules: None,
+        gpu: None,
+        gpu_flag: gpu_profile::FLAG,
         main: MainOwner::EntryOwnsInitFini,
         // Shared preinit arrays belong to their module's DT_INIT by default
         // (docs/PREINIT_OWNERSHIP.md); `reject` is the strict library policy.
@@ -89,13 +121,25 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
         evidence: None,
         inputs: &[],
     };
-    let mut seen = [false; 5];
+    let mut seen = [false; 7];
     while let [flag, value, tail @ ..] = rest
         && is_flag(flag)
     {
-        let index = [PROVIDERS, MAIN_INIT, BUDGET, EVIDENCE, COMPANION_PREINIT]
+        let index = if flag == gpu_profile::PRESENT_FLAG {
+            5
+        } else {
+            [
+                PROVIDERS,
+                MAIN_INIT,
+                BUDGET,
+                EVIDENCE,
+                COMPANION_PREINIT,
+                gpu_profile::FLAG,
+                SYSTEM_MODULES,
+            ]
             .iter()
-            .position(|f| flag == f)?;
+            .position(|f| flag == f)?
+        };
         if std::mem::replace(&mut seen[index], true) {
             return None;
         }
@@ -116,12 +160,22 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
                     .filter(|b| (1..=MAX_BUDGET).contains(b))?
             }
             3 => options.evidence = Some(value),
-            _ => {
+            4 => {
                 options.delegate = match value.to_str()? {
                     "reject" => false,
                     "delegate" => true,
                     _ => return None,
                 }
+            }
+            6 => options.system_modules = Some(value),
+            _ => {
+                gpu_profile::parse_flag(flag.to_str()?, value.to_str()?)?;
+                options.gpu_flag = if flag == gpu_profile::PRESENT_FLAG {
+                    gpu_profile::PRESENT_FLAG
+                } else {
+                    gpu_profile::FLAG
+                };
+                options.gpu = Some(value);
             }
         }
         rest = tail;
@@ -152,10 +206,13 @@ fn unreported(reason: &str) -> ExitCode {
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let Some(options) = parse(args) else {
         eprintln!(
-            "startup-run requires --deferred-stops [--providers <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--budget <1..=1000000000>] [--evidence <new-file>], one main and at most 15 companions."
+            "startup-run requires --deferred-stops [--providers <manifest>] [--system-modules <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--gpu-capture|--gpu-present <device:rgba8-srgb|bgra8-srgb:0xWORD>] [--budget <1..=1000000000>] [--evidence <new-file>], one main and at most 15 companions."
         );
         return ExitCode::from(2);
     };
+    if options.gpu.is_some() && !cfg!(feature = "gpu") {
+        return unavailable("gpu-feature-unavailable");
+    }
     let Ok(paths) = options
         .inputs
         .iter()
@@ -166,6 +223,9 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     };
     let Ok(manifest) = options.manifest.map(absolute).transpose() else {
         return unavailable("manifest-path-unavailable");
+    };
+    let Ok(system_modules) = options.system_modules.map(absolute).transpose() else {
+        return unavailable("system-modules-path-unavailable");
     };
     let Ok(evidence) = options.evidence.map(absolute).transpose() else {
         return unavailable("evidence-path-unavailable");
@@ -200,6 +260,12 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         }),
         OsStr::new(&budget),
     ];
+    if let Some(gpu) = options.gpu {
+        args.extend([OsStr::new(options.gpu_flag), gpu.as_os_str()]);
+    }
+    if let Some(path) = &system_modules {
+        args.extend([OsStr::new(SYSTEM_MODULES), path.as_os_str()]);
+    }
     if let Some(manifest) = &manifest {
         args.extend([OsStr::new(PROVIDERS), manifest.as_os_str()]);
     }
@@ -231,7 +297,13 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
                 && (r.flags & PROVIDERS_FLAG != 0) == manifest.is_some()
                 && (r.flags & MAIN_BY_ENTRY != 0) == (options.main == MainOwner::EntryOwnsInitFini)
                 && (r.options & DELEGATE_PREINIT_BIT != 0) == options.delegate
+                && (r.options & SYSTEM_MODULES_BIT != 0) == system_modules.is_some()
                 && r.counts[14] == options.budget
+                && r.gpu[..3]
+                    == options
+                        .gpu
+                        .and_then(|s| gpu_profile::parse_flag(options.gpu_flag, s.to_str()?))
+                        .unwrap_or([0; 14])[..3]
         });
     let Some(record) = record else {
         // Never forward raw worker output or OS error text. The worker ran,
@@ -274,8 +346,26 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
     } else {
         "not-attempted"
     };
+    let system_modules = if record.options & SYSTEM_MODULES_BIT != 0 {
+        "explicit"
+    } else {
+        "none"
+    };
+    let direct_memory_bytes = VM_DIRECT_BYTES;
+    let worker_memory_bytes = WORKER_MEMORY;
+    let queued = record.gpu[11];
+    let presented = record.gpu[12];
+    let hidden = record.gpu[13];
+    let gpu_mode = gpu_profile::mode(&record.gpu);
+    let gpu_format = gpu_profile::format(&record.gpu);
+    let g = record.gpu;
+    let cleanup = match g[4] {
+        1 => "true",
+        2 => "false",
+        _ => "null",
+    };
     println!(
-        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
+        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","runtime_profile":"host-wall-monotonic-entropy","direct_memory_bytes":{direct_memory_bytes},"worker_memory_bytes":{worker_memory_bytes},"gpu_mode":"{gpu_mode}","gpu_format":"{gpu_format}","gpu_device_ordinal":{device},"gpu_installed":{installed},"gpu_cleanup":{cleanup},"gpu_submissions":{submissions},"captured_frames":{frames},"blank_flips":{blanks},"presented_frames":{presented},"queued_frames":{queued},"hidden_frames":{hidden},"stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","system_modules":"{system_modules}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
         record.stage.label(),
         record.class.label(),
         record.code,
@@ -308,6 +398,15 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
         flag(record, POOL_CLEANUP),
         flag(record, STORAGE_CLEANUP),
         WORKER_TIMEOUT.as_millis(),
+        device = if g[0] == 0 {
+            "null".to_owned()
+        } else {
+            g[1].to_string()
+        },
+        installed = g[3] != 0,
+        submissions = g[5],
+        frames = g[6],
+        blanks = g[7],
     );
 }
 
@@ -321,8 +420,17 @@ fn encode_evidence(record: &Record) -> String {
             v.to_string()
         }
     };
+    let import_call = record.import_call.map_or_else(
+        || "null".to_owned(),
+        |call| {
+            format!(
+                "{{\"import_id\":{},\"rsp\":{},\"args\":{:?}}}",
+                call.import.0, call.rsp.0, call.args
+            )
+        },
+    );
     format!(
-        "{{\"stage\":\"{}\",\"class\":\"{}\",\"reason\":\"{}\",\"phase\":\"{}\",\"flags\":{},\"options\":{},\"delegated\":{},\"counts\":{:?},\"elapsed_ms\":{},\"first_module\":{},\"first_offset\":{},\"stop_module\":{},\"stop_offset\":{},\"deferred_row_module\":{},\"deferred_row_symbol\":{},\"deferred_identity\":\"{}\"}}\n",
+        "{{\"stage\":\"{}\",\"class\":\"{}\",\"reason\":\"{}\",\"phase\":\"{}\",\"flags\":{},\"options\":{},\"delegated\":{},\"counts\":{:?},\"elapsed_ms\":{},\"first_module\":{},\"first_offset\":{},\"stop_module\":{},\"stop_offset\":{},\"deferred_row_module\":{},\"deferred_row_symbol\":{},\"deferred_identity\":\"{}\",\"import_call\":{import_call},\"gpu\":{:?}}}\n",
         record.stage.label(),
         record.class.label(),
         record.code,
@@ -339,6 +447,7 @@ fn encode_evidence(record: &Record) -> String {
         opt(p[4]),
         opt(p[5]),
         record.identity,
+        record.gpu,
     )
 }
 

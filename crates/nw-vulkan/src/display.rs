@@ -187,6 +187,41 @@ pub struct Frame {
     pub version: Option<(BackingId, u64)>,
 }
 
+impl Frame {
+    /// Capture one already-registered mapping through the display's canonical
+    /// lease/copy path. Retain the identity lease across the copy so pixels and
+    /// version cannot come from different publications. No presentation occurs.
+    pub(crate) fn capture_registered(
+        memory: &Memory,
+        mapping: nw_memory::Mapping,
+        range: ByteRange,
+        attributes: Attributes,
+    ) -> Result<Self, Error> {
+        if attributes.bytes()? as u64 != range.len() {
+            return Err(Error::InvalidAttributes);
+        }
+        if memory.resolve(range)? != mapping {
+            return Err(Error::Stale);
+        }
+        let lease = memory.try_lease_read(mapping)?;
+        let (backing, _) = lease.backing_version()?;
+        let offset = lease
+            .backing_offset()
+            .checked_add((range.start().0 - mapping.range().start().0) as usize)
+            .ok_or(Error::Capacity)?;
+        read_current(
+            memory,
+            &mut Vec::new(),
+            Target {
+                range,
+                backing,
+                offset,
+            },
+            attributes,
+        )
+    }
+}
+
 /// What a screen did with a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
@@ -304,6 +339,8 @@ enum State {
 }
 
 struct Entry {
+    /// Only captures made through this display borrow from its spare pool.
+    recycle: bool,
     id: FlipId,
     index: Option<usize>,
     argument: i64,
@@ -746,10 +783,52 @@ impl<S: Screen> Display<S> {
             },
         };
         self.entries.push_back(Entry {
+            recycle: true,
             id,
             index: request.index,
             argument: request.argument,
             state,
+        });
+        self.status.submitted = id.0;
+        self.status.pending = self.entries.len();
+        Ok(id)
+    }
+
+    /// Preflight the bounded queue before the provider copies canonical bytes.
+    #[cfg(any(windows, test))]
+    pub(crate) fn can_submit_captured(&self) -> Result<(), Error> {
+        self.check()?;
+        if self.entries.len() >= MAX_PENDING {
+            return Err(Error::QueueFull);
+        }
+        self.status
+            .submitted
+            .checked_add(1)
+            .ok_or(Error::Capacity)?;
+        Ok(())
+    }
+
+    /// Admit an owned snapshot made at the provider's ordered flip point.
+    /// It needs no producer observer and never retains guest memory authority.
+    #[cfg(any(windows, test))]
+    pub(crate) fn submit_captured(&mut self, frame: Frame, argument: i64) -> Result<FlipId, Error> {
+        self.can_submit_captured()?;
+        let valid = match frame.attributes {
+            Some(attributes) => {
+                attributes.bytes()? == frame.pixels.len() && frame.version.is_some()
+            }
+            None => frame.pixels.is_empty() && frame.version.is_none(),
+        };
+        if !valid {
+            return Err(Error::InvalidAttributes);
+        }
+        let id = FlipId(self.status.submitted + 1);
+        self.entries.push_back(Entry {
+            recycle: false,
+            id,
+            index: None,
+            argument,
+            state: State::Ready(frame),
         });
         self.status.submitted = id.0;
         self.status.pending = self.entries.len();
@@ -922,7 +1001,7 @@ impl<S: Screen> Display<S> {
                 }
             }
             let spare = &mut lock(&self.inbox).spare;
-            if spare.len() < MAX_PENDING && frame.pixels.capacity() > 0 {
+            if self.entries[i].recycle && spare.len() < MAX_PENDING && frame.pixels.capacity() > 0 {
                 spare.push(frame.pixels);
             }
         }

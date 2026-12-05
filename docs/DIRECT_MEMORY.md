@@ -121,12 +121,12 @@ covers behaviour that public sources contradict or never measured.
 | `DirectAllocateMain(len, align, type, *out)` | `DirectAllocate` over `[0, direct size)` | as above | as above |
 | `DirectRelease(start, len)` | one whole, exact, unmapped allocation; frees its backing | EINVAL: negative or unaligned start, unaligned len | len 0; partial, spanning, unallocated, released or still-mapped ranges |
 | `VirtualReserve(*addr, len, flags, align)` | reservation | EINVAL: len 0 or unaligned, unaligned `*addr`, bad align; ENOMEM: no-overwrite over a mapping | unqualified flags; fixed with `*addr` 0 (SDK-dependent); nonzero unfixed hint; fixed address not aligned to `align`; outside the arena; no-overwrite over a reservation |
-| `DirectMap(*addr, len, prot, flags, phys, align)` | mapping of the allocation holding `[phys, phys+len)` | EINVAL: as reserve, plus negative or unaligned `phys`, undefined protection bits, CPU execute | as reserve, plus a range not inside one allocation; pages already mapped elsewhere (aliasing); the two further agents' protection bits |
+| `DirectMap(*addr, len, prot, flags, phys, align)` | mapping of the allocation holding `[phys, phys+len)` | EINVAL: as reserve, plus negative or unaligned `phys`, undefined protection bits, CPU execute | as reserve, plus a range not inside one allocation; pages already mapped elsewhere (aliasing); ACP protection bits |
 | `DirectMapTyped(*addr, len, type, prot, flags, phys, align)` | as `DirectMap`; type −1 or the allocation's own type | as `DirectMap` | any other type (retyping every alias is unmeasured) |
 | `FlexibleMap(*addr, len, prot, flags)` | fresh zero-filled backing | EINVAL: len 0 or unaligned, unaligned fixed address, undefined bits; ENOMEM: no-overwrite over a mapping | fixed with 0; unaligned unfixed hint; nonzero unfixed hint; execute; over the flexible budget after the change (flexible bytes a fixed map replaces count as freed); unqualified flags |
 | `FlexibleMapNamed(…, name)` | as `FlexibleMap`; name checked, not stored | as `FlexibleMap` | null, unreadable, unterminated or longer than 31 bytes |
 | `MemoryUnmap(addr, len)` | page-rounded range; holes allowed; reservations removed too | EINVAL: len 0, addr below one page, wrap, end above the user range | any part outside the arena |
-| `MemoryProtect(addr, len, prot)` | page-rounded; undefined bits dropped; write implies read; holes skipped | EINVAL: wrap | len 0; execute; other agents' bits; reservations; outside the arena |
+| `MemoryProtect(addr, len, prot)` | page-rounded; undefined bits dropped; write implies read; holes skipped | EINVAL: wrap | len 0; execute; ACP bits; reservations; outside the arena |
 | `MemoryTypeProtect(addr, len, type, prot)` | as `MemoryProtect` with the area's unchanged type | EINVAL: type −1 or 127, undefined bits; ENOTSUP: a flexible page | a type change; other unadmitted types |
 | `VirtualQuery(addr, flags, *info, size)` | 72-byte record of a direct mapping: start, end, physical offset, protection, type, flags byte `0x12`, name `anon` | EINVAL: flags other than find-next, addr at or above the query end; EACCES: hole | size other than 72; outside the arena; a foreign mapping in the arena; find-next with nothing above in the arena; reservations; flexible areas; an area the console could have merged with a neighbour |
 
@@ -135,8 +135,14 @@ flag always stops the session.
 
 Qualified map flags are fixed (`0x10`), no-overwrite (`0x80`) and
 no-coalesce (`0x400000`); any other bit is refused. Qualified protection is
-CPU read/write and GPU read/write; the other defined bits (execute and two
-further agents) are refused or EINVAL as listed. Memory types are only stored
+CPU read/write, GPU read/write, and auxiliary permission metadata (`0x40/0x80`).
+Auxiliary write implies auxiliary read, independently of CPU write implying CPU
+read. Only CPU bits grant canonical CPU access. Auxiliary-device execution is
+not qualified. Execute and ACP bits (`0x100/0x200`) remain refused or EINVAL
+as listed. The auxiliary normalization follows
+[AnyPS5 ReportedProtection](https://github.com/boykopovar/AnyPS5/blob/main/core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp);
+its [public observations](https://github.com/boykopovar/AnyPS5/blob/main/docs/dev/debt/libkernel.md)
+also report combined protection `0xf2` queried as `0xf3`. Memory types are only stored
 and reported: canonical memory is coherent, so no type changes access or
 caching here. Type 10 carries write restrictions and is refused.
 

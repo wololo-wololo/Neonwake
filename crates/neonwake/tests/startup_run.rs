@@ -1,6 +1,22 @@
 //! Authored `startup-run` command checks (docs/BOUNDED_STARTUP.md). Every
 //! container is built by `test_fixtures`; no private input.
 #![cfg(all(windows, target_arch = "x86_64"))]
+#[path = "startup_run/gpu_capture.rs"]
+mod gpu_capture;
+#[path = "startup_run/host_services.rs"]
+mod host_services;
+#[path = "startup_run/import_evidence.rs"]
+mod import_evidence;
+#[path = "startup_run/memory.rs"]
+mod memory;
+#[path = "startup_run/pthread.rs"]
+mod pthread;
+#[path = "startup_run/runtime_objects.rs"]
+mod runtime_objects;
+#[path = "startup_run/semaphore.rs"]
+mod semaphore;
+#[path = "startup_run/system_modules.rs"]
+mod system_modules;
 use nw_loader::container::{
     sparse::{ModuleInput, ModulePlacement, Role, SparseProcessPlan},
     test_fixtures::{Extras, Spec, Sym, bytes_with},
@@ -89,9 +105,10 @@ fn call(slot: u64) -> Vec<u8> {
     c
 }
 
-/// The function slot's address in the command's placement.
-fn slot() -> u64 {
-    let probe = build(call(0));
+/// Every relocation target of `spec`'s module built with `extras`, in record
+/// order, at the command's placement.
+fn import_slots(spec: &Spec, extras: &Extras) -> Vec<u64> {
+    let probe = bytes_with(spec, Role::Main, &[], extras);
     let plan = SparseProcessPlan::new(
         &[ModuleInput {
             bytes: &probe,
@@ -105,7 +122,21 @@ fn slot() -> u64 {
         Default::default(),
     )
     .unwrap();
-    BIAS + plan.modules()[0].metadata().relocations()[0].target
+    plan.modules()[0]
+        .metadata()
+        .relocations()
+        .iter()
+        .map(|r| BIAS + r.target)
+        .collect()
+}
+
+/// The function slot's address in the command's placement.
+fn slot() -> u64 {
+    let extras = Extras {
+        code: call(0),
+        ..Default::default()
+    };
+    import_slots(&spec(), &extras)[0]
 }
 
 #[test]

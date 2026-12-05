@@ -38,7 +38,7 @@ pub struct Exit {
 }
 
 /// A canonical thread exit retaining bounded execution evidence.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReportedExit {
     pub tag: u64,
     pub result: Result<crate::machine::Summary, crate::machine::Failure>,
@@ -83,6 +83,12 @@ pub(crate) struct TlsResolver {
     identity: crate::tls::ThreadIdentity,
 }
 impl TlsResolver {
+    pub(crate) fn stack(&self) -> Result<ByteRange, Error> {
+        lock(&self.pool)
+            .live_stack(&self.identity)
+            .map_err(Error::from)
+    }
+
     pub(crate) fn address(&self, module: u64, offset: u64) -> Result<GuestVa, Error> {
         lock(&self.pool)
             .static_address(&self.identity, module, offset)

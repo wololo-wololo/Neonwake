@@ -407,7 +407,7 @@ fn object_region_is_charged_against_mapping_and_logical_limits() {
     assert_eq!((counts.live_backings, counts.live_views), (0, 0));
     // The region's logical bytes must fit the plan's logical limit.
     let loads = plan(&inputs, Backend::Model).cost().logical_bytes;
-    let logical = |logical: usize| {
+    let logical = |logical: usize, runtime: usize| {
         nw_host::fault_injection::with_fault("unused", 1, || {
             plan_with(
                 &inputs,
@@ -417,16 +417,20 @@ fn object_region_is_charged_against_mapping_and_logical_limits() {
                     ..Default::default()
                 },
             )
+            .with_runtime_headroom(runtime)
+            .unwrap()
             .link_diagnostic_with_services(Limits::default(), tls::NoTls, Objs::guard(), layout())
             .map(Image::close)
         })
     };
-    let (result, counts) = logical(loads + LAYOUT_PAGE as usize - 1);
-    assert_eq!(result.map(|_| ()).unwrap_err().cause, Error::Limit);
-    assert_eq!((counts.live_backings, counts.live_views), (0, 0));
-    let (result, counts) = logical(loads + LAYOUT_PAGE as usize);
-    result.unwrap().unwrap();
-    assert_eq!((counts.live_backings, counts.live_views), (0, 0));
+    for runtime in [0, crate::container::sparse::MAX_RUNTIME_HEADROOM] {
+        let (result, counts) = logical(loads + LAYOUT_PAGE as usize - 1, runtime);
+        assert_eq!(result.map(|_| ()).unwrap_err().cause, Error::Limit);
+        assert_eq!((counts.live_backings, counts.live_views), (0, 0));
+        let (result, counts) = logical(loads + LAYOUT_PAGE as usize, runtime);
+        result.unwrap().unwrap();
+        assert_eq!((counts.live_backings, counts.live_views), (0, 0));
+    }
 }
 
 #[test]
@@ -830,4 +834,31 @@ fn invalid_declarations_refuse_before_storage() {
         cause(link(&input, Backend::Model, page(at_cap + 1), layout())),
         Error::Services(SError::Limit)
     );
+}
+
+#[test]
+fn region_overlapping_the_deferred_stop_region_refuses() {
+    // A bound object (GLOB_DAT) and a missing function (JUMP_SLOT) that
+    // takes one never-mapped deferred entry.
+    let mut spec = importer(1, vec![(6, 1), (7, 2)]);
+    let mut function = Sym::import();
+    function.name = b"BCDEFGHIJKL#B#C".to_vec();
+    spec.symbols.push(function);
+    let input = vec![bytes(&spec, Role::Main)];
+    let stops = BASE + 4 * LAYOUT_PAGE;
+    for (objects, ok) in [(stops, false), (stops + LAYOUT_PAGE, true)] {
+        let layout = Layout::with_deferred_stops(GuestVa(16), &[], GuestVa(stops))
+            .unwrap()
+            .with_objects(GuestVa(objects))
+            .unwrap();
+        match link(&input, Backend::Model, Objs::guard(), layout) {
+            Ok(image) if ok => {
+                assert!(image.deferred_range().is_some());
+                assert!(image.object_storage().is_some());
+                image.close().unwrap();
+            }
+            Err(e) if !ok => assert_eq!(e.cause, Error::Services(SError::Layout)),
+            other => panic!("objects at {objects:#x}: {:?}", other.map(|_| ())),
+        }
+    }
 }

@@ -722,3 +722,6 @@ padding lengths) and `tests/flip.rs`
 
 `crates/nw-exec/src/services/gpu_tests.rs` pins the records, the compute
 queue words, the format table and the error table without a device.
+
+The explicit launcher composition and bounded offscreen output are documented
+in [GPU launch](GPU_LAUNCH.md). Capture and visible presentation are distinct.

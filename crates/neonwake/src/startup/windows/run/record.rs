@@ -1,10 +1,17 @@
-//! Wire record format (`NWRUN001`) and consistency validation for `startup-run`.
-use super::{DELEGATE_PREINIT_BIT, MAX_BUDGET, MAX_DEFERRED_ENTRIES};
+//! Wire record format (`NWRUN004`) and consistency validation for `startup-run`.
+use super::{DELEGATE_PREINIT_BIT, MAX_BUDGET, MAX_DEFERRED_ENTRIES, SYSTEM_MODULES_BIT};
 use crate::startup::windows::{MAX_INPUT, MAX_MODULES};
-use nw_exec::init::MainOwner;
+use nw_exec::{
+    coordinator::{ImportId, Request},
+    init::MainOwner,
+};
+use nw_memory::GuestVa;
 
-pub(super) const VERSION: &[u8; 8] = b"NWRUN001";
-pub(super) const RECORD_BYTES: usize = 320;
+pub(super) const VERSION: &[u8; 8] = b"NWRUN004";
+/// Nine private words: presence, import index, RSP, six integer arguments.
+const CALL_AT: usize = 320;
+const GPU_AT: usize = CALL_AT + 9 * 8;
+pub(super) const RECORD_BYTES: usize = GPU_AT + 14 * 8;
 /// Private stopping-import identity text at `[256..320]`.
 pub(super) const IDENTITY_AT: usize = 256;
 pub(super) const IDENTITY_BYTES: usize = 64;
@@ -127,6 +134,9 @@ pub(super) struct Record {
     pub(super) private: [u64; PRIVATE],
     /// Private: `nid:library:module` of the stopping deferred import, or empty.
     pub(super) identity: String,
+    /// Private failed-call values; never copied to the public JSON report.
+    pub(super) import_call: Option<Request>,
+    pub(super) gpu: super::gpu_profile::Report,
 }
 
 const BACKSLASH: u8 = 0x5c;
@@ -174,6 +184,8 @@ impl Record {
             counts,
             private: [NONE; PRIVATE],
             identity: String::new(),
+            import_call: None,
+            gpu: [0; 14],
         }
     }
     pub(super) fn refuse(&mut self, stage: Stage, code: impl Into<String>) {
@@ -208,6 +220,35 @@ impl Record {
         let identity = self.identity.as_bytes();
         let len = identity.len().min(IDENTITY_BYTES);
         bytes[IDENTITY_AT..IDENTITY_AT + len].copy_from_slice(&identity[..len]);
+        if let Some(call) = self.import_call {
+            let words = [
+                1,
+                u64::from(call.import.0),
+                call.rsp.0,
+                call.args[0],
+                call.args[1],
+                call.args[2],
+                call.args[3],
+                call.args[4],
+                call.args[5],
+            ];
+            for (out, word) in bytes[CALL_AT..GPU_AT]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(words)
+            {
+                out.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        for (out, word) in bytes[GPU_AT..]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(self.gpu)
+        {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
         bytes
     }
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -228,7 +269,7 @@ impl Record {
         let phase = text(&bytes[at..at + PHASE_BYTES], PHASE_BYTES)?;
         let at = at + PHASE_BYTES;
         let identity = {
-            let field = &bytes[IDENTITY_AT..];
+            let field = &bytes[IDENTITY_AT..CALL_AT];
             let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
             let text = std::str::from_utf8(&field[..end]).ok()?;
             (identity_ok(text) && field[end..].iter().all(|&b| b == 0)).then(|| text.to_owned())?
@@ -244,6 +285,17 @@ impl Record {
         }
         let counts: [u64; COUNTS] = words[..COUNTS].try_into().ok()?;
         let private: [u64; PRIVATE] = words[COUNTS..].try_into().ok()?;
+        let call_words = bytes[CALL_AT..GPU_AT].as_chunks::<8>().0;
+        let word = |i: usize| u64::from_le_bytes(call_words[i]);
+        let import_call = match word(0) {
+            0 if bytes[CALL_AT..GPU_AT].iter().all(|&b| b == 0) => None,
+            1 => Some(Request {
+                import: ImportId(u32::try_from(word(1)).ok()?),
+                rsp: GuestVa(word(2)),
+                args: std::array::from_fn(|i| word(i + 3)),
+            }),
+            _ => return None,
+        };
         let record = Self {
             stage,
             class,
@@ -255,6 +307,14 @@ impl Record {
             counts,
             private,
             identity,
+            import_call,
+            gpu: std::array::from_fn(|i| {
+                u64::from_le_bytes(
+                    bytes[GPU_AT + i * 8..GPU_AT + (i + 1) * 8]
+                        .try_into()
+                        .unwrap(),
+                )
+            }),
         };
         record.consistent().then_some(record)
     }
@@ -266,7 +326,10 @@ impl Record {
         let reached = self.flags & FIRST_REACHED != 0;
         let initialized = self.flags & INITIALIZED != 0;
         let entry = self.flags & ENTRY_STARTED != 0;
-        c[0] != 0
+        super::gpu_profile::consistent(&self.gpu)
+            && (self.gpu[3] == 0 || self.stage >= Stage::Dispatcher)
+            && (self.stage == Stage::Run || (self.gpu[5..8] == [0; 3] && self.gpu[11..14] == [0; 3]))
+            && c[0] != 0
             && c[0] <= MAX_MODULES as u64
             && c[1] <= MAX_INPUT
             && c[14] != 0
@@ -279,7 +342,7 @@ impl Record {
             && (!initialized || c[7] == c[6])
             && c[3] <= MAX_DEFERRED_ENTRIES
             && (self.class != Class::DeferredImport || self.phase == "import")
-            && self.options & !DELEGATE_PREINIT_BIT == 0
+            && self.options & !(DELEGATE_PREINIT_BIT | SYSTEM_MODULES_BIT) == 0
             && u64::from(self.delegated) < c[0]
             && (self.options & DELEGATE_PREINIT_BIT != 0 || self.delegated == 0)
             && (self.stage > Stage::Lifecycle || self.delegated == 0)
@@ -292,6 +355,7 @@ impl Record {
             && (self.class != Class::EntryReturned || (entry && retired))
             && (self.class != Class::DeferredImport || (c[4] != 0 && self.private[4] != NONE))
             && (self.identity.is_empty() || self.class == Class::DeferredImport)
+            && (self.import_call.is_none() || (executed && self.phase == "import" && self.class != Class::EntryReturned))
             && (executed || (c[8] == 0 && c[9] == 0 && self.phase == "none"))
             && (self.stage >= Stage::Link || c[2..8] == [0; 6])
     }
@@ -317,6 +381,27 @@ mod tests {
     }
 
     #[test]
+    fn presentation_counts_require_execution_even_when_profile_is_installed() {
+        let mut r = Record::new(1, false, MainOwner::Loader, false, 1);
+        r.refuse(Stage::Dispatcher, "x-y");
+        r.gpu = super::super::gpu_profile::parse_flag(
+            super::super::gpu_profile::PRESENT_FLAG,
+            "0:rgba8-srgb:0x1",
+        )
+        .unwrap();
+        r.gpu[3] = 1;
+        r.gpu[4] = 1;
+        assert_eq!(Record::decode(&r.encode()), Some(r.clone()));
+        for field in [11, 12, 13] {
+            let mut bad = r.clone();
+            bad.gpu[11] = 1;
+            bad.gpu[field] = 1;
+            assert!(super::super::gpu_profile::consistent(&bad.gpu));
+            assert_eq!(Record::decode(&bad.encode()), None);
+        }
+    }
+
+    #[test]
     fn the_record_round_trips_and_every_stage_and_class_is_encodable() {
         let good = sample();
         assert_eq!(Record::decode(&good.encode()), Some(good));
@@ -331,6 +416,36 @@ mod tests {
         for class in Class::ALL {
             assert_eq!(Class::ALL[class as usize], class);
         }
+    }
+
+    #[test]
+    fn private_import_calls_round_trip_and_refuse_stale_or_malformed_payloads() {
+        let call = Request {
+            import: ImportId(0xfedc_1234),
+            rsp: GuestVa(u64::MAX),
+            args: [0, 1, u64::MAX, 1 << 63, 7, 9],
+        };
+        let mut good = sample();
+        good.import_call = Some(call);
+        assert_eq!(Record::decode(&good.encode()), Some(good.clone()));
+        for (word, value) in [(0, 2u64), (1, u64::from(u32::MAX) + 1)] {
+            let mut bad = good.encode();
+            bad[CALL_AT + word * 8..CALL_AT + (word + 1) * 8].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(Record::decode(&bad), None);
+        }
+        // An absent payload must be entirely zero, not hidden trailing data.
+        let mut absent = sample().encode();
+        absent[CALL_AT + 24] = 1;
+        assert_eq!(Record::decode(&absent), None);
+        good.class = Class::Execution;
+        good.identity.clear();
+        good.phase = "instruction".into();
+        assert_eq!(Record::decode(&good.encode()), None);
+        good.import_call = None;
+        assert_eq!(Record::decode(&good.encode()), Some(good));
+        let mut before_run = Record::new(1, false, MainOwner::Loader, false, 1);
+        before_run.import_call = Some(call);
+        assert_eq!(Record::decode(&before_run.encode()), None);
     }
 
     #[test]
@@ -385,7 +500,7 @@ mod tests {
             r.class = Class::Budget;
             r.private[4] = NONE;
         }));
-        cases.push(mutate(&|r| r.options = 2));
+        cases.push(mutate(&|r| r.options = 4));
         cases.push(mutate(&|r| r.delegated = 3));
         cases.push(mutate(&|r| {
             r.refuse(Stage::Lifecycle, "init-record");

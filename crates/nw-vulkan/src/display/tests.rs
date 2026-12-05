@@ -6,6 +6,70 @@ use super::*;
 use crate::schedule::tests::Fake;
 use crate::schedule::{Binding, Core, Driver, Operation};
 
+#[test]
+fn owned_snapshots_are_bounded_retire_in_order_and_do_not_fill_spare_pool() {
+    let mut f = fixture(1);
+    for i in 0..MAX_PENDING {
+        f.memory
+            .try_lease(f.mapping)
+            .unwrap()
+            .write(GuestVa(BASE), &vec![i as u8; BUFFER as usize])
+            .unwrap();
+        let frame = Frame::capture_registered(
+            &f.memory,
+            f.mapping,
+            ByteRange::new(GuestVa(BASE), BUFFER).unwrap(),
+            attributes(),
+        )
+        .unwrap();
+        assert_eq!(
+            f.display.submit_captured(frame, i as i64).unwrap(),
+            FlipId(i as u64 + 1)
+        );
+    }
+    assert_eq!(f.display.can_submit_captured(), Err(Error::QueueFull));
+    let accepted = f.display.status();
+    assert_eq!(f.display.submit_captured(blank(), 9), Err(Error::QueueFull));
+    assert_eq!(f.display.status(), accepted);
+    f.memory
+        .try_lease(f.mapping)
+        .unwrap()
+        .write(GuestVa(BASE), &vec![99; BUFFER as usize])
+        .unwrap();
+    assert_eq!(f.display.pump(&f.core).unwrap().presented, 0);
+    for i in 0..MAX_PENDING {
+        assert_eq!(f.display.screen.shown[i].2, vec![i as u8; BUFFER as usize]);
+        f.display.screen.release = 1;
+        assert_eq!(f.display.pump(&f.core).unwrap().presented, i as u64 + 1);
+    }
+    assert!(lock(&f.display.inbox).spare.is_empty());
+    assert_eq!(f.display.status().pending, 0);
+    f.display.submit_captured(blank(), 8).unwrap();
+    f.display.screen.hidden = true;
+    assert_eq!(f.display.pump(&f.core).unwrap().hidden, 1);
+    f.display.finish(&f.core).unwrap();
+    assert_eq!(f.display.submit_captured(blank(), 9), Err(Error::Shutdown));
+}
+
+#[test]
+fn owned_snapshot_shape_and_retirement_failures_are_not_success() {
+    let mut f = fixture(1);
+    let mut invalid = blank();
+    invalid.pixels.push(1);
+    assert_eq!(
+        f.display.submit_captured(invalid, 0),
+        Err(Error::InvalidAttributes)
+    );
+    assert_eq!(f.display.status().submitted, 0);
+    f.display.submit_captured(blank(), 0).unwrap();
+    f.display.pump(&f.core).unwrap();
+    f.display.screen.bogus = Some(FlipId(99));
+    assert_eq!(f.display.pump(&f.core), Err(Error::InvalidRetirement));
+    assert_eq!(f.display.status().presented, 0);
+    assert_eq!(f.display.finish(&f.core), Err(Error::InvalidRetirement));
+    assert!(f.display.screen.finished);
+}
+
 impl<D: Driver> Producers for Core<D> {
     fn status(&self, token: Token) -> Result<Status, schedule::Error> {
         Core::status(self, token)

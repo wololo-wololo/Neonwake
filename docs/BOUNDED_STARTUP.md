@@ -98,15 +98,22 @@ a console would stop:
 
 ## Run composition (CLI worker)
 
-1. Catalog from the manifest, or an empty catalog.
-2. Inputs read with the existing bounds; diagnostic 4 GiB placements; 64 MiB
-   explicit memory headroom for the pool.
+1. Catalog from the manifest, or an empty catalog. Runtime data objects use
+   host-generated stack-guard entropy and the same neutral `argv[0] = "main"`
+   supplied to the guest entry for the process-name object.
+2. Inputs read with the existing bounds; diagnostic 4 GiB placements; 6,336 MiB
+   explicit runtime headroom: the 6,144 MiB direct budget, the 64 MiB flexible
+   budget at its held factor of 2, and 64 MiB for the pool's stacks and TLS
+   blocks ([startup ownership](STARTUP_OWNERSHIP.md)).
 3. Dependency edges for the initializer graph: only `DT_NEEDED` and newer
    module-import declarations with exactly one supplied candidate module other
    than the declaring one. Deferred dependencies have no module and no edge.
 4. Link with the static TLS adapter (FreeBSD amd64 layout, common subset), the
    catalog and a layout with service base `0x1000_0000`, one 256 MiB pool
-   reservation at `0x4000_0000` and the stop base `0x2000_0000`.
+   reservation at `0x4000_0000`, the stop base `0x2000_0000` and catalog object
+   storage at `0x3000_0000`, outside the full 64 MiB deferred-stop range.
+   Object initialization, relocation, bounds and overlap checks use the existing
+   runtime-data loader; unknown objects remain deferred and unmapped.
 5. Admission through `StartupOwner` with 4 pool slots, 1 MiB stacks and one
    16 KiB guard each.
 6. Lifecycle from the retained plan. `--main-init` selects the main owner.
@@ -117,7 +124,14 @@ a console would stop:
    that does not read every slot (`init:preinit-unconsumed`).
    `--companion-preinit reject` keeps the strict refusal.
 7. A dispatcher with an empty kernel namespace (no host files), a 1 GHz guest
-   clock and default wait limits.
+   clock and default wait limits. The explicit `host-wall-monotonic-entropy`
+   runtime profile anchors wall time to host Unix time once, then advances it
+   with the kernel's monotonic clock. Later host wall-clock adjustments are not
+   mirrored. A pre-epoch or overflowing anchor is refused as `clock-unavailable`.
+   `RandomBytes` uses the existing host entropy provider through the checked
+   dispatcher and its 64-byte request cap; an entropy failure never supplies
+   fabricated bytes. The public JSON records the selected `runtime_profile`,
+   which does not imply that either service was reached by this run.
 8. One `run_initialized` call: all-zero constructor registers, the FreeBSD
    amd64 process entry with `argv = ["main"]`, no environment or auxiliary
    vector and a zero exit procedure. The step budget applies per thread; the
@@ -130,7 +144,7 @@ These are explicit diagnostic choices, not a proven console profile (#140).
 
 The worker runs under `nw_host::worker::run_worker_with_memory`: a Job with
 one active process, kill-on-close, a 60 s deadline, 4 KiB bounded capture and
-a 4 GiB per-process committed-memory limit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`).
+an 8 GiB per-process committed-memory limit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`).
 A zero memory limit is an input error. The parent reports only a complete
 protocol: exit 0, closed pipes, nothing discarded, empty stderr and a record
 whose module count, provider flag, main owner, preinit option and budget match
@@ -143,20 +157,22 @@ before the worker launches says `"not-attempted"`.
 
 ## Record
 
-`NWRUN001`, 320 bytes: stage (input, providers, plan, link, admission,
+`NWRUN004`, 504 bytes: stage (input, providers, plan, link, admission,
 lifecycle, dispatcher, run), class (refused-before-execution, entry-returned,
 deferred-import, unsupported-instruction, guest-memory-fault,
 budget-exhausted, run-limit, initializer-refused, execution-stop), flags
 (provider manifest, entry-owned main, first instruction reached, first
 instruction retired, initialization complete, entry started, pool and storage
 cleanup failures), options and delegated module count, a lowercase code, a
-phase, sixteen counts and private fields. The parent rejects unknown values,
+phase, sixteen counts, private identity fields, an optional failed-import call, and fourteen GPU profile/result words (see [GPU launch](GPU_LAUNCH.md)). The parent rejects unknown values,
 nonzero reserved bytes and inconsistent combinations: execution flags,
 steps or a phase before the run stage; an entry without initialization; a
 deferred-import class without a trap import, a row and the import phase;
 delegation without the option or before the lifecycle; more completed than
 planned initializer calls; deferred entries above the loader cap; steps above
-budget used; a budget out of range.
+budget used; a budget out of range; an import-call payload outside an import-phase
+failure; an invalid presence marker, overflowing import index or nonzero absent
+payload.
 
 Initializer stops carry `init:` before the execution code. An owning
 `DT_INIT` refused as `init:preinit-unconsumed` (#195) has class
@@ -169,8 +185,11 @@ when the stopping call retired a step or such a call returned. Completed
 initializer *calls* are counted, because a module without calls completes
 without running anything. `entry_started` needs completed initialization, an
 entry execution failure and guest evidence for it; a host failure after
-initialization carries none. A stop inside an initializer has
-`initialization_complete: false`.
+initialization carries none. A failed import keeps the exact calling worker's
+measured import-phase evidence and the original service error, including its
+initializer identity when applicable. Other workers' cancellation records do not
+supply that evidence. Admission and scheduling failures still carry no invented
+PC. A stop inside an initializer has `initialization_complete: false`.
 
 The public JSON prints the stage, class, code, phase, flags, options and these
 counts: modules, input bytes, deferred dependency records, deferred entries,
@@ -182,7 +201,14 @@ Private fields (module ordinal and module-relative offset of the first
 initializer target and of the stop PC, the stopping deferred row's module and
 symbol index, and its `nid:library:module` identity) are written only to the
 `--evidence` file. The parent creates that file new and refuses an existing
-one before running anything (`evidence-exists`).
+one before running anything (`evidence-exists`). The private `import_call` object
+contains the failed call's import index, guest stack pointer and six integer
+arguments captured before dispatch (including deferred traps). It is `null` for
+other failures and successful returns, even after earlier successful imports.
+It contains no pointed-to memory, stack contents or full register dump. Capture
+uses constant time and fixed space per import, with one bounded allocation only
+when constructing an import failure; successful imports allocate nothing for it.
+The worker and parent must use the same record version.
 
 ## Evidence
 
@@ -218,6 +244,13 @@ refuses at the lifecycle gate. Repeated cold runs give the same stop. The
 stop's identity, its mapping to existing issues, the counts and the
 coordinates are private evidence.
 
+After the launcher connects catalog object storage, the private manifest can
+bind the existing C++ exit services and stack-guard object together. The target
+then passes the former stack-guard memory fault and stops at another deferred
+kernel import in the first initializer. No initializer completes and the main
+entry still does not start. Import identities and detailed progress remain in
+ignored evidence; this is a measured diagnostic step, not a target boot.
+
 ## Not claimed
 
 No startup, title screen, gameplay or performance claim. Deferred stops
@@ -229,3 +262,29 @@ Windows-only; other hosts report `unsupported-host`. After a deferred-import
 stop the worker rebuilds the linkage report once, while the owner is still
 open, to name the stopping row privately; that peak stays under the Job limit
 for the measured input but is an extra O(report) cost.
+
+### Host services and failed-import evidence
+
+Authored CLI fixtures call `RandomBytes` and `PosixClockGettime` through actual
+import slots, check the exact output range and wall-time bounds, and require
+clean pool/storage teardown. A rejected oversized entropy request must preserve
+entry progress. Session fixtures exercise failed imports from the root, an
+initializer and a child while the root is waiting, on both memory backends;
+standalone host timeouts must still carry no cleanup PC. The wall-anchor unit
+fixture checks monotonic independence and unrepresentable timestamps.
+
+Clock setup and entropy requests are O(1) time and space under the existing
+64-byte cap. Failed-import attribution stores one bounded identity/error pair,
+checks each existing worker exit once during cleanup (at most
+`MAX_PARTICIPANTS`), and retains at most one fixed-size execution report. It adds
+O(1) work per import and per worker exit, with O(1) extra retained space.
+
+The optional [GPU capture profile](GPU_LAUNCH.md) composes the existing provider
+inside the contained worker; it is disabled by default and claims no visible presentation.
+
+The launcher reports `direct_memory_bytes` and `worker_memory_bytes` with each
+completed run. The explicit 6 GiB direct budget allows initialization allocations
+that exceed the previous 1.5 GiB diagnostic profile; it is not a retail hardware
+capacity claim. Canonical-memory admission still charges every backing, and the
+8 GiB worker job remains the independent hard bound. Allocation failure is never
+converted into success.

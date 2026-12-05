@@ -540,3 +540,51 @@ fn a_refused_completion_keeps_what_the_wait_consumed() {
     assert_eq!(done(&mut w), [(1, Outcome::Acquired)]);
     assert_eq!(w.unlock(m, b), Ok(false));
 }
+
+#[test]
+fn pthread_recursive_unlock_hands_off_only_after_last_level() {
+    let mut w = table();
+    let t = threads(&mut w, 2);
+    let mutex = w.mutex_with_kind(MutexKind::Recursive).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            now_or_never(&mut w, t[0], Wait::Lock(mutex), None),
+            Ok(Some(Outcome::Acquired))
+        );
+    }
+    assert_eq!(wait(&mut w, t[1], Wait::Lock(mutex), None, 7), Ok(None));
+    assert_eq!(w.unlock(mutex, t[1]), Err(WaitError::NotOwner));
+    assert_eq!(w.unlock(mutex, t[0]), Ok(false));
+    assert!(done(&mut w).is_empty());
+    assert_eq!(w.unlock(mutex, t[0]), Ok(true));
+    assert_eq!(done(&mut w), [(7, Outcome::Acquired)]);
+    assert_eq!(w.unlock(mutex, t[1]), Ok(false));
+    assert_eq!(w.close(mutex), Ok(0));
+}
+#[test]
+fn pthread_normal_self_lock_times_out_and_recursive_depth_is_bounded() {
+    let mut w = table();
+    let t = threads(&mut w, 1)[0];
+    let mutex = w.mutex_with_kind(MutexKind::Normal).unwrap();
+    assert_eq!(
+        now_or_never(&mut w, t, Wait::Lock(mutex), None),
+        Ok(Some(Outcome::Acquired))
+    );
+    assert_eq!(
+        now_or_never(&mut w, t, Wait::Lock(mutex), Some(ms(10))),
+        Ok(Some(Outcome::Timeout))
+    );
+    let recursive = w.mutex_with_kind(MutexKind::Recursive).unwrap();
+    assert_eq!(
+        now_or_never(&mut w, t, Wait::Lock(recursive), None),
+        Ok(Some(Outcome::Acquired))
+    );
+    if let Object::Mutex { depth, .. } = w.entry(recursive).unwrap() {
+        *depth = i32::MAX as u32;
+    }
+    assert_eq!(
+        now_or_never(&mut w, t, Wait::Lock(recursive), None),
+        Err(WaitError::Limit)
+    );
+    assert_eq!(w.exit(t, 0), Ok(0));
+}

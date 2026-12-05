@@ -55,6 +55,8 @@ impl Handle {
 /// The kind of object a live handle names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// A bounded counting semaphore.
+    Semaphore,
     Event,
     Mutex,
     Thread,
@@ -65,6 +67,8 @@ pub enum Kind {
 /// What a wait is for. `caller` (a thread handle) is passed separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
+    /// Acquire one unit from a counting semaphore, FIFO when blocked.
+    Semaphore(Handle),
     /// Ready while signalled; an auto-reset event consumes the signal. An
     /// event queue is waited on the same way: it is ready while an event is
     /// pending, which the wait consumes.
@@ -79,7 +83,7 @@ pub enum Wait {
 impl Wait {
     fn target(self) -> Option<Handle> {
         match self {
-            Self::Event(h) | Self::Lock(h) | Self::Join(h) => Some(h),
+            Self::Semaphore(h) | Self::Event(h) | Self::Lock(h) | Self::Join(h) => Some(h),
             Self::Sleep => None,
         }
     }
@@ -106,6 +110,8 @@ pub enum Outcome {
 /// and `Overflow`, which are host failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitError {
+    /// Invalid semaphore counts, including a signal above its maximum.
+    Count,
     /// Unknown, closed or (for threads) already exited handle.
     InvalidHandle,
     /// The handle names another kind of object.
@@ -136,7 +142,19 @@ pub struct Completion {
     pub cookie: u64,
 }
 
+/// Lock behavior selected by the pthread adapter; authored mutexes stay error-checking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutexKind {
+    ErrorChecking,
+    Recursive,
+    Normal,
+}
+
 enum Object {
+    Semaphore {
+        count: u32,
+        max: u32,
+    },
     Event {
         reset: Reset,
         signaled: bool,
@@ -144,6 +162,8 @@ enum Object {
     Mutex {
         owner: Option<Handle>,
         abandoned: bool,
+        kind: MutexKind,
+        depth: u32,
     },
     Thread {
         exit: Option<u64>,
@@ -205,14 +225,53 @@ impl<T> Waits<T> {
         }
     }
 
+    /// Creates a counting semaphore. O(log N), bounded by the shared object cap.
+    pub fn semaphore(&mut self, count: u32, max: u32) -> Result<Handle, WaitError> {
+        if max == 0 || max > i32::MAX as u32 || count > max {
+            return Err(WaitError::Count);
+        }
+        self.insert(Object::Semaphore { count, max })
+    }
+
+    /// Adds units without exceeding the maximum, then resolves unit waiters in
+    /// FIFO order. Overflow leaves both counts and waiters unchanged.
+    /// O(log N + k (log N + log W)) for k <= W awakened waiters, fixed storage.
+    pub fn semaphore_signal(&mut self, handle: Handle, units: u32) -> Result<usize, WaitError> {
+        let Object::Semaphore { count, max } = self.entry(handle)? else {
+            return Err(WaitError::WrongKind);
+        };
+        if units == 0 || units > *max - *count {
+            return Err(WaitError::Count);
+        }
+        *count += units;
+        let mut woken = 0;
+        while let Some(id) = self.first(handle) {
+            let Object::Semaphore { count, .. } = self.entry(handle)? else {
+                return Err(WaitError::WrongKind);
+            };
+            if *count == 0 {
+                break;
+            }
+            *count -= 1;
+            self.wake(id, Outcome::Acquired);
+            woken += 1;
+        }
+        Ok(woken)
+    }
+
     /// O(log N) for N live objects; the object cap is checked first.
     pub fn event(&mut self, reset: Reset, signaled: bool) -> Result<Handle, WaitError> {
         self.insert(Object::Event { reset, signaled })
     }
     pub fn mutex(&mut self) -> Result<Handle, WaitError> {
+        self.mutex_with_kind(MutexKind::ErrorChecking)
+    }
+    pub(crate) fn mutex_with_kind(&mut self, kind: MutexKind) -> Result<Handle, WaitError> {
         self.insert(Object::Mutex {
             owner: None,
             abandoned: false,
+            kind,
+            depth: 0,
         })
     }
     /// An event queue with no pending event. O(log N).
@@ -295,13 +354,20 @@ impl<T> Waits<T> {
         if *owner != Some(caller) {
             return Err(WaitError::NotOwner);
         }
+        if let Object::Mutex { depth, .. } = self.entry(mutex)?
+            && *depth > 1
+        {
+            *depth -= 1;
+            return Ok(false);
+        }
         self.owned.remove(&(caller, mutex));
         let next = self.first(mutex).map(|id| (id, self.waiters[&id].thread));
         if let Some((_, thread)) = next {
             self.owned.insert((thread, mutex));
         }
-        if let Object::Mutex { owner, .. } = &mut *self.entry(mutex)? {
+        if let Object::Mutex { owner, depth, .. } = &mut *self.entry(mutex)? {
             *owner = next.map(|(_, thread)| thread);
+            *depth = u32::from(next.is_some());
         }
         if let Some((id, _)) = next {
             self.wake(id, Outcome::Acquired);
@@ -327,9 +393,16 @@ impl<T> Waits<T> {
             .next()
         {
             self.owned.remove(&(thread, mutex));
-            if let Some(Object::Mutex { owner, abandoned }) = self.objects.get_mut(&mutex) {
+            if let Some(Object::Mutex {
+                owner,
+                abandoned,
+                depth,
+                ..
+            }) = self.objects.get_mut(&mutex)
+            {
                 *owner = None;
                 *abandoned = true;
+                *depth = 0;
             }
             woken += self.wake_all(mutex, Outcome::Abandoned);
         }
@@ -365,7 +438,7 @@ impl<T> Waits<T> {
     /// Returns the waiters woken. O(log N + k log W).
     pub fn close(&mut self, handle: Handle) -> Result<usize, WaitError> {
         match *self.entry(handle)? {
-            Object::Event { .. } | Object::Queue { .. } => {}
+            Object::Semaphore { .. } | Object::Event { .. } | Object::Queue { .. } => {}
             Object::Mutex { owner: Some(_), .. } | Object::Thread { exit: None, .. } => {
                 return Err(WaitError::Busy);
             }
@@ -456,6 +529,13 @@ impl<T> Waits<T> {
             .get_mut(&target)
             .ok_or(WaitError::InvalidHandle)?;
         match (on, entry) {
+            (Wait::Semaphore(_), Object::Semaphore { count, .. }) => {
+                if *count == 0 {
+                    return Ok(None);
+                }
+                *count -= 1;
+                Ok(Some(Outcome::Acquired))
+            }
             (Wait::Event(_), Object::Event { reset, signaled }) => {
                 if !*signaled {
                     return Ok(None);
@@ -472,11 +552,27 @@ impl<T> Waits<T> {
                     abandoned: true, ..
                 },
             ) => Ok(Some(Outcome::Abandoned)),
-            (Wait::Lock(_), Object::Mutex { owner, .. }) => match *owner {
-                Some(owner) if owner == caller => Err(WaitError::Deadlock),
+            (
+                Wait::Lock(_),
+                Object::Mutex {
+                    owner, kind, depth, ..
+                },
+            ) => match *owner {
+                Some(owner) if owner == caller => match kind {
+                    MutexKind::Recursive => {
+                        if *depth == i32::MAX as u32 {
+                            return Err(WaitError::Limit);
+                        }
+                        *depth += 1;
+                        Ok(Some(Outcome::Acquired))
+                    }
+                    MutexKind::Normal => Ok(None),
+                    MutexKind::ErrorChecking => Err(WaitError::Deadlock),
+                },
                 Some(_) => Ok(None),
                 None => {
                     *owner = Some(caller);
+                    *depth = 1;
                     self.owned.insert((caller, target));
                     Ok(Some(Outcome::Acquired))
                 }
@@ -530,6 +626,7 @@ impl<T> Waits<T> {
     /// O(log N).
     pub fn kind(&self, handle: Handle) -> Option<Kind> {
         self.objects.get(&handle).map(|object| match object {
+            Object::Semaphore { .. } => Kind::Semaphore,
             Object::Event { .. } => Kind::Event,
             Object::Mutex { .. } => Kind::Mutex,
             Object::Thread { .. } => Kind::Thread,
@@ -755,3 +852,7 @@ pub fn deadline(
 #[cfg(test)]
 #[path = "waits_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "waits_semaphore_tests.rs"]
+mod semaphore_tests;

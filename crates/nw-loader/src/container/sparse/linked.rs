@@ -153,6 +153,10 @@ impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
     pub fn usage(&self) -> Usage {
         self.usage
     }
+    /// Exact resolver retained by this linked image, including its catalog identity.
+    pub fn service_resolver(&self) -> &R {
+        &self.services
+    }
     pub fn tls_resolver(&self) -> &A {
         &self.adapter
     }
@@ -597,7 +601,11 @@ impl<'a> SparseProcessPlan<'a> {
             self.memory_capacity = self
                 .memory_capacity
                 .checked_add(len)
-                .filter(|total| *total <= self.logical_limit)
+                .filter(|total| {
+                    total
+                        .checked_sub(self.runtime_headroom)
+                        .is_some_and(|image| image <= self.logical_limit)
+                })
                 .ok_or(Error::Limit)?;
             self.object_bytes = len;
             usage.object_bytes = len;

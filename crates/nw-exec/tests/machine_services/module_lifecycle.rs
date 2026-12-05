@@ -139,8 +139,17 @@ fn refused(calls: &[(u32, u64)], ids: &[u32], expected: Refusal, code: &str, com
         let error = Error::ModuleLifecycle(expected);
         assert_eq!(error.code(), code);
         assert_eq!(failure.cause, StartupError::Execution(error));
-        // A host service stop invents no guest PC.
-        assert_eq!(failure.execution, None);
+        // Keep the actual caller's import token and measured progress.
+        let guest = failure.execution.unwrap();
+        assert_ne!(guest.thread, 0);
+        assert_eq!(guest.failure.error, error);
+        assert_eq!(guest.failure.phase, nw_exec::machine::Phase::Import);
+        assert_eq!(
+            guest.failure.pc,
+            GuestVa(u64::from(IMPORT + calls[completed as usize].0 * 16))
+        );
+        assert_eq!(guest.failure.steps, 4 + 5 * completed);
+        assert_eq!(guest.failure.budget_used, 5 + 6 * completed);
         s.done(Some(error));
         // Calls before the stop completed; the stopped call and everything
         // after it never ran.

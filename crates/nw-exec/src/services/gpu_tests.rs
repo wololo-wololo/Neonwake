@@ -6,6 +6,29 @@ use nw_vulkan::provider::Shown;
 const RGBA: u64 = 0xA0A0_0000_0000_0001;
 const BGRA: u64 = 0xB0B0_0000_0000_0002;
 
+#[test]
+fn presentation_failure_is_host_failure_and_built_queue_pressure_stops() {
+    use nw_vulkan::display::Error as DisplayError;
+    let failed = || provider::Error::Presentation(DisplayError::InvalidRetirement);
+    assert_eq!(guest_error(failed()), Err(Error::Host));
+    assert_eq!(
+        execution(Execution::Flip {
+            command: 0,
+            error: Box::new(failed())
+        }),
+        Error::Host
+    );
+    let full = || provider::Error::Presentation(DisplayError::QueueFull);
+    assert_eq!(guest_error(full()), Ok(Err(Errno::EBUSY)));
+    assert_eq!(
+        execution(Execution::Flip {
+            command: 0,
+            error: Box::new(full())
+        }),
+        Error::UnsupportedProfile
+    );
+}
+
 fn formats() -> Formats {
     Formats::new(&[(RGBA, PixelFormat::Rgba8), (BGRA, PixelFormat::Bgra8)]).unwrap()
 }

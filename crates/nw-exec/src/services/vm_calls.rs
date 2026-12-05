@@ -9,8 +9,8 @@
 use super::dispatch::Service;
 use super::errno::Errno;
 use super::vm::{
-    Area, EINVAL, Kind, PAGE, PROT_CPU_EXEC, PROT_CPU_READ, PROT_CPU_WRITE, PROT_DEFINED,
-    PROT_MODELLED, Refusal, Refused, Vm, align_up, aligned,
+    Area, EINVAL, Kind, PAGE, PROT_AUX_READ, PROT_AUX_WRITE, PROT_CPU_EXEC, PROT_CPU_READ,
+    PROT_CPU_WRITE, PROT_DEFINED, PROT_MODELLED, Refusal, Refused, Vm, align_up, aligned,
 };
 use super::{Args, Value, decode};
 use crate::Error;
@@ -66,7 +66,7 @@ fn known_type(mtype: u32) -> bool {
 }
 
 /// Protection for a map call: bits outside the defined mask are EINVAL; the
-/// other agents' bits are outside the subset; execute is EINVAL for direct
+/// ACP bits are outside the subset; execute is EINVAL for direct
 /// memory and outside the subset for flexible memory. Write implies read.
 fn map_prot(prot: u32, direct: bool) -> Refused<u16> {
     if prot & !u32::from(PROT_DEFINED) != 0 {
@@ -81,12 +81,14 @@ fn map_prot(prot: u32, direct: bool) -> Refused<u16> {
     }
     Ok(implied(prot))
 }
-fn implied(prot: u16) -> u16 {
+fn implied(mut prot: u16) -> u16 {
     if prot & PROT_CPU_WRITE != 0 {
-        prot | PROT_CPU_READ
-    } else {
-        prot
+        prot |= PROT_CPU_READ;
     }
+    if prot & PROT_AUX_WRITE != 0 {
+        prot |= PROT_AUX_READ;
+    }
+    prot
 }
 
 /// Map flags outside the subset stop the session. Returns (fixed,

@@ -60,7 +60,10 @@ pub(super) fn mask(width: usize) -> u64 {
 
 #[derive(Clone, Copy)]
 pub(super) enum Operand {
-    Vector(usize),
+    Vector {
+        index: usize,
+        width: usize,
+    },
     Reg(Reg),
     Imm(u64),
     Memory {
@@ -72,7 +75,7 @@ pub(super) enum Operand {
 impl Operand {
     pub fn width(self) -> usize {
         match self {
-            Self::Vector(_) => 16,
+            Self::Vector { width, .. } => width,
             Self::Reg(r) => r.width,
             Self::Memory { width, .. } => width,
             Self::Imm(_) => 8,
@@ -121,6 +124,15 @@ pub(super) enum Op {
     Shr,
     Sar,
     Imul,
+    Div,
+    LeadingZeros,
+    StoreFence,
+    BitTest,
+    SignAccumulator(usize),
+    SignHigh(usize),
+    Shlx,
+    Shrx,
+    Sarx,
     Push,
     Pop,
     Leave,
@@ -133,6 +145,7 @@ pub(super) enum Op {
     Exchange,
     Xadd,
     CompareExchange,
+    CompareExchange128,
     Nop,
 }
 pub(super) struct Decoded {
@@ -171,6 +184,14 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         M::Movzx => Op::Extend(false),
         M::Movsx | M::Movsxd => Op::Extend(true),
         M::Lea => Op::Lea,
+        M::Lzcnt
+            if matches!(
+                i.code(),
+                Code::Lzcnt_r16_rm16 | Code::Lzcnt_r32_rm32 | Code::Lzcnt_r64_rm64
+            ) =>
+        {
+            Op::LeadingZeros
+        }
         M::Add => Op::Add,
         M::Adc => Op::Adc,
         M::Sub => Op::Sub,
@@ -188,6 +209,14 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         M::Shr => Op::Shr,
         M::Sar => Op::Sar,
         M::Imul if i.op_count() >= 2 => Op::Imul,
+        M::Div
+            if matches!(
+                i.code(),
+                Code::Div_rm8 | Code::Div_rm16 | Code::Div_rm32 | Code::Div_rm64
+            ) =>
+        {
+            Op::Div
+        }
         M::Push => Op::Push,
         M::Pop => Op::Pop,
         M::Leave if i.code() == Code::Leaveq => Op::Leave,
@@ -210,7 +239,53 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         M::Xchg => Op::Exchange,
         M::Xadd => Op::Xadd,
         M::Cmpxchg => Op::CompareExchange,
+        M::Cmpxchg16b if i.code() == Code::Cmpxchg16b_m128 => Op::CompareExchange128,
+        M::Shlx
+            if matches!(
+                i.code(),
+                Code::VEX_Shlx_r32_rm32_r32 | Code::VEX_Shlx_r64_rm64_r64
+            ) =>
+        {
+            Op::Shlx
+        }
+        M::Shrx
+            if matches!(
+                i.code(),
+                Code::VEX_Shrx_r32_rm32_r32 | Code::VEX_Shrx_r64_rm64_r64
+            ) =>
+        {
+            Op::Shrx
+        }
+        M::Sarx
+            if matches!(
+                i.code(),
+                Code::VEX_Sarx_r32_rm32_r32 | Code::VEX_Sarx_r64_rm64_r64
+            ) =>
+        {
+            Op::Sarx
+        }
+        M::Bt
+            if i.op0_kind() == OpKind::Register
+                && matches!(
+                    i.code(),
+                    Code::Bt_rm16_r16
+                        | Code::Bt_rm32_r32
+                        | Code::Bt_rm64_r64
+                        | Code::Bt_rm16_imm8
+                        | Code::Bt_rm32_imm8
+                        | Code::Bt_rm64_imm8
+                ) =>
+        {
+            Op::BitTest
+        }
+        M::Cbw if i.code() == Code::Cbw => Op::SignAccumulator(1),
+        M::Cwde if i.code() == Code::Cwde => Op::SignAccumulator(2),
+        M::Cdqe if i.code() == Code::Cdqe => Op::SignAccumulator(4),
+        M::Cwd if i.code() == Code::Cwd => Op::SignHigh(2),
+        M::Cdq if i.code() == Code::Cdq => Op::SignHigh(4),
+        M::Cqo if i.code() == Code::Cqo => Op::SignHigh(8),
         M::Nop => Op::Nop,
+        M::Sfence if i.code() == Code::Sfence => Op::StoreFence,
         _ if i.is_jcc_short_or_near() => Op::Branch(condition),
         M::Seta
         | M::Setae
@@ -261,7 +336,9 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
                     } else {
                         i.memory_size().size()
                     };
-                    if !matches!(width, 1 | 2 | 4 | 8) {
+                    if !matches!(width, 1 | 2 | 4 | 8)
+                        && !(matches!(op, Op::CompareExchange128) && width == 16)
+                    {
                         return Err(Error::UnsupportedInstruction);
                     }
                     let mut address_instruction = i;
@@ -287,8 +364,16 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         return Err(Error::UnsupportedProfile);
     }
     if i.has_lock_prefix()
-        && (!matches!(op, Op::Exchange | Op::Xadd | Op::CompareExchange | Op::Add)
-            || !matches!(operands.first(), Some(Operand::Memory { .. })))
+        && (!matches!(
+            op,
+            Op::Exchange
+                | Op::Xadd
+                | Op::CompareExchange
+                | Op::CompareExchange128
+                | Op::Add
+                | Op::Inc
+                | Op::Dec
+        ) || !matches!(operands.first(), Some(Operand::Memory { .. })))
     {
         return Err(Error::UnsupportedInstruction);
     }

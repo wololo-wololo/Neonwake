@@ -54,10 +54,16 @@ const NIDS: [&[u8]; 7] = [
 
 /// The files family, one scope; NIDS[1] is FileClose.
 fn catalog() -> Catalog {
-    let pairs: Vec<_> = Service::ALL[..7]
+    let catalog: Vec<_> = Service::ALL[..7].iter().copied().zip(NIDS).collect();
+    assert_eq!(catalog[1].0, Service::FileClose);
+    catalog_of(&catalog)
+}
+
+/// One scope binding each NID to its service. Every family must be complete.
+fn catalog_of(services: &[(Service, &'static [u8])]) -> Catalog {
+    let pairs: Vec<_> = services
         .iter()
-        .zip(NIDS)
-        .map(|(&s, nid)| {
+        .map(|&(s, nid)| {
             (
                 ProviderKey {
                     module: b"module",
@@ -70,7 +76,6 @@ fn catalog() -> Catalog {
             )
         })
         .collect();
-    assert_eq!(pairs[1].1, Service::FileClose);
     let providers: Vec<_> = pairs.iter().map(|(k, s)| s.provider(*k)).collect();
     Catalog::new(
         Registry::new(&providers).unwrap(),
@@ -207,11 +212,19 @@ impl Fixture {
         }
     }
     fn link(&self, headroom: usize, reserved: &[ByteRange]) -> LinkedImage<'_> {
+        self.link_with(headroom, reserved, catalog())
+    }
+    fn link_with(
+        &self,
+        headroom: usize,
+        reserved: &[ByteRange],
+        catalog: Catalog,
+    ) -> LinkedImage<'_> {
         plan_with(&self.inputs, BIAS, headroom)
             .link_diagnostic_with_services(
                 Default::default(),
                 tls(),
-                catalog(),
+                catalog,
                 Layout::new(GuestVa(SERVICE_BASE), reserved).unwrap(),
             )
             .unwrap()
@@ -1341,4 +1354,114 @@ fn replacing_a_parameter_mapping_invalidates_its_envelope_in_both_epochs() {
     assert_eq!(before_result, Err(Error::StaleCapability));
     assert_eq!(during_result, Err(Error::StaleCapability));
     assert_eq!((before, during), (guard, guard));
+}
+
+#[test]
+fn heap_trace_preparation_requires_its_own_reservation_and_precedes_the_epoch() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let base = GuestVa(POOL + RESERVED);
+    let runtime = ByteRange::new(base, LAYOUT_PAGE).unwrap();
+    for (reserved, frozen) in [(false, false), (true, false), (true, true)] {
+        let mut regions = vec![reservation()];
+        if reserved {
+            regions.push(runtime);
+        }
+        let image = fixture.link(1 << 20, &regions);
+        let mut owner = StartupOwner::admit(image, Profile::new(pool(POOL))).unwrap();
+        let before = owner.accounting().headroom_bytes;
+        let allocated = owner.memory().allocated_bytes().unwrap();
+        let kernel = Kernel::new(false);
+        let driver = frozen.then(|| dispatcher(&mut owner, &kernel));
+        let result = owner.prepare_heap_trace(base);
+        if frozen {
+            assert_eq!(result, Err(Error::OutOfOrder));
+        } else if !reserved {
+            assert_eq!(result, Err(Error::Range));
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(owner.prepare_heap_trace(base), Err(Error::OutOfOrder));
+            assert_eq!(
+                owner.accounting().headroom_bytes,
+                before - LAYOUT_PAGE as usize
+            );
+            let mut state = [1; 520];
+            owner.read(base, &mut state).unwrap();
+            assert_eq!(state, [0; 520]);
+        }
+        let added = if reserved && !frozen {
+            LAYOUT_PAGE as usize
+        } else {
+            0
+        };
+        assert_eq!(owner.memory().allocated_bytes().unwrap(), allocated + added);
+        drop(driver);
+        owner.close().unwrap();
+    }
+}
+
+#[test]
+fn the_owner_names_the_main_process_envelope_to_its_dispatcher() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let (mut owner, _) = owner_with_alias(&fixture);
+    let kernel = Kernel::new(false);
+    let start = owner.process_parameters().unwrap().range().start();
+    assert_eq!(start, GuestVa(fixture.envelope()));
+    let d = dispatcher(&mut owner, &kernel);
+    assert_eq!(d.process_parameters(), Some(start));
+    drop(d);
+    owner.close().unwrap();
+}
+
+/// An owner whose only import, called by the fixture code, is the process
+/// parameter getter; the entry returns the getter's answer.
+fn getter_owner(fixture: &Fixture) -> StartupOwner<'_> {
+    let image = fixture.link_with(
+        1 << 20,
+        &[reservation()],
+        // NIDS[1] is the fixture's only import; the getter is its own family.
+        catalog_of(&[(Service::ProcessParameters, NIDS[1])]),
+    );
+    StartupOwner::admit(image, Profile::new(pool(POOL))).unwrap()
+}
+
+#[test]
+fn guest_code_reads_the_admitted_envelope_address_from_the_getter() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let mut owner = getter_owner(&fixture);
+    assert_eq!(owner.services(), &[Service::ProcessParameters]);
+    let kernel = Kernel::new(false);
+    let dispatcher = dispatcher(&mut owner, &kernel);
+    let summary = owner.run(dispatcher, &entry(owner.entry()), RUN).unwrap();
+    assert_eq!(summary.value, fixture.envelope());
+    assert_eq!(owner.pool().lock().unwrap().running(), 0);
+    owner.close().unwrap();
+}
+
+#[test]
+fn a_replaced_or_unreadable_envelope_stops_the_getter_instead_of_answering() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let kernel = Kernel::new(false);
+    // Replaced: the same addresses now hold another backing.
+    let mut owner = getter_owner(&fixture);
+    let old = owner.process_parameters().unwrap().mapping();
+    let memory = owner.memory();
+    let replacement = memory.allocate(old.range().len() as usize).unwrap();
+    memory.unmap(old).unwrap();
+    memory
+        .map(old.range(), replacement, 0, Protection::Read)
+        .unwrap();
+    let d = dispatcher(&mut owner, &kernel);
+    assert_eq!(
+        execution(owner.run(d, &entry(owner.entry()), RUN).unwrap_err()),
+        Error::StaleCapability
+    );
+    owner.close().unwrap();
+    // Unreadable: the admitted view, but no longer readable.
+    let mut owner = getter_owner(&fixture);
+    let view = owner.process_parameters().unwrap().mapping();
+    owner.memory().protect(view, Protection::None).unwrap();
+    let d = dispatcher(&mut owner, &kernel);
+    let error = execution(owner.run(d, &entry(owner.entry()), RUN).unwrap_err());
+    assert_eq!(error, Error::Memory(nw_memory::Error::Permission));
+    owner.close().unwrap();
 }

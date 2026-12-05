@@ -50,7 +50,16 @@ const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
 /// The services this catalog covers: files, sync, the POSIX and kernel
 /// files, queued reads, then the kernel sleep and event queues.
-const SERVICES: [Service; 44] = [
+const SERVICES: [Service; 67] = [
+    Service::KernelThreadAttrInit,
+    Service::KernelThreadAttrDestroy,
+    Service::KernelRwlockInit,
+    Service::KernelRwlockDestroy,
+    Service::KernelSemaphoreCreate,
+    Service::KernelSemaphoreWait,
+    Service::KernelSemaphorePoll,
+    Service::KernelSemaphoreSignal,
+    Service::KernelSemaphoreDelete,
     Service::FileOpen,
     Service::FileClose,
     Service::FileRead,
@@ -67,6 +76,15 @@ const SERVICES: [Service; 44] = [
     Service::MutexTrylock,
     Service::MutexUnlock,
     Service::MutexClose,
+    Service::KernelMutexAttrInit,
+    Service::KernelMutexAttrDestroy,
+    Service::KernelMutexAttrSetType,
+    Service::KernelMutexAttrGetType,
+    Service::KernelMutexInit,
+    Service::KernelMutexDestroy,
+    Service::KernelMutexLock,
+    Service::KernelMutexTrylock,
+    Service::KernelMutexUnlock,
     Service::PosixOpen,
     Service::PosixClose,
     Service::PosixRead,
@@ -95,8 +113,22 @@ const SERVICES: [Service; 44] = [
     Service::EventQueueCreate,
     Service::EventQueueDelete,
     Service::EventQueueWait,
+    Service::ProcessParameters,
+    Service::ApplicationHeapSet,
+    Service::PosixMutexLock,
+    Service::PosixMutexUnlock,
+    Service::PosixCondBroadcast,
 ];
 const NIDS: [&[u8]; SERVICES.len()] = [
+    b"nid-thinit-",
+    b"nid-thdel--",
+    b"nid-rwinit-",
+    b"nid-rwdel--",
+    b"nid-smnew--",
+    b"nid-smwait-",
+    b"nid-smpoll-",
+    b"nid-smsig--",
+    b"nid-smdel--",
     b"nid-fopen--",
     b"nid-fclose-",
     b"nid-fread--",
@@ -113,6 +145,15 @@ const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-mxtry--",
     b"nid-mxunlk-",
     b"nid-mxdel--",
+    b"nid-mainit-",
+    b"nid-madest-",
+    b"nid-masett-",
+    b"nid-magett-",
+    b"nid-kminit-",
+    b"nid-kmdest-",
+    b"nid-kmlock-",
+    b"nid-kmtry--",
+    b"nid-kmunlk-",
     b"nid-popen--",
     b"nid-pclose-",
     b"nid-pread--",
@@ -141,6 +182,11 @@ const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-eqnew--",
     b"nid-eqdel--",
     b"nid-eqwait-",
+    b"nid-params-",
+    b"nid-heapset",
+    b"nid-pmlock-",
+    b"nid-pmunlk-",
+    b"nid-cbcast-",
 ];
 const TRAP: &[u8] = b"nid-trap---";
 /// The import id of the weak trap binding (after one per service).
@@ -327,13 +373,15 @@ impl Driver {
         huge: usize,
         backend: Backend,
     ) -> Self {
+        Self::over(memory(huge, backend), manual_clock, reads, limits)
+    }
+    fn over(memory: Memory, manual_clock: bool, reads: ReadLimits, limits: Limits) -> Self {
         let tree = Tree::new();
         let kernel = Kernel::new(manual_clock);
         let services = kernel.services();
         services.mount_files("app", tree.manifest()).unwrap();
         let clock = GuestClock::new(services.clone(), NonZeroU64::new(1_000_000_000).unwrap());
         let registry = registry();
-        let memory = memory(huge, backend);
         let port = ModelPort::new(memory.clone());
         let coordinator =
             Arc::new(Coordinator::start(port, AddressMode::CheckedTranslated).unwrap());
@@ -2497,3 +2545,302 @@ mod queued;
 
 #[path = "sleep_equeue_tests.rs"]
 mod sleep_equeue;
+
+#[test]
+fn pthread_mutex_attributes_preserve_types_and_invalidate_destroyed_handles() {
+    let mut d = Driver::new(false);
+    d.solo(|g| -> Result<(), Error> {
+        assert_eq!(g.call(Service::KernelMutexAttrInit, &[DATA])?, 0);
+        let first = g.word(DATA);
+        assert_ne!(first, 0);
+        assert_eq!(
+            g.call(Service::KernelMutexAttrGetType, &[DATA, DATA + 16])?,
+            0
+        );
+        assert_eq!(g.read(DATA + 16, 4), 1u32.to_le_bytes());
+        assert_eq!(g.call(Service::KernelMutexAttrSetType, &[DATA, 2])?, 0);
+        assert_eq!(
+            g.call(Service::KernelMutexAttrGetType, &[DATA, DATA + 16])?,
+            0
+        );
+        assert_eq!(g.read(DATA + 16, 4), 2u32.to_le_bytes());
+        let invalid = Errno::EINVAL.status().unwrap() as i64;
+        assert_eq!(
+            g.call(Service::KernelMutexAttrSetType, &[DATA, u64::MAX])?,
+            invalid
+        );
+        assert_eq!(g.call(Service::KernelMutexAttrDestroy, &[DATA])?, 0);
+        assert_eq!(g.word(DATA), 0);
+        assert_eq!(g.call(Service::KernelMutexAttrDestroy, &[DATA])?, invalid);
+        g.participant.write(GuestVa(DATA), &first.to_le_bytes())?;
+        assert_eq!(
+            g.call(Service::KernelMutexAttrGetType, &[DATA, DATA + 16])?,
+            invalid
+        );
+        assert_eq!(g.call(Service::KernelMutexAttrInit, &[0])?, invalid);
+        assert_eq!(
+            g.call(Service::KernelMutexAttrInit, &[HOLE])?,
+            Errno::EFAULT.status().unwrap() as i64
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn pthread_mutex_recursive_lifetime_and_static_initialization() {
+    let mut d = Driver::new(false);
+    d.solo(|g| -> Result<(), Error> {
+        let attr = DATA;
+        let mutex = DATA + 16;
+        assert_eq!(g.call(Service::KernelMutexAttrInit, &[attr])?, 0);
+        assert_eq!(g.call(Service::KernelMutexAttrSetType, &[attr, 2])?, 0);
+        assert_eq!(g.call(Service::KernelMutexInit, &[mutex, attr, 0])?, 0);
+        assert_eq!(g.call(Service::KernelMutexAttrDestroy, &[attr])?, 0);
+        assert_eq!(g.call(Service::KernelMutexLock, &[mutex])?, 0);
+        assert_eq!(g.call(Service::KernelMutexLock, &[mutex])?, 0);
+        assert_eq!(
+            g.call(Service::KernelMutexDestroy, &[mutex])?,
+            Errno::EBUSY.status().unwrap() as i64
+        );
+        assert_eq!(g.call(Service::KernelMutexUnlock, &[mutex])?, 0);
+        assert_eq!(
+            g.call(Service::KernelMutexDestroy, &[mutex])?,
+            Errno::EBUSY.status().unwrap() as i64
+        );
+        assert_eq!(g.call(Service::KernelMutexUnlock, &[mutex])?, 0);
+        assert_eq!(g.call(Service::KernelMutexDestroy, &[mutex])?, 0);
+        assert_eq!(g.word(mutex), 2);
+        assert_eq!(
+            g.call(Service::KernelMutexLock, &[mutex])?,
+            Errno::EINVAL.status().unwrap() as i64
+        );
+        g.fill(mutex, 8, 0);
+        assert_eq!(
+            g.call(Service::KernelMutexUnlock, &[mutex])?,
+            Errno::EPERM.status().unwrap() as i64
+        );
+        assert_eq!(g.word(mutex), 0);
+        g.participant.write(GuestVa(mutex), &1u64.to_le_bytes())?;
+        assert_eq!(
+            g.call(Service::KernelMutexUnlock, &[mutex])?,
+            Errno::EPERM.status().unwrap() as i64
+        );
+        assert_eq!(g.word(mutex), 1);
+        g.fill(mutex, 8, 0);
+
+        assert_eq!(
+            g.call(Service::KernelMutexUnlock, &[ROM])?,
+            Errno::EPERM.status().unwrap() as i64
+        );
+
+        assert_eq!(g.call(Service::KernelMutexLock, &[mutex])?, 0);
+        assert_eq!(
+            g.call(Service::KernelMutexLock, &[mutex])?,
+            Errno::EDEADLK.status().unwrap() as i64
+        );
+        assert_eq!(
+            g.call(Service::KernelMutexTrylock, &[mutex])?,
+            Errno::EBUSY.status().unwrap() as i64
+        );
+        assert_eq!(g.call(Service::KernelMutexUnlock, &[mutex])?, 0);
+        assert_eq!(g.call(Service::KernelMutexDestroy, &[mutex])?, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn pthread_mutex_map_is_bounded_even_when_authored_api_closes_backing_handles() {
+    let mut d = Driver::new(false);
+    d.solo(|g| -> Result<(), Error> {
+        // This driver attaches exactly one thread before the first mutex.
+        for raw in 2..1026 {
+            assert_eq!(g.call(Service::KernelMutexInit, &[DATA, 0, 0])?, 0);
+            assert_eq!(g.call(Service::MutexClose, &[raw])?, 0);
+        }
+        g.fill(DATA, 8, 0x5a);
+        assert_eq!(
+            g.call(Service::KernelMutexInit, &[DATA, 0, 0])?,
+            Errno::ENOMEM.status().unwrap() as i64
+        );
+        assert_eq!(g.read(DATA, 8), [0x5a; 8]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn process_parameter_getter_rejects_replaced_and_foreign_storage() {
+    for foreign in [false, true] {
+        let canonical = memory(0, Backend::Model);
+        let range = ByteRange::new(GuestVa(DATA), 24).unwrap();
+        let bound = if foreign {
+            memory(0, Backend::Model)
+        } else {
+            canonical.clone()
+        };
+        let mapping = bound.resolve(range).unwrap();
+        if !foreign {
+            canonical.unmap(mapping).unwrap();
+            let replacement = canonical.allocate(mapping.range().len() as usize).unwrap();
+            canonical
+                .map(mapping.range(), replacement, 0, Protection::ReadWrite)
+                .unwrap();
+        }
+        let mut d = Driver::over(canonical, false, ReadLimits::DEFAULT, Limits::DEFAULT);
+        d.dispatcher.process_parameters = Some((bound, mapping, range));
+        let guest = d.guests(1).pop().unwrap();
+        let worker = d.spawn(guest, |g| g.call(Service::ProcessParameters, &[]));
+        assert_eq!(d.run(1), Err(Error::StaleCapability));
+        assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+    }
+}
+
+#[test]
+fn process_parameter_getter_answers_the_bound_envelope_address() {
+    let memory = memory(0, Backend::Model);
+    let range = ByteRange::new(GuestVa(ROM + 0x100), 64).unwrap();
+    let mapping = memory.resolve(range).unwrap();
+    let mut d = Driver::over(memory.clone(), false, ReadLimits::DEFAULT, Limits::DEFAULT);
+    d.dispatcher.process_parameters = Some((memory, mapping, range));
+    assert_eq!(d.dispatcher.process_parameters(), Some(range.start()));
+    let start = range.start().0 as i64;
+    d.solo(move |g| {
+        // Arguments are not read; the same address answers every call.
+        assert_eq!(
+            g.call(Service::ProcessParameters, &[7, 8, 9]).unwrap(),
+            start
+        );
+        assert_eq!(g.call(Service::ProcessParameters, &[]).unwrap(), start);
+    });
+}
+
+#[test]
+fn process_parameter_getter_stops_without_an_envelope() {
+    let mut d = Driver::new(false);
+    let guest = d.guests(1).pop().unwrap();
+    let worker = d.spawn(guest, |g| g.call(Service::ProcessParameters, &[]));
+    assert_eq!(d.run(1), Err(Error::UnsupportedProfile));
+    assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+}
+
+#[test]
+fn application_heap_registration_retains_live_guest_table_and_clears() {
+    let mut d = Driver::new(false);
+    d.solo(|g| {
+        g.fill(DATA, 80, 0x5a);
+        assert_eq!(g.call(Service::ApplicationHeapSet, &[DATA]).unwrap(), 0);
+        g.fill(DATA, 8, 0x6b); // Registration keeps the guest table, not a snapshot.
+    });
+    assert_eq!(d.dispatcher.application_heap_api(), Some(GuestVa(DATA)));
+    d.solo(|g| {
+        assert_eq!(g.call(Service::ApplicationHeapSet, &[ROM]).unwrap(), 0);
+    });
+    assert_eq!(d.dispatcher.application_heap_api(), Some(GuestVa(ROM)));
+    d.solo(|g| {
+        assert_eq!(g.call(Service::ApplicationHeapSet, &[0]).unwrap(), 0);
+    });
+    assert_eq!(d.dispatcher.application_heap_api(), None);
+}
+
+#[test]
+fn application_heap_registration_refuses_a_truncated_table() {
+    let mut d = Driver::new(false);
+    d.solo(|g| {
+        g.call(Service::ApplicationHeapSet, &[DATA]).unwrap();
+    });
+    let done = d.finished.load(Ordering::SeqCst) + 1;
+    let guest = d.guests(1).pop().unwrap();
+    let worker = d.spawn(guest, |g| {
+        g.call(Service::ApplicationHeapSet, &[ROM + 4096 - 72])
+    });
+    assert!(matches!(d.run(done), Err(Error::Memory(_))));
+    assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+    assert_eq!(d.dispatcher.application_heap_api(), Some(GuestVa(DATA)));
+}
+
+#[test]
+fn pthread_posix_and_kernel_mutex_calls_share_state_but_not_error_conventions() {
+    let mut d = Driver::new(false);
+    d.solo(|g| {
+        g.fill(ERRNO, 4, 0x5a);
+        assert_eq!(g.call(Service::PosixMutexUnlock, &[DATA]).unwrap(), 1);
+        assert_eq!(g.call(Service::PosixMutexLock, &[DATA]).unwrap(), 0);
+        assert_eq!(g.call(Service::PosixMutexLock, &[DATA]).unwrap(), 11); // EDEADLK
+        assert_eq!(g.call(Service::KernelMutexUnlock, &[DATA]).unwrap(), 0);
+        assert_eq!(g.call(Service::KernelMutexLock, &[DATA]).unwrap(), 0);
+        assert_eq!(g.call(Service::PosixMutexUnlock, &[DATA]).unwrap(), 0);
+        assert_eq!(g.call(Service::PosixMutexLock, &[HOLE]).unwrap(), 14);
+        assert_eq!(g.read(ERRNO, 4), [0x5a; 4]);
+    });
+}
+
+#[test]
+fn pthread_posix_blocked_completion_returns_positive_errno_without_errno_write() {
+    let mut d = Driver::new(false);
+    let mut guests = d.guests(2);
+    let waiter = guests.pop().unwrap();
+    let owner = guests.pop().unwrap();
+    let owner_id = owner.thread;
+    let locked = Arc::new(AtomicBool::new(false));
+    let ready = locked.clone();
+    let first = d.spawn(owner, move |g| {
+        let result = g.call(Service::PosixMutexLock, &[DATA]);
+        locked.store(true, Ordering::SeqCst);
+        result
+    });
+    let second = d.spawn(waiter, move |g| {
+        while !ready.load(Ordering::SeqCst) {
+            g.participant.safepoint().unwrap();
+            thread::yield_now();
+        }
+        let errno = g.errno;
+        g.fill(errno, 4, 0x5a);
+        let result = g.call(Service::PosixMutexLock, &[DATA]);
+        (result, g.read(errno, 4))
+    });
+    d.run_until_waiting(1);
+    assert_eq!(first.join().unwrap(), Ok(0));
+    d.dispatcher.exited(owner_id.raw(), Ok(0)).unwrap();
+    d.run(2).unwrap();
+    assert_eq!(second.join().unwrap(), (Ok(95), vec![0x5a; 4]));
+}
+
+#[test]
+fn pthread_cond_broadcast_checks_slots_and_preserves_errno() {
+    let mut d = Driver::new(false);
+    d.solo(|g| {
+        g.fill(ERRNO, 4, 0x5a);
+        assert_eq!(g.call(Service::PosixCondBroadcast, &[DATA]).unwrap(), 0);
+        let id = g.read(DATA, 8);
+        assert_ne!(id, [0; 8]);
+        assert_eq!(g.call(Service::PosixCondBroadcast, &[DATA]).unwrap(), 0);
+        assert_eq!(g.read(DATA, 8), id);
+        assert_eq!(g.call(Service::PosixCondBroadcast, &[0]).unwrap(), 22);
+        assert_eq!(g.call(Service::PosixCondBroadcast, &[HOLE]).unwrap(), 14);
+        assert_eq!(g.call(Service::PosixCondBroadcast, &[ROM]).unwrap(), 14);
+        g.fill(DATA, 8, 0xff);
+        assert_eq!(g.call(Service::PosixCondBroadcast, &[DATA]).unwrap(), 22);
+        assert_eq!(g.read(ERRNO, 4), [0x5a; 4]);
+    });
+}
+#[test]
+fn pthread_cond_broadcast_caps_static_initialization() {
+    let mut d = Driver::new(false);
+    d.solo(|g| {
+        for _ in 0..1024 {
+            g.fill(DATA, 8, 0);
+            assert_eq!(g.call(Service::PosixCondBroadcast, &[DATA]).unwrap(), 0);
+        }
+        g.fill(DATA, 8, 0);
+        assert_eq!(g.call(Service::PosixCondBroadcast, &[DATA]).unwrap(), 12);
+        assert_eq!(g.read(DATA, 8), [0; 8]);
+    });
+}
+
+#[path = "dispatch_semaphore_tests.rs"]
+mod semaphore_tests;
+
+#[path = "dispatch_rwlock_tests.rs"]
+mod rwlock_tests;

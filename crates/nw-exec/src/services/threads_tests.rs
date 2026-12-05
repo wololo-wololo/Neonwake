@@ -172,6 +172,35 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-123",
     b"nid-svc-124",
     b"nid-svc-125",
+    b"nid-svc-126",
+    b"nid-svc-127",
+    b"nid-svc-128",
+    b"nid-svc-129",
+    b"nid-svc-130",
+    b"nid-svc-131",
+    b"nid-svc-132",
+    b"nid-svc-133",
+    b"nid-svc-134",
+    b"nid-svc-135",
+    b"nid-svc-136",
+    b"nid-svc-137",
+    b"nid-svc-138",
+    b"nid-svc-139",
+    b"nid-svc-140",
+    b"nid-svc-141",
+    b"nid-svc-142",
+    b"nid-svc-143",
+    b"nid-svc-144",
+    b"nid-svc-145",
+    b"nid-svc-146",
+    b"nid-svc-147",
+    b"nid-svc-148",
+    b"nid-svc-149",
+    b"nid-svc-150",
+    b"nid-svc-151",
+    b"nid-svc-152",
+    b"nid-svc-153",
+    b"nid-svc-154",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -1800,6 +1829,7 @@ fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_tok
     .unwrap();
     let slot = old.id();
     let old_tls = old.tls_resolver(&owner).unwrap();
+    assert_eq!(old_tls.stack(), Ok(old.stack()));
     let old_handle = threads
         .attach(&mut waits, slot, old.errno(), false, false)
         .unwrap();
@@ -1809,6 +1839,10 @@ fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_tok
     let expected = old.tp().0 - 16 + 15;
     assert_eq!(threads.tls_address(slot, 1, 15), Ok(expected));
     drop(old);
+    assert_eq!(
+        old_tls.stack(),
+        Err(Error::Tls(crate::tls::Error::StaleThread))
+    );
     assert_eq!(
         threads.tls_address(slot, 1, 15),
         Err(Error::Tls(crate::tls::Error::StaleThread))
@@ -1827,6 +1861,19 @@ fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_tok
     threads
         .bind_tls(slot, new.tls_resolver(&owner).unwrap())
         .unwrap();
+    assert_eq!(
+        old_tls.stack(),
+        Err(Error::Tls(crate::tls::Error::StaleThread))
+    );
+    assert_eq!(threads.snapshot(old_handle.raw()), Ok(Err(Errno::ESRCH)));
+    assert_eq!(
+        threads.snapshot(new_handle.raw()),
+        Ok(Ok(Snapshot {
+            stack: new.stack(),
+            detached: true
+        }))
+    );
+
     threads
         .exited(&mut waits, old_handle.raw(), Err(Error::Cancelled))
         .unwrap();

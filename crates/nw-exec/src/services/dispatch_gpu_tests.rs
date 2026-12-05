@@ -2100,3 +2100,7 @@ fn accepted_prefix_flip_notifies_even_when_a_later_flip_is_refused() {
         s.finish();
     });
 }
+
+#[cfg(feature = "gpu")]
+#[path = "dispatch_gpu_capture_tests.rs"]
+mod capture_tests;

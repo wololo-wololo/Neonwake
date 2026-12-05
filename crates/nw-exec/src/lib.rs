@@ -52,6 +52,8 @@ pub enum Error {
     Limit,
     Range,
     UnsupportedInstruction,
+    /// Guest unsigned division by zero or a quotient outside its destination width.
+    DivideError,
     /// Refused control flow that no safepoint poll would bound.
     Unpolled(Unpolled),
     Stack,
@@ -138,6 +140,7 @@ impl Error {
             Self::Limit => "execution-limit",
             Self::Range => "execution-range",
             Self::UnsupportedInstruction => "unsupported-instruction",
+            Self::DivideError => "guest-divide-error",
             Self::Unpolled(Unpolled::CounterBranch) => "unpolled-counter-branch",
             Self::Unpolled(Unpolled::Indirect) => "unpolled-indirect-transfer",
             Self::Unpolled(Unpolled::Call) => "unpolled-call",

@@ -4,8 +4,9 @@ use super::record::{
     POOL_CLEANUP, Record, STORAGE_CLEANUP, Stage, identity_ok, label_ok,
 };
 use super::{
-    BUDGET_DEFAULT_MAX, GUARD_BYTES, HEADROOM, POOL_BASE, POOL_RESERVED, POOL_SLOTS, PROGRAM,
-    QUIESCENCE, RUN_TIMEOUT, STACK_BYTES, STOP_BASE, WORKER_MEMORY,
+    BUDGET_DEFAULT_MAX, GUARD_BYTES, HEADROOM, OBJECT_BASE, POOL_BASE, POOL_RESERVED, POOL_SLOTS,
+    PROGRAM, QUIESCENCE, RUN_TIMEOUT, RUNTIME_BASE, STACK_BYTES, STOP_BASE, VM_BASE,
+    VM_DIRECT_BYTES, VM_FLEXIBLE_BYTES, VM_RESERVED, WORKER_MEMORY,
 };
 use crate::startup::windows::{
     MAX_MODULES, PROVIDERS, Reason, SERVICE_BASE, plan_inputs, providers, read_inputs,
@@ -16,19 +17,21 @@ use nw_exec::{
     linking::{StaticTls, TlsProfile},
     machine::Phase,
     services::{
-        InitializedEntry, ReadLimits, Registry, RunLimits, StartupError, StartupFailure,
-        catalog::Catalog, waits,
+        InitializedEntry, ReadLimits, Registry, RunLimits, Service, StartupError, StartupFailure,
+        catalog::Catalog,
+        vm::{Vm, VmConfig},
+        waits,
     },
     startup::{self, AdmissionError, CleanupError, Profile, SessionError, StartupOwner},
     tls::{ArgBlock, EntryRequest, PoolConfig, TlsCaps, TlsLayout},
 };
-use nw_kernel::{GuestClock, Kernel};
+use nw_kernel::Kernel;
 use nw_loader::container::{
     linkage::{DeclarationKind, LinkageReport, Outcome},
     sparse::{SparseProcessPlan, linked::services::Layout},
 };
 use nw_memory::{ByteRange, GuestVa};
-use std::{ffi::OsString, io::Write, num::NonZeroU64, process::ExitCode, time::Instant};
+use std::{ffi::OsString, io::Write, process::ExitCode, time::Instant};
 
 pub(crate) fn worker(args: &[OsString]) -> ExitCode {
     if nw_host::worker::require_current_worker_limits(WORKER_MEMORY).is_err() {
@@ -53,19 +56,52 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
             .parse()
             .ok()
             .filter(|b| (1..=BUDGET_DEFAULT_MAX).contains(b))?;
+        let (gpu, rest) = match rest {
+            [flag, value, rest @ ..]
+                if flag == super::gpu_profile::FLAG || flag == super::gpu_profile::PRESENT_FLAG =>
+            {
+                (
+                    super::gpu_profile::parse_flag(flag.to_str()?, value.to_str()?)?,
+                    rest,
+                )
+            }
+            rest => ([0; 14], rest),
+        };
+        let (system_modules, rest) = match rest {
+            [flag, path, rest @ ..] if flag == super::SYSTEM_MODULES => (Some(path), rest),
+            rest => (None, rest),
+        };
         let (manifest, inputs) = match rest {
             [flag, manifest, inputs @ ..] if flag == PROVIDERS => (Some(manifest), inputs),
             inputs => (None, inputs),
         };
-        (1..=MAX_MODULES)
-            .contains(&inputs.len())
-            .then_some((main, delegate, budget, manifest, inputs))
+        (1..=MAX_MODULES).contains(&inputs.len()).then_some((
+            main,
+            delegate,
+            budget,
+            manifest,
+            inputs,
+            gpu,
+            system_modules,
+        ))
     })();
-    let Some((main, delegate, budget, manifest, inputs)) = parsed else {
+    let Some((main, delegate, budget, manifest, inputs, gpu, system_modules)) = parsed else {
         return ExitCode::from(2);
     };
     let mut record = Record::new(inputs.len(), manifest.is_some(), main, delegate, budget);
-    execute(main, delegate, budget, manifest, inputs, &mut record);
+    record.gpu = gpu;
+    if system_modules.is_some() {
+        record.options |= super::SYSTEM_MODULES_BIT;
+    }
+    execute(
+        main,
+        delegate,
+        budget,
+        manifest,
+        system_modules,
+        inputs,
+        &mut record,
+    );
     match std::io::stdout().write_all(&record.encode()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(1),
@@ -219,13 +255,14 @@ fn execute(
     delegate: bool,
     budget: u64,
     manifest: Option<&OsString>,
+    system_modules: Option<&OsString>,
     inputs: &[OsString],
     record: &mut Record,
 ) {
     record.stage = Stage::Providers;
     // An empty catalog when no manifest is supplied: nothing is covered.
     let catalog = match manifest {
-        Some(path) => providers(path.as_os_str(), None, &mut false),
+        Some(path) => providers(path.as_os_str(), Some(&OsString::from(PROGRAM)), &mut false),
         None => Registry::new(&[])
             .ok()
             .and_then(|r| Catalog::new(r, &[], &[], &[], &[], 1 << 20).ok())
@@ -250,7 +287,21 @@ fn execute(
     let layout = match ByteRange::new(GuestVa(POOL_BASE), POOL_RESERVED)
         .ok()
         .and_then(|pool| {
-            Layout::with_deferred_stops(GuestVa(SERVICE_BASE), &[pool], GuestVa(STOP_BASE)).ok()
+            Layout::with_deferred_stops(
+                GuestVa(SERVICE_BASE),
+                &[
+                    pool,
+                    ByteRange::new(GuestVa(VM_BASE), VM_RESERVED).ok()?,
+                    ByteRange::new(
+                        GuestVa(RUNTIME_BASE),
+                        nw_loader::container::sparse::LAYOUT_PAGE,
+                    )
+                    .ok()?,
+                ],
+                GuestVa(STOP_BASE),
+            )
+            .and_then(|layout| layout.with_objects(GuestVa(OBJECT_BASE)))
+            .ok()
         }) {
         Some(layout) => layout,
         None => return record.refuse(Stage::Link, "services-refused"),
@@ -298,7 +349,15 @@ fn execute(
     record.counts[11] = accounting.code_bytes;
     record.counts[12] = accounting.stack_bytes;
     record.counts[13] = accounting.tls_bytes;
-    let outcome = run_owned(&mut owner, main, delegate, budget, &needed, record);
+    let outcome = run_owned(
+        &mut owner,
+        main,
+        delegate,
+        budget,
+        &needed,
+        system_modules,
+        record,
+    );
     let cleanup = owner.close().err();
     record_cleanup(record, cleanup);
     if let Err((stage, code)) = outcome {
@@ -314,6 +373,7 @@ fn run_owned(
     delegate: bool,
     budget: u64,
     needed: &[Vec<usize>],
+    system_modules: Option<&OsString>,
     record: &mut Record,
 ) -> Result<(), (Stage, String)> {
     // By default every shared module with a nonempty preinit array hands it
@@ -357,14 +417,39 @@ fn run_owned(
     let (module, offset) = locate(owner.image().plan(), first);
     record.private[0] = module;
     record.private[1] = offset;
+    if owner.services().contains(&Service::HeapTraceInfo) {
+        owner
+            .prepare_heap_trace(GuestVa(RUNTIME_BASE))
+            .map_err(|e| (Stage::Dispatcher, e.code().to_owned()))?;
+    }
+    let vm = Vm::new(
+        owner.memory().clone(),
+        VmConfig {
+            direct_size: VM_DIRECT_BYTES,
+            flexible_size: VM_FLEXIBLE_BYTES,
+            arena: GuestVa(VM_BASE),
+            arena_len: VM_RESERVED,
+        },
+    )
+    .map_err(|error| (Stage::Dispatcher, ExecError::from(error).code().to_owned()))?;
+    let table = system_modules
+        .map(|path| {
+            let bytes = crate::startup::windows::read_manifest(path.as_os_str())
+                .map_err(|e| (Stage::Dispatcher, reason_code(e).to_owned()))?;
+            nw_exec::services::manifest::parse_system_modules(
+                bytes.leak(),
+                owner.image().service_resolver(),
+            )
+            .map_err(|e| (Stage::Dispatcher, e.code().to_owned()))
+        })
+        .transpose()?;
     let kernel = Kernel::new(false);
-    let dispatcher = owner
+    let clock = super::host_services::clock(kernel.services())
+        .map_err(|code| (Stage::Dispatcher, code.to_owned()))?;
+    let mut dispatcher = owner
         .dispatcher(
             kernel.services(),
-            GuestClock::new(
-                kernel.services(),
-                NonZeroU64::new(1_000_000_000).expect("nonzero"),
-            ),
+            clock,
             waits::Limits::DEFAULT,
             ReadLimits {
                 sync_max: 0,
@@ -381,8 +466,19 @@ fn run_owned(
                     SessionError::Dispatch(e) => e.code().to_owned(),
                 },
             )
-        })?;
-    let argv: [&[u8]; 1] = [PROGRAM];
+        })?
+        .with_memory(vm);
+    if let Some(table) = table {
+        dispatcher
+            .attach_system_modules(owner.image().service_resolver(), table)
+            .map_err(|e| (Stage::Dispatcher, e.code().to_owned()))?;
+    }
+    dispatcher
+        .install_entropy(Box::new(super::host_services::HostEntropy))
+        .map_err(|error| (Stage::Dispatcher, error.code().to_owned()))?;
+    let capture = super::gpu_profile::install(&mut dispatcher, owner.memory(), &mut record.gpu)
+        .map_err(|code| (Stage::Dispatcher, code.to_owned()))?;
+    let argv: [&[u8]; 1] = [PROGRAM.as_bytes()];
     let entry = EntryRequest::freebsd_amd64_process(
         owner.entry(),
         ArgBlock {
@@ -407,6 +503,7 @@ fn run_owned(
             quiescence_timeout: QUIESCENCE,
         },
     );
+    capture.record(&mut record.gpu);
     record.counts[15] = started.elapsed().as_millis() as u64;
     let initialized = matches!(lifecycle.state(), State::Initialized);
     record.counts[7] = completed_calls(&lifecycle) as u64;
@@ -481,7 +578,7 @@ fn classify(
                 }
                 cause => cause.to_string(),
             };
-            let execution = failure.execution.map(|g| g.failure);
+            let execution = failure.execution.as_ref().map(|g| &g.failure);
             // Setup, the first safepoint and a zero-budget entry can fail
             // before a fetch. A retired instruction or the immediate
             // fetch/decode/instruction phase supplies guest evidence.
@@ -497,6 +594,7 @@ fn classify(
                     .map(|f| f.steps),
             );
             if let Some(f) = execution {
+                record.import_call = f.import_call.as_deref().copied();
                 record.phase = phase_label(f.phase).into();
                 record.counts[8] = f.steps;
                 record.counts[9] = f.budget_used;

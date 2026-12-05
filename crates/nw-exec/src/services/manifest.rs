@@ -6,6 +6,9 @@
 //! A caller that reads a manifest at run time leaks exactly one bounded buffer
 //! (at most `MAX_MANIFEST_BYTES`) for the process lifetime: the catalog and its
 //! linked image keep borrowing those bytes until the process exits.
+mod system;
+pub use system::{SystemManifestError, parse_system_modules};
+
 use super::{
     MAX_NAME, MAX_PROVIDERS, ProviderKey, Registry, RegistryError, Service,
     catalog::{Catalog, Coverage, DataObject, ElfCoverage, GuestNeeded, ObjectValues},
@@ -33,6 +36,8 @@ pub enum Refusal {
     Name,
     /// A version that is not `0x` followed by one to four hex digits.
     Version,
+    /// A module identifier that is not `0x` followed by one to eight hex digits.
+    Identifier,
     /// A NID that is not 11 identity-alphabet bytes.
     Nid,
     /// The same key, coverage, SONAME or association as an earlier line.

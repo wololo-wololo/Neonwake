@@ -669,3 +669,76 @@ fn a_map_while_another_owner_pins_the_table_stops_cleanly_with_busy() {
 
 #[path = "memory_acceptance.rs"]
 mod acceptance;
+
+#[test]
+fn auxiliary_protection_metadata_roundtrips_without_granting_cpu_access() {
+    for (prot, reported) in [
+        (0x40, 0x40),
+        (0x80, 0xc0),
+        (0xc0, 0xc0),
+        (0x82, 0xc3),
+        (0xf2, 0xf3),
+        (0xf3, 0xf3),
+    ] {
+        let s = Setup::new(false, 1, SERVICES.len(), &[0; 0x300], |base, data, _| {
+            let arena = base + ARENA_OFFSET;
+            let mut c = Code::default();
+            c.begin();
+            c.service(
+                Service::DirectAllocate,
+                &[0, DIRECT, VM_PAGE, VM_PAGE, 3, data],
+                data + 0x100,
+            );
+            c.service(
+                Service::DirectMap,
+                &[data + 8, VM_PAGE, prot, 0, 0, 0],
+                data + 0x108,
+            );
+            c.service(
+                Service::VirtualQuery,
+                &[arena, 0, data + 0x180, QUERY_INFO_LEN],
+                data + 0x110,
+            );
+            if prot & 2 != 0 {
+                c.store(arena, 0x1234);
+                c.copy(arena, data + 0x120);
+            }
+            c.service(
+                Service::MemoryProtect,
+                &[arena, VM_PAGE, 0x80],
+                data + 0x118,
+            );
+            c.service(
+                Service::VirtualQuery,
+                &[arena, 0, data + 0x200, QUERY_INFO_LEN],
+                data + 0x128,
+            );
+            c.imm(0, 0x77);
+            c.end();
+            c
+        });
+        assert_eq!(s.memory_session(s.vm()), Ok(0x77));
+        for at in [0x100, 0x108, 0x110, 0x118, 0x128] {
+            assert_eq!(s.word(at), 0);
+        }
+        let mut bytes = [0; 4];
+        s.read(0x180 + 24, &mut bytes);
+        assert_eq!(u32::from_le_bytes(bytes), reported);
+        s.read(0x200 + 24, &mut bytes);
+        assert_eq!(u32::from_le_bytes(bytes), 0xc0);
+        if prot & 2 != 0 {
+            assert_eq!(s.word(0x120), 0x1234);
+        }
+        assert!(
+            s.memory
+                .read_exact(GuestVa(s.base + ARENA_OFFSET), &mut bytes)
+                .is_err()
+        );
+        assert!(
+            s.memory
+                .write_exact(GuestVa(s.base + ARENA_OFFSET), &bytes)
+                .is_err()
+        );
+        s.done(None);
+    }
+}
