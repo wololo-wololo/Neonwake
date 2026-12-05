@@ -19,6 +19,8 @@ mod atomic_pair;
 mod bit_count;
 #[path = "machine/division.rs"]
 mod division;
+#[path = "machine/mulx.rs"]
+mod mulx;
 #[path = "machine/popcnt.rs"]
 mod popcnt;
 #[path = "machine/report.rs"]
