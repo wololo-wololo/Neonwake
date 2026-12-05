@@ -63,9 +63,11 @@ const _: () = assert!(
 );
 /// Persistent runtime state, outside the pool and all module slots.
 const RUNTIME_BASE: u64 = 0x5000_0000;
-/// Explicit virtual-memory arena; linking rejects any image overlap.
+/// Sparse virtual-memory arena above the diagnostic image slots, ending at
+/// the low canonical user-address ceiling. Linking rejects image overlap;
+/// reserving addresses allocates no backing and does not raise physical caps.
 const VM_BASE: u64 = 64 << 30;
-const VM_RESERVED: u64 = 64 << 30;
+const VM_RESERVED: u64 = (1 << 47) - VM_BASE;
 /// Diagnostic physical budgets, not a claim about retail hardware capacity.
 const VM_DIRECT_BYTES: u64 = 6 << 30;
 const VM_FLEXIBLE_BYTES: u64 = 64 << 20;
