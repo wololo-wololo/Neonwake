@@ -96,9 +96,10 @@ pub(super) fn decode(i: &Instruction) -> Result<Option<Operation>, Error> {
         | Code::VEX_Vmovq_xmm_xmmm64
         | Code::VEX_Vmovq_xmmm64_xmm
         | Code::VEX_Vpextrq_rm64_xmm_imm8 => Operation::ExtractLane,
-        Code::VEX_Vpbroadcastq_xmm_xmmm64 | Code::VEX_Vpbroadcastq_ymm_xmmm64 => {
-            Operation::BroadcastQword
-        }
+        Code::VEX_Vpbroadcastq_xmm_xmmm64
+        | Code::VEX_Vpbroadcastq_ymm_xmmm64
+        | Code::VEX_Vbroadcastsd_ymm_m64
+        | Code::VEX_Vbroadcastsd_ymm_xmm => Operation::BroadcastQword,
         Code::VEX_Vpbroadcastb_xmm_xmmm8 | Code::VEX_Vpbroadcastb_ymm_xmmm8 => {
             Operation::BroadcastByte
         }
