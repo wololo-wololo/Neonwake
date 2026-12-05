@@ -28,8 +28,10 @@ pub struct Failure {
     /// can be an import token or return sentinel, not an instruction address.
     /// Keep real-input coordinates private; this is never a host code pointer.
     pub pc: GuestVa,
-    /// Successfully completed interpreter instructions in this call. The
-    /// failing instruction and service/return transitions do not increment it.
+    /// Confirmed completed source instructions in this call. Native blocks
+    /// count only after their exact completion trap: on NativeFault this is a
+    /// lower bound that excludes the incomplete block's preceding instructions.
+    /// Failing instructions and service/return transitions do not increment it.
     pub steps: u64,
     /// Iterations charged from this call's instruction/transition budget,
     /// including the failing iteration, or zero when admission failed.

@@ -100,8 +100,14 @@ impl Machine {
         complete_thread: bool,
     ) -> Result<Outcome, Failure> {
         let mut trace = report::Trace::start(entry.pc);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let mut native = None;
         let result = (|| -> Result<Outcome, Error> {
             p.check_memory(&self.memory)?;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if complete_thread && let Some(config) = &self.native {
+                native = Some(native_run::Runner::new(config)?);
+            }
             let mut r = Registers {
                 rip: entry.pc.0,
                 fs: entry.tp.0,
@@ -113,7 +119,9 @@ impl Machine {
             let mut frames = Vec::<Continuation>::with_capacity(MAX_CALLBACK_DEPTH as usize);
             let mut reply: Option<(Reply, Origin)> = None;
             let mut steps = 0;
-            for budget_used in 1..=budget {
+            let mut budget_used = 0;
+            while budget_used < budget {
+                budget_used += 1;
                 trace.budget_used = budget_used;
                 trace.pc = GuestVa(r.rip);
                 trace.phase = Phase::Safepoint;
@@ -217,17 +225,36 @@ impl Machine {
                     reply = Some((p.call(request)?, Origin::Import));
                     continue;
                 }
-                self.step_reported(p, &mut r).map_err(|(phase, error)| {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let step = if let Some(native) = &mut native {
+                    native.step(self, p, &mut r, budget - budget_used + 1)
+                } else {
+                    self.step_reported(p, &mut r).map(|_| 1)
+                };
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                let step = self.step_reported(p, &mut r).map(|_| 1);
+                let completed = step.map_err(|(phase, error)| {
                     trace.phase = phase;
+                    if matches!(error, Error::NativeFault(_)) {
+                        trace.pc = GuestVa(r.rip);
+                    }
                     error
                 })?;
-                steps += 1;
+                budget_used += completed - 1;
+                trace.budget_used = budget_used;
+                steps += completed;
                 trace.steps = steps;
             }
             trace.pc = GuestVa(r.rip);
             trace.phase = Phase::Budget;
             Err(Error::Limit)
         })();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(native) = &mut native
+            && let Err(error) = native.close()
+        {
+            return Err(trace.failure(error));
+        }
         result.map_err(|error| trace.failure(error))
     }
 }

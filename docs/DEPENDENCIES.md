@@ -24,7 +24,7 @@ include the required licence notices in any binary release.
 | `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory, executable-memory, cache flush, worker fault, diagnostic worker supervisor and stack-guard entropy calls in `nw-host`, and the presentation check's window in `nw-vulkan`; Windows only, pinned with `=` |
 | `windows-link` | 0.2.1 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` and `windows-sys`, Windows only |
 | `libc` | 0.2.177 | MIT (offered as MIT OR Apache-2.0) | Memory calls in `nw-host`, Linux only, pinned with `=` |
-| `iced-x86` | 1.21.0 | MIT | x86-64 instruction decoding behind `nw-exec`'s private decoder adapter (#63), pinned with `=` |
+| `iced-x86` | 1.21.0 | MIT | x86-64 decoding in `nw-exec`, and admitted native block decoding/relocation in `nw-host`, pinned with `=` |
 | `lazy_static` | 1.5.1 | MIT (offered as MIT OR Apache-2.0) | Used by `iced-x86`'s `std` feature for its static decoder tables |
 
 Licences come from each crate's Cargo metadata, as shown by `cargo tree`. Their source
@@ -65,9 +65,10 @@ other crates' notices still need to be added before any binary release.
 
 `nw-exec` uses these through `nw-host` and has no direct OS bindings.
 
-`iced-x86` is used only with default features disabled and `std`, `decoder` and
-`instr_info` enabled: no encoder, block encoder, formatter or op-code tables, because no
-code-patching strategy is admitted yet. `std` enables its only normal dependency,
+`iced-x86` is used with default features disabled and `std`, `decoder`, `encoder`
+and `instr_info` enabled. The native block adapter uses the encoder to preserve
+RIP-relative operand addresses when relocating admitted instructions; no block
+encoder, formatter or op-code tables are enabled. `std` enables its only normal dependency,
 `lazy_static` (no features; the optional `spin` dependency stays off). Neither crate has
 a build script. The resolved tree is the same on Windows and Linux. iced-x86 declares Rust
 1.57 as its minimum; Neonwake builds it with the pinned 1.98.1. The crate contains internal

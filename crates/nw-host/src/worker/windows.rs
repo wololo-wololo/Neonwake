@@ -234,6 +234,12 @@ fn open_inheritable(name: &[u16], access: u32) -> io::Result<OwnedHandle> {
 /// Refuse an internal worker invocation whose immediate Job lacks the
 /// supervisor's process, kill-on-close and committed-memory limits.
 pub fn require_current_worker_limits(max_memory: usize) -> io::Result<()> {
+    require_limits(max_memory, 1)
+}
+pub fn require_current_native_broker_limits(max_memory: usize) -> io::Result<()> {
+    require_limits(max_memory, 5)
+}
+fn require_limits(max_memory: usize, processes: u32) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     // SAFETY: Null queries the caller's immediate Job. The sized, initialized
     // output remains writable for the call and no return-length output is needed.
@@ -253,7 +259,7 @@ pub fn require_current_worker_limits(max_memory: usize) -> io::Result<()> {
         | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
     if limits.BasicLimitInformation.LimitFlags & required != required
-        || limits.BasicLimitInformation.ActiveProcessLimit != 1
+        || limits.BasicLimitInformation.ActiveProcessLimit != processes
         || limits.ProcessMemoryLimit == 0
         || limits.ProcessMemoryLimit > max_memory
     {
@@ -265,7 +271,7 @@ pub fn require_current_worker_limits(max_memory: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn job(process_memory: Option<usize>) -> io::Result<OwnedHandle> {
+fn job(process_memory: Option<usize>, processes: u32) -> io::Result<OwnedHandle> {
     // SAFETY: Null arguments request the default security descriptor, a
     // noninheritable handle, and an unnamed job.
     let raw = unsafe { CreateJobObjectW(null(), null()) };
@@ -276,7 +282,7 @@ fn job(process_memory: Option<usize>) -> io::Result<OwnedHandle> {
     // the kernel. Nothing else wraps this handle.
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    limits.BasicLimitInformation.ActiveProcessLimit = processes;
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if let Some(bytes) = process_memory {
@@ -386,6 +392,32 @@ pub(super) fn spawn(
     arguments: &[&OsStr],
     process_memory: Option<usize>,
 ) -> Result<(Child, [OwnedHandle; 2]), LaunchError> {
+    spawn_mode(executable, arguments, process_memory, false, 1)
+}
+
+pub(super) fn spawn_broker(
+    executable: &Path,
+    arguments: &[&OsStr],
+    process_memory: Option<usize>,
+) -> Result<(Child, [OwnedHandle; 2]), LaunchError> {
+    spawn_mode(executable, arguments, process_memory, false, 5)
+}
+
+pub(super) fn spawn_debug(
+    executable: &Path,
+    arguments: &[&OsStr],
+    process_memory: usize,
+) -> Result<(Child, [OwnedHandle; 2]), LaunchError> {
+    spawn_mode(executable, arguments, Some(process_memory), true, 1)
+}
+
+fn spawn_mode(
+    executable: &Path,
+    arguments: &[&OsStr],
+    process_memory: Option<usize>,
+    debug: bool,
+    processes: u32,
+) -> Result<(Child, [OwnedHandle; 2]), LaunchError> {
     let at = |stage| move |error| LaunchError { stage, error };
     if !executable.is_absolute() {
         return Err(at(LaunchStage::Input)(invalid(
@@ -399,7 +431,7 @@ pub(super) fn spawn(
     let directory = wide(parent.as_os_str()).map_err(at(LaunchStage::Input))?;
     let mut command =
         command_line(executable.as_os_str(), arguments).map_err(at(LaunchStage::Input))?;
-    let job = job(process_memory).map_err(at(LaunchStage::Job))?;
+    let job = job(process_memory, processes).map_err(at(LaunchStage::Job))?;
     let (stdout, stdout_writer) = output_pipe().map_err(at(LaunchStage::Stdio))?;
     let (stderr, stderr_writer) = output_pipe().map_err(at(LaunchStage::Stdio))?;
     let stdin = open_inheritable(&[b'N' as u16, b'U' as u16, b'L' as u16, 0], GENERIC_READ)
@@ -434,7 +466,14 @@ pub(super) fn spawn(
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | if debug {
+                    windows_sys::Win32::System::Threading::DEBUG_ONLY_THIS_PROCESS
+                } else {
+                    0
+                },
             null(),
             directory.as_ptr(),
             (&raw const startup).cast(),

@@ -23,6 +23,8 @@ pub(super) enum Operation {
     ExtractLane,
     /// Repeat the low quadword into two or four destination lanes.
     BroadcastQword,
+    /// Repeat a 128-bit memory source into both YMM halves.
+    Broadcast128,
     /// Repeat the low byte into every destination byte.
     BroadcastByte,
     /// Four quadword selectors in imm8, over the old 256-bit source.
@@ -100,6 +102,7 @@ pub(super) fn decode(i: &Instruction) -> Result<Option<Operation>, Error> {
         | Code::VEX_Vpbroadcastq_ymm_xmmm64
         | Code::VEX_Vbroadcastsd_ymm_m64
         | Code::VEX_Vbroadcastsd_ymm_xmm => Operation::BroadcastQword,
+        Code::VEX_Vbroadcastf128_ymm_m128 => Operation::Broadcast128,
         Code::VEX_Vpbroadcastb_xmm_xmmm8 | Code::VEX_Vpbroadcastb_ymm_xmmm8 => {
             Operation::BroadcastByte
         }
@@ -297,6 +300,9 @@ pub(super) fn execute<P: MemoryPort>(
         for (i, destination) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             *destination = source.as_chunks::<8>().0[((select >> (i * 2)) & 3) as usize];
         }
+    }
+    if matches!(op, Operation::Broadcast128) {
+        bytes.copy_within(..16, 16);
     }
     if matches!(op, Operation::BroadcastByte) {
         let value = bytes[0];

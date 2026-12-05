@@ -87,7 +87,7 @@ licenses before adding them. Historical provenance is recorded in
 - [KytyPS5](https://github.com/KytyPS5/KytyPS5) (GPL-2.0-only, Copyright the KytyPS5
   contributors) and [Kyty](https://github.com/InoriRus/Kyty)
   ([MIT](LICENSES/Kyty-MIT.txt), Copyright (c) 2021 InoriRus), which it is based on:
-  historical implementation references. Parts of the shader compiler imported through
+  historical implementation references and references for the [native Rust startup design](docs/NATIVE_STARTUP.md). Parts of the shader compiler imported through
   RPS5E closely match KytyPS5.
 - [AnyPS5](https://github.com/boykopovar/AnyPS5) (GPL-2.0-only, Copyright the AnyPS5
   contributors): parts of the shader compiler imported through RPS5E closely match it.

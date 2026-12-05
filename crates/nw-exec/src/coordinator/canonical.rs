@@ -150,6 +150,22 @@ impl CheckedCanonicalPort {
 }
 
 impl MemoryPort for CheckedCanonicalPort {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn run_native_block(
+        &mut self,
+        identity: u64,
+        process: &mut nw_host::worker::native::BlockProcess,
+        block: &nw_host::native::block::Block,
+        registers: nw_host::worker::native::Registers,
+        timeout: std::time::Duration,
+    ) -> Result<nw_host::worker::native::Registers, Error> {
+        match &mut self.state {
+            State::Active(epoch) if epoch.identity() == identity => epoch
+                .run_native_block(process, block, registers, timeout)
+                .map_err(Into::into),
+            _ => Err(Error::StaleCapability),
+        }
+    }
     fn kind(&self) -> PortKind {
         if self.mode == AddressMode::ExactNative {
             PortKind::NativeCanonical

@@ -5,6 +5,12 @@ mod containment;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "native-guest")
+    {
+        nw_host::worker::native::rendezvous();
+    }
     if let Err(error) = worker() {
         eprintln!("{}", error.code());
         std::process::exit(1);

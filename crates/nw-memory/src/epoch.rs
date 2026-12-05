@@ -154,6 +154,60 @@ impl Memory {
 }
 
 impl CpuEpoch {
+    /// Run one verified native block while this epoch retains canonical CPU
+    /// ownership. No backing handle or native pointer escapes to the caller.
+    /// Remote mappings are NX; only the block owner's derived cache is RX.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn run_native_block(
+        &mut self,
+        process: &mut nw_host::worker::native::BlockProcess,
+        block: &nw_host::native::block::Block,
+        registers: nw_host::worker::native::Registers,
+        timeout: std::time::Duration,
+    ) -> Result<nw_host::worker::native::Registers, Error> {
+        if self.failed || self.memory.0.closing.load(Ordering::Acquire) {
+            return Err(Error::Shutdown);
+        }
+        let mut regions = Vec::with_capacity(1);
+        if let Some(access) = block
+            .access(&registers.gpr)
+            .map_err(|_| Error::InvalidOperation)?
+        {
+            let (entry, relative) =
+                self.resolve(GuestVa(access.address), access.len, access.write)?;
+            let Storage::Host(backing) = &entry.backing.storage else {
+                return Err(Error::InvalidOperation);
+            };
+            // Only the one validated operand's pages are exposed, and only for
+            // this block. Logical bounds above exclude OS page padding. This
+            // avoids retaining freed views across any coordinator park path.
+            let page = nw_host::page_size();
+            let address = usize::try_from(access.address).map_err(|_| Error::Overflow)?;
+            let offset = entry.offset.checked_add(relative).ok_or(Error::Overflow)?;
+            if offset % page != address % page {
+                return Err(Error::InvalidOperation);
+            }
+            let prefix = address % page;
+            regions.push(nw_host::native::Region {
+                address: address - prefix,
+                len: (prefix + access.len).next_multiple_of(page),
+                offset: offset - prefix,
+                backing: backing.clone(),
+                protection: if access.write {
+                    nw_host::Protection::ReadWrite
+                } else {
+                    nw_host::Protection::Read
+                },
+            });
+        }
+        match process.run(self.snapshot.version(), &regions, block, registers, timeout) {
+            Ok(registers) => Ok(registers),
+            Err(error) => {
+                self.fail();
+                Err(host(error))
+            }
+        }
+    }
     pub fn native_counts(&self) -> Option<nw_host::native::Counts> {
         self.native.as_ref().map(|s| s.counts())
     }

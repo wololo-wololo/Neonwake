@@ -89,6 +89,17 @@ impl QuiescedEpoch {
 /// irreversible copy/seal failure may close a checked provider and its Memory;
 /// native providers must instead retain any ownership whose quiescence is unproved.
 pub trait MemoryPort: Send {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn run_native_block(
+        &mut self,
+        _epoch: u64,
+        _process: &mut nw_host::worker::native::BlockProcess,
+        _block: &nw_host::native::block::Block,
+        _registers: nw_host::worker::native::Registers,
+        _timeout: Duration,
+    ) -> Result<nw_host::worker::native::Registers, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     fn kind(&self) -> PortKind;
     /// Proves that writes through this port target the pool's canonical Memory.
     /// Ports without this capability reject thread-pool starts before writing.
@@ -1688,6 +1699,34 @@ impl<P: MemoryPort> Participant<P> {
             return Err(Error::OutOfOrder);
         }
         Ok(state)
+    }
+
+    /// Serialize pinned-code copies with remote backing gates. Code remains
+    /// lease-owned; the coordinator lock only orders this bounded <=1920-byte
+    /// fetch against a native block that might read the same backing as data.
+    pub(crate) fn read_code(
+        &self,
+        lease: &CpuLease,
+        at: GuestVa,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let _admitted = self.admitted()?;
+        lease.read(at, out).map_err(Into::into)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn run_native_block(
+        &mut self,
+        process: &mut nw_host::worker::native::BlockProcess,
+        block: &nw_host::native::block::Block,
+        registers: nw_host::worker::native::Registers,
+        timeout: Duration,
+    ) -> Result<nw_host::worker::native::Registers, Error> {
+        let mut state = self.admitted()?;
+        let epoch = state.epoch;
+        state
+            .port
+            .run_native_block(epoch, process, block, registers, timeout)
     }
 
     /// Leaves the roster. The participant performs no further guest access.
