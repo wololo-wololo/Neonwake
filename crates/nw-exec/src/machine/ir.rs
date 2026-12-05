@@ -126,6 +126,7 @@ pub(super) enum Op {
     Imul,
     Div,
     LeadingZeros,
+    PopulationCount,
     StoreFence,
     BitTest,
     SignAccumulator(usize),
@@ -184,6 +185,14 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         M::Movzx => Op::Extend(false),
         M::Movsx | M::Movsxd => Op::Extend(true),
         M::Lea => Op::Lea,
+        M::Popcnt
+            if matches!(
+                i.code(),
+                Code::Popcnt_r16_rm16 | Code::Popcnt_r32_rm32 | Code::Popcnt_r64_rm64
+            ) =>
+        {
+            Op::PopulationCount
+        }
         M::Lzcnt
             if matches!(
                 i.code(),

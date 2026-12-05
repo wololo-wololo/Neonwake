@@ -179,6 +179,13 @@ pub(super) fn execute<P: MemoryPort>(
             let bit = read(b, p, r)? & (width as u64 * 8 - 1);
             next.flags = (r.flags & !CF) | ((value >> bit) & 1);
         }
+        Op::PopulationCount => {
+            let value = read(b, p, r)?;
+            write(a, p, &mut next, u64::from(value.count_ones()))?;
+            // POPCNT clears every arithmetic flag, except ZF for a zero source.
+            next.flags =
+                (r.flags & !(CF | PF | AF | ZF | SF | OF)) | if value == 0 { ZF } else { 0 };
+        }
         Op::LeadingZeros => {
             let value = read(b, p, r)?;
             let count = u64::from(value.leading_zeros()) - (64 - width as u64 * 8);
