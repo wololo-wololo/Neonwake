@@ -11,6 +11,8 @@
 
 use crate::{Error, tls::TcbGuard};
 mod canonical;
+mod cpus;
+pub use cpus::CpuTopology;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 mod transitions;
@@ -474,6 +476,7 @@ struct Inner<P> {
     id: u64,
     /// Set while a stop is requested; read without the lock by safepoint polls.
     stop: AtomicBool,
+    cpus: Option<Arc<cpus::Cpus>>,
     state: Mutex<State<P>>,
     driver: Generation,
     slots: [Generation; MAX_PARTICIPANTS],
@@ -759,7 +762,30 @@ impl<P: MemoryPort> Coordinator<P> {
     }
     /// Freezes the address space and begins the first CPU epoch. A model port
     /// cannot be started in [`AddressMode::ExactNative`].
-    pub fn start(mut port: P, mode: AddressMode) -> Result<Self, Error> {
+    pub fn start(port: P, mode: AddressMode) -> Result<Self, Error> {
+        Self::start_profile(port, mode, None)
+    }
+
+    /// Selects an explicit logical CPU topology for canonical instructions.
+    /// The native fixture runtime refuses this profile because it cannot enforce it.
+    pub fn start_with_cpus(
+        port: P,
+        mode: AddressMode,
+        topology: CpuTopology,
+    ) -> Result<Self, Error> {
+        Self::start_profile(port, mode, Some(topology))
+    }
+
+    /// Immutable execution capacity, or None when no topology was selected.
+    pub fn cpu_topology(&self) -> Option<CpuTopology> {
+        self.inner.cpus.as_ref().map(|cpus| cpus.topology)
+    }
+
+    fn start_profile(
+        mut port: P,
+        mode: AddressMode,
+        topology: Option<CpuTopology>,
+    ) -> Result<Self, Error> {
         if port.kind() == PortKind::Model && mode != AddressMode::CheckedTranslated {
             return Err(Error::UnsupportedProfile);
         }
@@ -769,6 +795,7 @@ impl<P: MemoryPort> Coordinator<P> {
             inner: Arc::new(Inner {
                 id: NEXT_COORDINATOR.fetch_add(1, Ordering::Relaxed),
                 stop: AtomicBool::new(false),
+                cpus: topology.map(|t| Arc::new(cpus::Cpus::new(t))),
                 state: Mutex::new(State {
                     port,
                     epoch,
@@ -1707,6 +1734,7 @@ impl<P: MemoryPort> Drop for Participant<P> {
 /// import calls, so it can hold any participant without being generic.
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) trait Safepoint: Send {
+    fn native_profile(&self) -> Result<(), Error>;
     /// The coordinator's stop request, read without a lock by inserted polls.
     fn stop_flag(&self) -> &AtomicBool;
     fn safepoint(&mut self) -> Result<(), Error>;
@@ -1722,6 +1750,13 @@ pub(crate) trait Safepoint: Send {
     fn exit(self: Box<Self>);
 }
 impl<P: MemoryPort> Safepoint for Participant<P> {
+    fn native_profile(&self) -> Result<(), Error> {
+        if self.cpu_topology().is_some() {
+            Err(Error::UnsupportedProfile)
+        } else {
+            Ok(())
+        }
+    }
     fn stop_flag(&self) -> &AtomicBool {
         &self.inner.stop
     }

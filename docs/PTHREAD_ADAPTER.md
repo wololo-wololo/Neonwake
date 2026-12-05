@@ -128,7 +128,7 @@ query instead of inventing a stack. Null output pointers return EINVAL;
 inaccessible outputs return EFAULT. The saved range is historical after its
 thread exits, as with a copied attribute object; it grants no memory access.
 
-These are explicit query subsets: affinity, scheduling policy, priority,
+These are explicit query subsets: scheduling policy, priority,
 attribute setters and attribute-based thread creation are not qualified.
 Their imports remain unsupported. The declarations and behavioral references
 are [OpenOrbis](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/libkernel.h)
@@ -138,3 +138,48 @@ with O(1) pool-token checking and fixed-size copies, for bounded live threads
 T and attribute objects A. Authored Machine tests check both canonical backends,
 aliases, actual pool ranges, refused defaults and unchanged first outputs when
 the second output is invalid; reused-slot tests reject old authorities.
+
+## Explicit logical CPU affinity (#224)
+
+`KernelThreadAttrGetAffinity(attr_slot, mask_out)` writes one little-endian u64.
+It uses the same signed kernel-status conversion as the other kernel pthread
+adapters: zero on success, sign-extended `0x80020000 | errno` on failure, with
+thread errno unchanged. Null pointers and unknown, destroyed or wrong-kind
+handles return EINVAL; inaccessible slots or any inaccessible byte of the
+eight-byte output return EFAULT. The whole output is checked before mutation.
+
+An explicitly selected `CpuTopology` defines 1..=64 logical CPUs, numbered from
+zero. Default attribute objects permit all of those CPUs. Live snapshots copy
+that thread's immutable coordinator topology only after its existing pool token
+and actual stack range have been validated. Saved attributes retain historical
+values after exit but confer no execution or memory authority. Missing topology
+is `UnsupportedProfile`, including snapshots without a topology; the query never
+substitutes a host CPU mask. Affinity setters remain unbound and unsupported.
+
+The OpenOrbis declarations above establish a signed 32-bit kernel result and
+opaque attribute pointer. The public shadPS4 attribute declaration/registration
+qualifies the u64 output and kernel error wrapper. FreeBSD's public
+[attribute contracts](https://github.com/freebsd/freebsd-src/blob/releng/11.0/lib/libthr/thread/thr_attr.c)
+distinguish an unrestricted default from a copied live affinity. Neonwake
+represents unrestricted affinity as its explicit set of available logical CPUs,
+not FreeBSD's raw default sentinel. These references qualify this selected
+diagnostic profile; they do not prove a retail hardware topology. No external
+implementation is copied.
+
+Every canonical Machine instruction acquires one available logical CPU bit and
+releases it on success, error or unwind. Both canonical memory backends use this
+path. No permit survives into an import, callback park or exit. Contending threads
+poll coordinator safepoints between single CAS attempts, so quiescence and session
+cancellation remain effective. The native fixture runtime refuses the profile.
+This is a logical instruction scheduler, not host pinning, a timing model or a
+fairness guarantee. A host session deadline bounds prolonged contention.
+
+Topology and occupancy occupy 16 bytes plus one Arc allocation per coordinator;
+permit acquisition/release uses O(1) work and no allocation per attempt. Waiting
+costs O(attempts), with at most 64 admitted participants. Queries cost O(log A)
+for A <= 1,024 attributes plus fixed canonical range checks and one eight-byte
+write. Snapshot authority costs remain unchanged. Growth tests at 1/8/64 CPUs
+verify fixed storage, exactly N distinct permits, exhaustion and full recovery.
+Machine tests cover selected/default/snapshot masks, both backends, eight-byte
+boundaries and cancellation while all CPUs are occupied. CLI fixtures check the
+guest-visible values and neighboring bytes, refusal without selection and cleanup.

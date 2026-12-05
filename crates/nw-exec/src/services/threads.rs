@@ -60,6 +60,7 @@ pub(super) struct Pending {
 pub(super) struct Snapshot {
     pub(super) stack: nw_memory::ByteRange,
     pub(super) detached: bool,
+    pub(super) affinity: Option<crate::coordinator::CpuTopology>,
 }
 
 /// A live guest thread's provider state.
@@ -207,6 +208,7 @@ impl Threads {
         Ok(Ok(Snapshot {
             stack,
             detached: !record.joinable,
+            affinity: resolver.affinity,
         }))
     }
 

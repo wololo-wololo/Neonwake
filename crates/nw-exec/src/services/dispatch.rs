@@ -436,6 +436,8 @@ pub enum Service {
     KernelThreadAttrGet,
     /// `(attributes slot, stack address out, size out) -> kernel status`, snapshot only.
     KernelThreadAttrGetStack,
+    /// Writes the configured logical CPU mask (u64).
+    KernelThreadAttrGetAffinity,
     // Offline network family (#138, `network.rs`): console result codes.
     /// `(state out) -> 0`, writing the disconnected state.
     NetStateGet,
@@ -658,7 +660,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 155] = [
+    pub const ALL: [Self; 156] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -814,6 +816,7 @@ impl Service {
         Self::KernelThreadAttrDestroy,
         Self::KernelThreadAttrGet,
         Self::KernelThreadAttrGetStack,
+        Self::KernelThreadAttrGetAffinity,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -955,6 +958,7 @@ impl Service {
                 | Self::KernelThreadAttrDestroy
                 | Self::KernelThreadAttrGet
                 | Self::KernelThreadAttrGetStack
+                | Self::KernelThreadAttrGetAffinity
         )
     }
 
@@ -978,6 +982,7 @@ impl Service {
         match self {
             Self::KernelThreadAttrGet => "KernelThreadAttrGet",
             Self::KernelThreadAttrGetStack => "KernelThreadAttrGetStack",
+            Self::KernelThreadAttrGetAffinity => "KernelThreadAttrGetAffinity",
             Self::KernelThreadAttrInit => "KernelThreadAttrInit",
             Self::KernelThreadAttrDestroy => "KernelThreadAttrDestroy",
             Self::KernelRwlockInit => "KernelRwlockInit",
@@ -1324,6 +1329,7 @@ impl Service {
             }
             Self::KernelThreadAttrGet => signature(&[U64, U64], STATUS),
             Self::KernelThreadAttrGetStack => signature(&[U64, U64, U64], STATUS),
+            Self::KernelThreadAttrGetAffinity => signature(&[U64, U64], STATUS),
             Self::KernelRwlockDestroy
             | Self::KernelThreadAttrInit
             | Self::KernelThreadAttrDestroy => signature(&[U64], STATUS),
@@ -2637,6 +2643,17 @@ impl Dispatcher {
             }
             // Itanium C++ ABI: it never returns. No argument is read.
             Service::PureVirtualCall => return Err(Error::PureVirtualCall),
+            Service::KernelThreadAttrGetAffinity => {
+                let topology = coordinator.cpu_topology();
+                coordinator.service(sealed, |access| {
+                    self.pthreads.thread_attribute_affinity(
+                        access,
+                        request.args[0],
+                        request.args[1],
+                        topology,
+                    )
+                })?
+            }
             Service::KernelThreadAttrGet => {
                 // Pool identity is checked before taking canonical service access:
                 // thread admission takes the pool lock before canonical memory.
@@ -3412,7 +3429,7 @@ impl Dispatcher {
                 Ok(Ok(u64::from(code)))
             }
             // Answered before decoding in `serve`.
-            Service::KernelThreadAttrGet | Service::KernelSemaphoreCreate | Service::KernelSemaphoreWait | Service::KernelSemaphorePoll
+            Service::KernelThreadAttrGetAffinity | Service::KernelThreadAttrGet | Service::KernelSemaphoreCreate | Service::KernelSemaphoreWait | Service::KernelSemaphorePoll
             | Service::KernelSemaphoreSignal | Service::KernelSemaphoreDelete
             | Service::NetCallbackCheck | Service::NpCallbackCheck | Service::PureVirtualCall => {
                 Err(Error::Host)

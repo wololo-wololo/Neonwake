@@ -51,6 +51,35 @@ pub(super) fn destroy<P: MemoryPort, T>(
 }
 
 impl Pthreads {
+    pub(in crate::services) fn thread_attribute_affinity<P: MemoryPort>(
+        &self,
+        access: &mut ServiceAccess<'_, P>,
+        slot: u64,
+        output: u64,
+        default: Option<crate::coordinator::CpuTopology>,
+    ) -> Result<Result<u64, Errno>, Error> {
+        let id = match slot_value(access, slot)? {
+            Ok(id) => id,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(record) = self.thread_attributes.get(&id) else {
+            return Ok(Err(Errno::EINVAL));
+        };
+        if output == 0 {
+            return Ok(Err(Errno::EINVAL));
+        }
+        if checked(access.check(GuestVa(output), 8, true))?.is_err() {
+            return Ok(Err(Errno::EFAULT));
+        }
+        let topology = match record {
+            Some(snapshot) => snapshot.affinity,
+            None => default,
+        }
+        .ok_or(Error::UnsupportedProfile)?;
+        access.write(GuestVa(output), &topology.mask().to_le_bytes())?;
+        Ok(Ok(0))
+    }
+
     pub(in crate::services) fn thread_attribute<P: MemoryPort>(
         &mut self,
         access: &mut ServiceAccess<'_, P>,

@@ -30,6 +30,45 @@ fn pool(memory: &Memory, value: u64) -> Arc<Mutex<ThreadPool>> {
 }
 
 #[test]
+fn affinity_native_runtime_refuses_and_retires_pool_and_participant() {
+    use nw_exec::{Runtime, audit, coordinator::CpuTopology, fixture};
+    let (program, functions) =
+        fixture::load(&[fixture::import_frame(fixture::TEXT, fixture::GOT)]).unwrap();
+    let runtime = Runtime::new(audit(&program, &functions).unwrap()).unwrap();
+    for backend in [Backend::Model, Backend::Host] {
+        let memory = Memory::with_backend(1 << 20, backend);
+        let pool = pool(&memory, 42);
+        let c = Coordinator::start_with_cpus(
+            ModelPort::new(memory.clone()),
+            AddressMode::CheckedTranslated,
+            CpuTopology::new(1).unwrap(),
+        )
+        .unwrap();
+        let request = EntryRequest {
+            target: GuestVa(0xdead),
+            kind: EntryKind::Call,
+            args: [Arg::Value(0); 6],
+            block: None,
+        };
+        // A missing function would fail later; profile admission must refuse first.
+        // Repeat beyond the roster cap to prove refusal retires each participant.
+        for _ in 0..65 {
+            let guest = GuestThread::start(&c, &pool, &request, 7).unwrap();
+            assert_eq!(guest.run(&runtime).result, Err(Error::UnsupportedProfile));
+            assert_eq!(pool.lock().unwrap().running(), 0);
+        }
+        let sealed = c
+            .seal(c.quiesce(Duration::from_secs(2)).unwrap())
+            .map_err(|(_, e)| e)
+            .unwrap();
+        c.close(sealed).map_err(|(_, e)| e).unwrap();
+        pool.lock().unwrap().close().unwrap();
+        assert_eq!(memory.stats().unwrap().backings, 0);
+        memory.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn foreign_pool_rejects_before_writes_and_matching_memory_still_starts() {
     for backend in [Backend::Model, Backend::Host] {
         let a = Memory::with_backend(1 << 20, backend);

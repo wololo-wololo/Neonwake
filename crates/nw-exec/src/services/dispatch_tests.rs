@@ -50,7 +50,7 @@ const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
 /// The services this catalog covers: files, sync, the POSIX and kernel
 /// files, queued reads, then the kernel sleep and event queues.
-const SERVICES: [Service; 67] = [
+const SERVICES: [Service; 68] = [
     Service::KernelThreadAttrInit,
     Service::KernelThreadAttrDestroy,
     Service::KernelRwlockInit,
@@ -118,6 +118,7 @@ const SERVICES: [Service; 67] = [
     Service::PosixMutexLock,
     Service::PosixMutexUnlock,
     Service::PosixCondBroadcast,
+    Service::KernelThreadAttrGetAffinity,
 ];
 const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-thinit-",
@@ -187,6 +188,7 @@ const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-pmlock-",
     b"nid-pmunlk-",
     b"nid-cbcast-",
+    b"nid-thaff--",
 ];
 const TRAP: &[u8] = b"nid-trap---";
 /// The import id of the weak trap binding (after one per service).

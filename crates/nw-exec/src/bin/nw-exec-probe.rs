@@ -1932,6 +1932,7 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
         b"nid-cbk-152",
         b"nid-cbk-153",
         b"nid-cbk-154",
+        b"nid-cbk-155",
     ];
     let catalog: Vec<(ProviderKey<'static>, Service)> = NIDS
         .iter()

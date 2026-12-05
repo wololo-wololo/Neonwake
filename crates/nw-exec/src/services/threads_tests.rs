@@ -201,6 +201,7 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-152",
     b"nid-svc-153",
     b"nid-svc-154",
+    b"nid-svc-155",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -434,6 +435,9 @@ fn launch(
 
 impl Driver {
     fn new(limits: Limits) -> Self {
+        Self::with_cpus(limits, None)
+    }
+    fn with_cpus(limits: Limits, cpus: Option<crate::coordinator::CpuTopology>) -> Self {
         let memory = Memory::with_backend(64 << 20, Backend::Model);
         for (start, protection) in [(DATA, Protection::ReadWrite), (ROM, Protection::Read)] {
             let backing = memory.allocate(4096).unwrap();
@@ -455,10 +459,17 @@ impl Driver {
         };
         let pool = ThreadPool::new(&memory, plan, &[&[7; 8]], config).unwrap();
         let coordinator = Arc::new(
-            Coordinator::start(
-                ModelPort::new(memory.clone()),
-                AddressMode::CheckedTranslated,
-            )
+            match cpus {
+                Some(topology) => Coordinator::start_with_cpus(
+                    ModelPort::new(memory.clone()),
+                    AddressMode::CheckedTranslated,
+                    topology,
+                ),
+                None => Coordinator::start(
+                    ModelPort::new(memory.clone()),
+                    AddressMode::CheckedTranslated,
+                ),
+            }
             .unwrap(),
         );
         let mut providers: Vec<Provider> = catalog().iter().map(|&(k, s)| s.provider(k)).collect();
@@ -1816,7 +1827,8 @@ fn static_tls_authority_is_issued_by_coordinator_even_for_same_memory() {
 
 #[test]
 fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_token() {
-    let driver = Driver::new(Limits::DEFAULT);
+    let topology = Some(crate::coordinator::CpuTopology::new(6).unwrap());
+    let driver = Driver::with_cpus(Limits::DEFAULT, topology);
     let owner = driver.coordinator.notifier();
     let mut threads = Threads::new();
     let mut waits = Waits::<()>::new(Limits::DEFAULT);
@@ -1829,6 +1841,7 @@ fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_tok
     .unwrap();
     let slot = old.id();
     let old_tls = old.tls_resolver(&owner).unwrap();
+    assert_eq!(old_tls.affinity, topology);
     assert_eq!(old_tls.stack(), Ok(old.stack()));
     let old_handle = threads
         .attach(&mut waits, slot, old.errno(), false, false)
@@ -1870,7 +1883,8 @@ fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_tok
         threads.snapshot(new_handle.raw()),
         Ok(Ok(Snapshot {
             stack: new.stack(),
-            detached: true
+            detached: true,
+            affinity: topology,
         }))
     );
 

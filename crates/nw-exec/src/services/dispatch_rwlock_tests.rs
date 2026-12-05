@@ -186,3 +186,67 @@ fn pthread_default_thread_attributes_lifecycle_and_type_isolation() {
         });
     }
 }
+
+#[test]
+fn affinity_rejects_bad_handles_and_outputs_without_changing_errno() {
+    for backend in [Backend::Model, Backend::Host] {
+        let mut d = Driver::on(false, ReadLimits::DEFAULT, Limits::DEFAULT, 0, backend);
+        d.solo(|g| {
+            g.fill(ERRNO, 4, 0x5a);
+            g.fill(DATA, 64, 0xa5);
+            for (slot, error) in [
+                (0, Errno::EINVAL),
+                (HOLE, Errno::EFAULT),
+                (DATA, Errno::EINVAL),
+                (DATA + 0xffc, Errno::EFAULT),
+            ] {
+                assert_eq!(
+                    g.call(Service::KernelThreadAttrGetAffinity, &[slot, DATA + 32])
+                        .unwrap(),
+                    status(error)
+                );
+                assert_eq!(g.read(DATA + 32, 16), [0xa5; 16]);
+            }
+            assert_eq!(g.call(Service::KernelThreadAttrInit, &[DATA]).unwrap(), 0);
+            for (out, error) in [
+                (0, Errno::EINVAL),
+                (HOLE, Errno::EFAULT),
+                (ROM, Errno::EFAULT),
+                (DATA + 0xff9, Errno::EFAULT),
+            ] {
+                assert_eq!(
+                    g.call(Service::KernelThreadAttrGetAffinity, &[DATA, out])
+                        .unwrap(),
+                    status(error)
+                );
+            }
+            let id = g.word(DATA);
+            assert_eq!(
+                g.call(Service::KernelThreadAttrDestroy, &[DATA]).unwrap(),
+                0
+            );
+            assert_eq!(
+                g.call(Service::KernelThreadAttrGetAffinity, &[DATA, DATA + 32])
+                    .unwrap(),
+                status(Errno::EINVAL)
+            );
+            g.participant
+                .write(GuestVa(DATA), &id.to_le_bytes())
+                .unwrap();
+            assert_eq!(
+                g.call(Service::KernelThreadAttrGetAffinity, &[DATA, DATA + 32])
+                    .unwrap(),
+                status(Errno::EINVAL)
+            );
+            assert_eq!(g.call(Service::KernelMutexAttrInit, &[DATA]).unwrap(), 0);
+            assert_eq!(
+                g.call(Service::KernelThreadAttrGetAffinity, &[DATA, DATA + 32])
+                    .unwrap(),
+                status(Errno::EINVAL)
+            );
+            assert_eq!(g.call(Service::KernelMutexAttrDestroy, &[DATA]).unwrap(), 0);
+            assert_eq!(g.read(DATA + 32, 16), [0xa5; 16]);
+            assert_eq!(g.read(ERRNO, 4), [0x5a; 4]);
+        });
+    }
+}

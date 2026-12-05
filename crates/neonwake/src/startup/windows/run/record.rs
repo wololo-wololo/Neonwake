@@ -1,4 +1,4 @@
-//! Wire record format (`NWRUN004`) and consistency validation for `startup-run`.
+//! Wire record format (`NWRUN005`) and consistency validation for `startup-run`.
 use super::{DELEGATE_PREINIT_BIT, MAX_BUDGET, MAX_DEFERRED_ENTRIES, SYSTEM_MODULES_BIT};
 use crate::startup::windows::{MAX_INPUT, MAX_MODULES};
 use nw_exec::{
@@ -7,11 +7,12 @@ use nw_exec::{
 };
 use nw_memory::GuestVa;
 
-pub(super) const VERSION: &[u8; 8] = b"NWRUN004";
+pub(super) const VERSION: &[u8; 8] = b"NWRUN005";
 /// Nine private words: presence, import index, RSP, six integer arguments.
 const CALL_AT: usize = 320;
 const GPU_AT: usize = CALL_AT + 9 * 8;
-pub(super) const RECORD_BYTES: usize = GPU_AT + 14 * 8;
+const CPU_AT: usize = GPU_AT + 14 * 8;
+pub(super) const RECORD_BYTES: usize = CPU_AT + 8;
 /// Private stopping-import identity text at `[256..320]`.
 pub(super) const IDENTITY_AT: usize = 256;
 pub(super) const IDENTITY_BYTES: usize = 64;
@@ -137,6 +138,8 @@ pub(super) struct Record {
     /// Private failed-call values; never copied to the public JSON report.
     pub(super) import_call: Option<Request>,
     pub(super) gpu: super::gpu_profile::Report,
+    /// Zero means unconfigured; otherwise 1..=64 logical CPUs.
+    pub(super) guest_cpus: u64,
 }
 
 const BACKSLASH: u8 = 0x5c;
@@ -186,6 +189,7 @@ impl Record {
             identity: String::new(),
             import_call: None,
             gpu: [0; 14],
+            guest_cpus: 0,
         }
     }
     pub(super) fn refuse(&mut self, stage: Stage, code: impl Into<String>) {
@@ -241,7 +245,7 @@ impl Record {
                 out.copy_from_slice(&word.to_le_bytes());
             }
         }
-        for (out, word) in bytes[GPU_AT..]
+        for (out, word) in bytes[GPU_AT..CPU_AT]
             .as_chunks_mut::<8>()
             .0
             .iter_mut()
@@ -249,6 +253,7 @@ impl Record {
         {
             out.copy_from_slice(&word.to_le_bytes());
         }
+        bytes[CPU_AT..].copy_from_slice(&self.guest_cpus.to_le_bytes());
         bytes
     }
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -308,6 +313,7 @@ impl Record {
             private,
             identity,
             import_call,
+            guest_cpus: u64::from_le_bytes(bytes[CPU_AT..].try_into().ok()?),
             gpu: std::array::from_fn(|i| {
                 u64::from_le_bytes(
                     bytes[GPU_AT + i * 8..GPU_AT + (i + 1) * 8]
@@ -326,7 +332,8 @@ impl Record {
         let reached = self.flags & FIRST_REACHED != 0;
         let initialized = self.flags & INITIALIZED != 0;
         let entry = self.flags & ENTRY_STARTED != 0;
-        super::gpu_profile::consistent(&self.gpu)
+        self.guest_cpus <= 64
+            && super::gpu_profile::consistent(&self.gpu)
             && (self.gpu[3] == 0 || self.stage >= Stage::Dispatcher)
             && (self.stage == Stage::Run || (self.gpu[5..8] == [0; 3] && self.gpu[11..14] == [0; 3]))
             && c[0] != 0
