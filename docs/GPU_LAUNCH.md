@@ -1,4 +1,4 @@
-# Explicit GPU capture launch profile (#218)
+# Explicit GPU output launch profiles (#218)
 
 `cargo build -p neonwake --features gpu --release --locked` enables composition
 of the existing GPU submission/display provider. The default build and default
@@ -16,7 +16,7 @@ of a decimal device ordinal, `rgba8-srgb` or `bgra8-srgb`, and one nonzero
 hexadecimal guest format word qualified by the caller. There is no automatic
 device or format fallback. Unknown encodings, malformed selectors and duplicate
 options are rejected; an unavailable feature or device refuses execution. The
-profile is constructed inside the existing 60-second, 4-GiB contained worker.
+profile is constructed inside the existing 60-second, 8-GiB contained worker.
 Device startup, synchronous submissions and teardown are all inside that bound.
 The guest run retains its 30-second limit; scheduler per-flush bounds do not
 replace the enclosing worker deadline.
@@ -30,9 +30,48 @@ it does not silently disable validation when unavailable.
 
 ## Output and ownership
 
-This profile captures completed guest buffers; it creates no window and reports
-zero presented frames. Visible presentation and interactive-launch acceptance
-remain separate (#144/#146). Guest draws and submissions still run through the
+Select visible Windows presentation with `--gpu-present` and the same selector
+syntax. It is mutually exclusive with `--gpu-capture`; CPU mode remains the
+default. The worker creates a validation-enabled WindowScreen on the session's
+calling thread. No window handle or Vulkan presentation resource moves to a
+guest worker, and no `Send` implementation is added. Only one guest display may
+be open in presentation mode. The service's accepted-flip status remains distinct
+from the host's measured retirement count; vblank timing is not implemented.
+
+Direct and built flips copy their canonical bytes at the common ordered flip
+point, then admit the owned snapshot to Display's existing Ready/Shown/Done
+queue. The four-entry limit is checked before copying; full queues refuse, never
+drop an accepted frame. Each frame is capped at 64 MiB. Captured vectors are
+dropped after handoff instead of accumulating an unused spare pool. The screen
+retains at most two staging slots; its existing swapchain/resource limits apply.
+Queue metadata work is O(P squared), P <= 4, plus O(frame bytes) copying. The existing capture-copy
+growth tests and queue depths 1 through 4 exercise these bounds.
+
+The session polls the owning window at most 10 ms between waits, subject to
+existing provider/device operation bounds. It touches only owned snapshots
+outside canonical epochs. Closing the window requests session cancellation;
+the HWND remains alive until presentation resources retire or are quarantined.
+Teardown attempts both scheduler and screen finish, including after guest failure.
+The five-second presentation retry deadline is checked between individually
+bounded Screen operations; the enclosing worker deadline bounds the total.
+
+Public `queued_frames`, `presented_frames` and `hidden_frames` distinguish
+accepted snapshots, retired presentations and minimized-window completions.
+Queued presentation alone never increments `presented_frames`. Presentation
+reports zero offscreen captures; capture mode reports zero presentations.
+The checked `NWRUN004` record is 504 bytes and rejects counters belonging to
+another mode, completion totals above queued totals and overflow. This plumbing
+does not establish that an actual game reached rendering, that its format word
+is qualified, or that input and interactive cold starts work.
+
+Win32 close handling uses an integer in the class-owned, initially zero
+GWLP_USERDATA slot, not a pointer ([SetWindowLongPtrW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowlongptrw),
+[GetWindowLongPtrW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowlongptrw)).
+Window ownership and destruction remain on its creation thread.
+
+The capture profile captures completed guest buffers; it creates no window and
+reports zero presented frames. Interactive-launch acceptance remains separate
+(#146). Guest draws and submissions still run through the
 existing decoder, executor and Vulkan scheduler; no host demonstration replaces
 guest work.
 

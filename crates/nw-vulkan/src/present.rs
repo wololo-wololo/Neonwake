@@ -13,10 +13,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SHOW_WINDOW_CMD, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-    WM_CLOSE, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
+    SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_QUIT, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::check::{
@@ -43,6 +44,11 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Forwards every message except `WM_CLOSE`, so that the window is destroyed
 /// only by `Window::drop`, after its surface.
+///
+/// # Safety
+/// Called only by Win32 for the class registered in `Window::with_names`, on
+/// its owning thread, with the original message arguments. This class reserves
+/// GWLP_USERDATA for an integer close flag; it is never interpreted as a pointer.
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -50,6 +56,10 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == WM_CLOSE {
+        // SAFETY: Win32 supplies this class's live window on its owning thread.
+        // GWLP_USERDATA accepts a LONG_PTR value and initially contains zero;
+        // the application owns this slot, and 1 is only an integer flag.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1) };
         return 0;
     }
     // SAFETY: the arguments are those this procedure was called with.
@@ -63,6 +73,13 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    pub(crate) fn close_requested(&self) -> bool {
+        self.pump();
+        // SAFETY: Window owns this live HWND, stays on its creation thread,
+        // and destroys it only in Drop. This reads the integer slot reserved
+        // by window_proc; no returned value is dereferenced.
+        unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) != 0 }
+    }
     /// Creates and shows a presentation check window of outer size
     /// `(width, height)`.
     pub(crate) fn new(size: (i32, i32)) -> Result<Self, Error> {

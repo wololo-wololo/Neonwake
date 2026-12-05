@@ -57,10 +57,15 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
             .ok()
             .filter(|b| (1..=BUDGET_DEFAULT_MAX).contains(b))?;
         let (gpu, rest) = match rest {
-            [flag, value, rest @ ..] if flag == super::gpu_profile::FLAG => {
-                (super::gpu_profile::parse(value.to_str()?)?, rest)
+            [flag, value, rest @ ..]
+                if flag == super::gpu_profile::FLAG || flag == super::gpu_profile::PRESENT_FLAG =>
+            {
+                (
+                    super::gpu_profile::parse_flag(flag.to_str()?, value.to_str()?)?,
+                    rest,
+                )
             }
-            rest => ([0; 11], rest),
+            rest => ([0; 14], rest),
         };
         let (system_modules, rest) = match rest {
             [flag, path, rest @ ..] if flag == super::SYSTEM_MODULES => (Some(path), rest),

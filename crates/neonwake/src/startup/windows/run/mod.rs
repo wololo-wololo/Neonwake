@@ -91,6 +91,7 @@ struct Options<'a> {
     manifest: Option<&'a OsString>,
     system_modules: Option<&'a OsString>,
     gpu: Option<&'a OsString>,
+    gpu_flag: &'static str,
     main: MainOwner,
     delegate: bool,
     budget: u64,
@@ -111,6 +112,7 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
         manifest: None,
         system_modules: None,
         gpu: None,
+        gpu_flag: gpu_profile::FLAG,
         main: MainOwner::EntryOwnsInitFini,
         // Shared preinit arrays belong to their module's DT_INIT by default
         // (docs/PREINIT_OWNERSHIP.md); `reject` is the strict library policy.
@@ -123,17 +125,21 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
     while let [flag, value, tail @ ..] = rest
         && is_flag(flag)
     {
-        let index = [
-            PROVIDERS,
-            MAIN_INIT,
-            BUDGET,
-            EVIDENCE,
-            COMPANION_PREINIT,
-            gpu_profile::FLAG,
-            SYSTEM_MODULES,
-        ]
-        .iter()
-        .position(|f| flag == f)?;
+        let index = if flag == gpu_profile::PRESENT_FLAG {
+            5
+        } else {
+            [
+                PROVIDERS,
+                MAIN_INIT,
+                BUDGET,
+                EVIDENCE,
+                COMPANION_PREINIT,
+                gpu_profile::FLAG,
+                SYSTEM_MODULES,
+            ]
+            .iter()
+            .position(|f| flag == f)?
+        };
         if std::mem::replace(&mut seen[index], true) {
             return None;
         }
@@ -163,7 +169,12 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
             }
             6 => options.system_modules = Some(value),
             _ => {
-                gpu_profile::parse(value.to_str()?)?;
+                gpu_profile::parse_flag(flag.to_str()?, value.to_str()?)?;
+                options.gpu_flag = if flag == gpu_profile::PRESENT_FLAG {
+                    gpu_profile::PRESENT_FLAG
+                } else {
+                    gpu_profile::FLAG
+                };
                 options.gpu = Some(value);
             }
         }
@@ -195,7 +206,7 @@ fn unreported(reason: &str) -> ExitCode {
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let Some(options) = parse(args) else {
         eprintln!(
-            "startup-run requires --deferred-stops [--providers <manifest>] [--system-modules <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--gpu-capture <device:rgba8-srgb|bgra8-srgb:0xWORD>] [--budget <1..=1000000000>] [--evidence <new-file>], one main and at most 15 companions."
+            "startup-run requires --deferred-stops [--providers <manifest>] [--system-modules <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--gpu-capture|--gpu-present <device:rgba8-srgb|bgra8-srgb:0xWORD>] [--budget <1..=1000000000>] [--evidence <new-file>], one main and at most 15 companions."
         );
         return ExitCode::from(2);
     };
@@ -250,7 +261,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         OsStr::new(&budget),
     ];
     if let Some(gpu) = options.gpu {
-        args.extend([OsStr::new(gpu_profile::FLAG), gpu.as_os_str()]);
+        args.extend([OsStr::new(options.gpu_flag), gpu.as_os_str()]);
     }
     if let Some(path) = &system_modules {
         args.extend([OsStr::new(SYSTEM_MODULES), path.as_os_str()]);
@@ -291,8 +302,8 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
                 && r.gpu[..3]
                     == options
                         .gpu
-                        .and_then(|s| gpu_profile::parse(s.to_str()?))
-                        .unwrap_or([0; 11])[..3]
+                        .and_then(|s| gpu_profile::parse_flag(options.gpu_flag, s.to_str()?))
+                        .unwrap_or([0; 14])[..3]
         });
     let Some(record) = record else {
         // Never forward raw worker output or OS error text. The worker ran,
@@ -342,6 +353,9 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
     };
     let direct_memory_bytes = VM_DIRECT_BYTES;
     let worker_memory_bytes = WORKER_MEMORY;
+    let queued = record.gpu[11];
+    let presented = record.gpu[12];
+    let hidden = record.gpu[13];
     let gpu_mode = gpu_profile::mode(&record.gpu);
     let gpu_format = gpu_profile::format(&record.gpu);
     let g = record.gpu;
@@ -351,7 +365,7 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
         _ => "null",
     };
     println!(
-        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","runtime_profile":"host-wall-monotonic-entropy","direct_memory_bytes":{direct_memory_bytes},"worker_memory_bytes":{worker_memory_bytes},"gpu_mode":"{gpu_mode}","gpu_format":"{gpu_format}","gpu_device_ordinal":{device},"gpu_installed":{installed},"gpu_cleanup":{cleanup},"gpu_submissions":{submissions},"captured_frames":{frames},"blank_flips":{blanks},"presented_frames":0,"stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","system_modules":"{system_modules}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
+        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","runtime_profile":"host-wall-monotonic-entropy","direct_memory_bytes":{direct_memory_bytes},"worker_memory_bytes":{worker_memory_bytes},"gpu_mode":"{gpu_mode}","gpu_format":"{gpu_format}","gpu_device_ordinal":{device},"gpu_installed":{installed},"gpu_cleanup":{cleanup},"gpu_submissions":{submissions},"captured_frames":{frames},"blank_flips":{blanks},"presented_frames":{presented},"queued_frames":{queued},"hidden_frames":{hidden},"stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","system_modules":"{system_modules}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
         record.stage.label(),
         record.class.label(),
         record.code,

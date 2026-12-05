@@ -422,7 +422,8 @@ fn guest_error(error: provider::Error) -> Answer {
         E::StaleBuffer => Errno::ESTALE,
         E::Capacity => Errno::EAGAIN,
         E::InvalidRange(error) => guest_range(error).ok_or(Error::Memory(error))?,
-        E::Capture(_) | E::Shutdown => return Err(Error::Host),
+        E::Presentation(nw_vulkan::display::Error::QueueFull) => Errno::EBUSY,
+        E::Presentation(_) | E::Capture(_) | E::Shutdown => return Err(Error::Host),
         E::Decode(error) => return decode_refusal(error),
         E::Execute(error) => return Err(execution(error)),
     }))
@@ -466,7 +467,10 @@ fn execution(error: Execution) -> Error {
         // A flip the commands carry has no answer of its own: a host memory
         // failure stays one, and any other refusal stops the session.
         Execution::Flip { error, .. } => match *error {
-            provider::Error::Capture(_) | provider::Error::Shutdown => Error::Host,
+            // A built flip cannot return EBUSY to its own caller. Refuse the
+            // remaining submission; never discard an already accepted prefix.
+            provider::Error::Presentation(nw_vulkan::display::Error::QueueFull) => Error::UnsupportedProfile,
+            provider::Error::Presentation(_) | provider::Error::Capture(_) | provider::Error::Shutdown => Error::Host,
             provider::Error::InvalidRange(error) if guest_range(error).is_none() => {
                 Error::Memory(error)
             }

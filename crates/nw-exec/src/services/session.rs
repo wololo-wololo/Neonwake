@@ -403,6 +403,7 @@ impl Session<'_> {
             if let Some(value) = workers.reap(&mut self.dispatcher, root)? {
                 return Ok(Some(value));
             }
+            let host_period = self.dispatcher.host_progress()?;
             let due = self
                 .dispatcher
                 .waits()
@@ -411,12 +412,11 @@ impl Session<'_> {
                 .transpose()
                 .map_err(|_| Error::Host)?
                 .flatten();
+            let wait = due.map_or(left, |time| time.min(left));
+            let wait = host_period.map_or(wait, |period| period.min(wait));
             if self.dispatcher.has_ready()
                 || due == Some(Duration::ZERO)
-                || self
-                    .coordinator
-                    .wait_for_request(due.map_or(left, |time| time.min(left)))?
-                    .is_request()
+                || self.coordinator.wait_for_request(wait)?.is_request()
             {
                 let left = self.deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {

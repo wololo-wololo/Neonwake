@@ -230,3 +230,69 @@ fn capture_launcher_refuses_an_unavailable_device_without_cpu_fallback() {
     assert!(text.contains("gpu-device-unavailable"), "{text}");
     assert!(text.contains(r#""execution":"not-attempted""#), "{text}");
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires visible Windows desktop, Vulkan and synchronization validation"]
+fn presentation_launcher_retires_guest_frame_and_cleans_up_after_guest_failure() {
+    for fail in [false, true] {
+        let (input, manifest) = fixture(fail);
+        let text = report(&[
+            "--deferred-stops".as_ref(),
+            "--gpu-present".as_ref(),
+            PROFILE.as_ref(),
+            "--providers".as_ref(),
+            manifest.0.as_os_str(),
+            input.0.as_os_str(),
+        ]);
+        let reason = if fail {
+            "unsupported-instruction"
+        } else {
+            "entry-returned"
+        };
+        assert!(text.contains(&format!("\"reason\":\"{reason}\"")), "{text}");
+        for field in [
+            r#""gpu_mode":"present""#,
+            r#""captured_frames":0"#,
+            r#""presented_frames":1"#,
+            r#""queued_frames":1"#,
+            r#""hidden_frames":0"#,
+            r#""gpu_cleanup":true"#,
+            r#""gpu_submissions":1"#,
+            r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#,
+        ] {
+            assert!(text.contains(field), "{text}");
+        }
+    }
+}
+
+#[test]
+fn presentation_and_capture_profiles_are_exclusive() {
+    let input = Temp::new(&build(vec![0x31, 0xc0, 0xc3]));
+    for flags in [
+        ["--gpu-present", "--gpu-capture"],
+        ["--gpu-capture", "--gpu-present"],
+        ["--gpu-present", "--gpu-present"],
+    ] {
+        let output = command(&[
+            "--deferred-stops".as_ref(),
+            flags[0].as_ref(),
+            PROFILE.as_ref(),
+            flags[1].as_ref(),
+            PROFILE.as_ref(),
+            input.0.as_os_str(),
+        ]);
+        assert_ne!(output.status.code(), Some(0));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("\"gpu_installed\":true"));
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let text = report(&[
+            "--deferred-stops".as_ref(),
+            "--gpu-present".as_ref(),
+            PROFILE.as_ref(),
+            input.0.as_os_str(),
+        ]);
+        assert!(text.contains("gpu-feature-unavailable"), "{text}");
+    }
+}

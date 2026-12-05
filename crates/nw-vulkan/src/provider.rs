@@ -17,15 +17,20 @@
 //! pixel, and its format must be one the device can present
 //! ([`Provider::supports`]).
 //!
-//! Not done: presenting a flipped buffer to a host window, vblank timing
+//! Optional Windows presentation queues canonical snapshots on the owning thread.
+//! Not done: vblank timing
 //! and asynchronous completion (submissions complete before they return).
 
 use crate::schedule::Scheduler;
 mod capture;
+#[cfg(windows)]
+mod presentation;
 use crate::submission::{self, Executor, Report};
 pub use capture::{Capture, CaptureStatus};
 use nw_gpu::decode::{self, Queue};
 use nw_memory::{ByteRange, GuestVa, Mapping, Memory};
+#[cfg(windows)]
+pub use presentation::{PresentationObserver, PresentationStatus};
 
 /// Displays one provider opens at once.
 pub const MAX_DISPLAYS: usize = 4;
@@ -53,6 +58,7 @@ pub enum Error {
     InvalidRange(nw_memory::Error),
     Capacity,
     Capture(crate::display::Error),
+    Presentation(crate::display::Error),
     Shutdown,
     Decode(decode::Error),
     Execute(submission::Error),
@@ -198,6 +204,8 @@ type Displays = [Option<Display>; MAX_DISPLAYS];
 pub struct Provider {
     scheduler: Scheduler,
     capture: Option<Capture>,
+    #[cfg(windows)]
+    presentation: Option<presentation::Presentation>,
     finished: Option<Result<(), crate::schedule::Error>>,
     executor: Executor,
     displays: Displays,
@@ -216,6 +224,8 @@ impl Provider {
         Self {
             scheduler,
             capture: None,
+            #[cfg(windows)]
+            presentation: None,
             finished: None,
             executor,
             displays: Default::default(),
@@ -227,7 +237,7 @@ impl Provider {
     /// Select bounded offscreen capture before any display or submission exists.
     /// Only linear sRGB RGBA8/BGRA8 layouts are admitted in this mode.
     pub fn enable_capture(&mut self) -> Result<Capture, Error> {
-        if self.capture.is_some()
+        if self.output_selected()
             || self.displays.iter().any(Option::is_some)
             || self.submitted != 0
             || self.finished.is_some()
@@ -239,6 +249,47 @@ impl Provider {
         Ok(capture)
     }
 
+    fn output_selected(&self) -> bool {
+        #[cfg(windows)]
+        if self.presentation.is_some() {
+            return true;
+        }
+        self.capture.is_some()
+    }
+
+    /// Install a window owned by the session's calling thread before admission.
+    /// Capture and presentation are exclusive. At most one guest display is open.
+    #[cfg(windows)]
+    pub fn enable_presentation(
+        &mut self,
+        screen: crate::screen::WindowScreen,
+    ) -> Result<PresentationObserver, Error> {
+        if self.output_selected()
+            || self.displays.iter().any(Option::is_some)
+            || self.submitted != 0
+            || self.finished.is_some()
+        {
+            return Err(Error::BufferInUse);
+        }
+        let presentation = presentation::Presentation::new(self.memory().clone(), screen);
+        let observer = presentation.observer.clone();
+        self.presentation = Some(presentation);
+        Ok(observer)
+    }
+
+    /// Pump only owned snapshots and window messages, without guest memory access.
+    /// None means no window; Some(true) requests orderly session cancellation.
+    #[cfg(windows)]
+    pub fn poll_presentation(&mut self) -> Result<Option<bool>, Error> {
+        if self.finished.is_some() {
+            return Ok(None);
+        }
+        self.presentation
+            .as_mut()
+            .map(|p| p.pump().map_err(Error::Presentation))
+            .transpose()
+    }
+
     /// Stop admission and finish the scheduler before canonical storage closes.
     /// A failed finish remains failed; Drop never turns it into a success.
     pub fn finish(&mut self) -> Result<(), crate::schedule::Error> {
@@ -246,6 +297,15 @@ impl Provider {
             return result;
         }
         let result = self.scheduler.finish();
+        #[cfg(windows)]
+        let result = if let Some(p) = &mut self.presentation {
+            let presented = p.finish();
+            let result = result.and(presented);
+            p.observer.finished(result.is_ok());
+            result
+        } else {
+            result
+        };
         self.finished = Some(result);
         if let Some(capture) = &self.capture {
             capture.finished(result.is_ok());
@@ -271,6 +331,10 @@ impl Provider {
     pub fn open_display(&mut self) -> Result<u32, Error> {
         if self.finished.is_some() {
             return Err(Error::Shutdown);
+        }
+        #[cfg(windows)]
+        if self.presentation.is_some() && self.displays.iter().any(Option::is_some) {
+            return Err(Error::Capacity);
         }
         let slot = self
             .displays
@@ -314,7 +378,7 @@ impl Provider {
             return Err(Error::Shutdown);
         }
         let bytes = attributes.bytes().ok_or(Error::InvalidAttributes)?;
-        if self.capture.is_some() {
+        if self.output_selected() {
             capture::attributes(attributes)?
                 .bytes()
                 .map_err(Error::Capture)?;
@@ -392,6 +456,8 @@ impl Provider {
             executor,
             displays,
             capture,
+            #[cfg(windows)]
+            presentation,
             submitted,
             ..
         } = self;
@@ -402,9 +468,10 @@ impl Provider {
                     memory,
                     displays,
                     capture.as_ref(),
+                    #[cfg(windows)]
+                    presentation.as_mut(),
                     flip.display,
-                    flip.index,
-                    flip.argument,
+                    (flip.index, flip.argument),
                     after,
                 )
                 .map(drop)
@@ -417,6 +484,10 @@ impl Provider {
         *submitted = after;
         if let Some(capture) = capture {
             capture.submitted(after);
+        }
+        #[cfg(windows)]
+        if let Some(p) = presentation {
+            p.observer.submitted(after);
         }
         Ok((after, report))
     }
@@ -455,9 +526,10 @@ impl Provider {
             memory,
             &mut self.displays,
             self.capture.as_ref(),
+            #[cfg(windows)]
+            self.presentation.as_mut(),
             display,
-            index,
-            argument,
+            (index, argument),
             self.submitted,
         )
     }
@@ -495,15 +567,32 @@ fn show(
     memory: &Memory,
     displays: &mut Displays,
     capture: Option<&Capture>,
+    #[cfg(windows)] mut presentation: Option<&mut presentation::Presentation>,
     display: u32,
-    index: i32,
-    argument: u64,
+    request: (i32, u64),
     after: u64,
 ) -> Result<Flip, Error> {
+    let (index, argument) = request;
     let slot = slot(displays, display)?;
+    #[cfg(windows)]
+    if let Some(p) = &presentation {
+        p.admit().map_err(Error::Presentation)?;
+    }
     let d = displays[slot].as_mut().ok_or(Error::InvalidDisplay)?;
     let shown = match index {
         BLANK => {
+            #[cfg(windows)]
+            if let Some(p) = &mut presentation {
+                p.accept(
+                    crate::display::Frame {
+                        attributes: None,
+                        pixels: Vec::new(),
+                        version: None,
+                    },
+                    argument,
+                )
+                .map_err(Error::Presentation)?;
+            }
             if let Some(capture) = capture {
                 capture.blank();
             }
@@ -540,6 +629,17 @@ fn show(
                 .map_err(Error::Capture)?;
                 capture.accept(frame);
             }
+            #[cfg(windows)]
+            if let Some(p) = &mut presentation {
+                let frame = crate::display::Frame::capture_registered(
+                    memory,
+                    registered.mapping,
+                    registered.range,
+                    capture::attributes(registered.attributes)?,
+                )
+                .map_err(Error::Presentation)?;
+                p.accept(frame, argument).map_err(Error::Presentation)?;
+            }
             Some(Shown {
                 index: index as u32,
                 version,
@@ -562,3 +662,7 @@ mod tests;
 #[cfg(test)]
 #[path = "provider/capture_tests.rs"]
 mod capture_tests;
+
+#[cfg(all(test, windows))]
+#[path = "provider/presentation_tests.rs"]
+mod presentation_tests;

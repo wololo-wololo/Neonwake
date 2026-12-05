@@ -1978,6 +1978,19 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// Progress host output on the owning thread, outside canonical epochs.
+    pub(crate) fn host_progress(&mut self) -> Result<Option<std::time::Duration>, Error> {
+        #[cfg(all(feature = "gpu", windows))]
+        if let Some(gpu) = &mut self.gpu {
+            match gpu.provider.poll_presentation().map_err(|_| Error::Host)? {
+                Some(true) => return Err(Error::Cancelled),
+                Some(false) => return Ok(Some(std::time::Duration::from_millis(10))),
+                None => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// Runs a GPU submission or display service over the installed
     /// provider (`super::gpu`).
     #[cfg(feature = "gpu")]

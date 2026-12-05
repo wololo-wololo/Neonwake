@@ -325,6 +325,28 @@ impl WindowScreen {
         }
     }
 
+    /// Pump the owning thread's messages without destroying the surface's window.
+    pub fn close_requested(&self) -> Result<bool, Error> {
+        self.ensure_open()?;
+        Ok(self.window.close_requested())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_close(&self) {
+        self.ensure_open().unwrap();
+        // SAFETY: ensure_open proves the manually owned window has not been
+        // destroyed. WindowScreen is not Send, so this is its creation thread.
+        // WM_CLOSE has no pointer arguments; the callback only sets its flag.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                self.window.hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                0,
+                0,
+            )
+        };
+    }
+
     /// Cumulative presentation and swapchain counters.
     pub fn stats(&self) -> ScreenStats {
         self.stats

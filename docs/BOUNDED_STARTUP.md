@@ -157,14 +157,14 @@ before the worker launches says `"not-attempted"`.
 
 ## Record
 
-`NWRUN003`, 480 bytes: stage (input, providers, plan, link, admission,
+`NWRUN004`, 504 bytes: stage (input, providers, plan, link, admission,
 lifecycle, dispatcher, run), class (refused-before-execution, entry-returned,
 deferred-import, unsupported-instruction, guest-memory-fault,
 budget-exhausted, run-limit, initializer-refused, execution-stop), flags
 (provider manifest, entry-owned main, first instruction reached, first
 instruction retired, initialization complete, entry started, pool and storage
 cleanup failures), options and delegated module count, a lowercase code, a
-phase, sixteen counts, private identity fields, an optional failed-import call, and eleven GPU profile/result words (see [GPU launch](GPU_LAUNCH.md)). The parent rejects unknown values,
+phase, sixteen counts, private identity fields, an optional failed-import call, and fourteen GPU profile/result words (see [GPU launch](GPU_LAUNCH.md)). The parent rejects unknown values,
 nonzero reserved bytes and inconsistent combinations: execution flags,
 steps or a phase before the run stage; an entry without initialization; a
 deferred-import class without a trap import, a row and the import phase;

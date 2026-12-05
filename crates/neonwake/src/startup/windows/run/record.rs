@@ -1,4 +1,4 @@
-//! Wire record format (`NWRUN003`) and consistency validation for `startup-run`.
+//! Wire record format (`NWRUN004`) and consistency validation for `startup-run`.
 use super::{DELEGATE_PREINIT_BIT, MAX_BUDGET, MAX_DEFERRED_ENTRIES, SYSTEM_MODULES_BIT};
 use crate::startup::windows::{MAX_INPUT, MAX_MODULES};
 use nw_exec::{
@@ -7,11 +7,11 @@ use nw_exec::{
 };
 use nw_memory::GuestVa;
 
-pub(super) const VERSION: &[u8; 8] = b"NWRUN003";
+pub(super) const VERSION: &[u8; 8] = b"NWRUN004";
 /// Nine private words: presence, import index, RSP, six integer arguments.
 const CALL_AT: usize = 320;
 const GPU_AT: usize = CALL_AT + 9 * 8;
-pub(super) const RECORD_BYTES: usize = GPU_AT + 11 * 8;
+pub(super) const RECORD_BYTES: usize = GPU_AT + 14 * 8;
 /// Private stopping-import identity text at `[256..320]`.
 pub(super) const IDENTITY_AT: usize = 256;
 pub(super) const IDENTITY_BYTES: usize = 64;
@@ -185,7 +185,7 @@ impl Record {
             private: [NONE; PRIVATE],
             identity: String::new(),
             import_call: None,
-            gpu: [0; 11],
+            gpu: [0; 14],
         }
     }
     pub(super) fn refuse(&mut self, stage: Stage, code: impl Into<String>) {
@@ -328,7 +328,7 @@ impl Record {
         let entry = self.flags & ENTRY_STARTED != 0;
         super::gpu_profile::consistent(&self.gpu)
             && (self.gpu[3] == 0 || self.stage >= Stage::Dispatcher)
-            && (self.stage == Stage::Run || self.gpu[5..8] == [0; 3])
+            && (self.stage == Stage::Run || (self.gpu[5..8] == [0; 3] && self.gpu[11..14] == [0; 3]))
             && c[0] != 0
             && c[0] <= MAX_MODULES as u64
             && c[1] <= MAX_INPUT
@@ -378,6 +378,27 @@ mod tests {
         record.private = [0, 16, 0, 32, 0, 5];
         record.identity = "AAAAAAAAAAA:libX:libX".into();
         record
+    }
+
+    #[test]
+    fn presentation_counts_require_execution_even_when_profile_is_installed() {
+        let mut r = Record::new(1, false, MainOwner::Loader, false, 1);
+        r.refuse(Stage::Dispatcher, "x-y");
+        r.gpu = super::super::gpu_profile::parse_flag(
+            super::super::gpu_profile::PRESENT_FLAG,
+            "0:rgba8-srgb:0x1",
+        )
+        .unwrap();
+        r.gpu[3] = 1;
+        r.gpu[4] = 1;
+        assert_eq!(Record::decode(&r.encode()), Some(r.clone()));
+        for field in [11, 12, 13] {
+            let mut bad = r.clone();
+            bad.gpu[11] = 1;
+            bad.gpu[field] = 1;
+            assert!(super::super::gpu_profile::consistent(&bad.gpu));
+            assert_eq!(Record::decode(&bad.encode()), None);
+        }
     }
 
     #[test]
